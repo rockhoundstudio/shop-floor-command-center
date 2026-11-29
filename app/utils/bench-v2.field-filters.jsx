@@ -43,6 +43,8 @@ const ACTIONABLE_UNRESOLVED_SCAN_DISPOSITIONS = Object.freeze(
 );
 
 const MULTILINE_SCOPED_DESTINATION_ERROR_REGEX = /^\[([^\]]+)\]\s*([\s\S]+)$/;
+const PERMITTED_CATEGORY_CONSTRAINTS_SUFFIX_REGEX =
+  /\s*\(permitted category constraints:[^)]*\)/gi;
 
 function normalizeCategoryIdOrNull(catObj) {
   if (!catObj || typeof catObj !== "object" || Array.isArray(catObj)) {
@@ -522,6 +524,25 @@ export function cleanFieldHeading(rawLabel) {
     .trim();
 }
 
+export function stripPermittedCategoryConstraintsFromNotice(reasonText) {
+  if (typeof reasonText !== "string") return reasonText;
+  return reasonText.replace(PERMITTED_CATEGORY_CONSTRAINTS_SUFFIX_REGEX, "");
+}
+
+function hasCategoryIneligibleDisplayContext(row, candidateText) {
+  if (
+    row?.isConfirmedCategoryIneligible === true ||
+    row?.baselineObservation?.categoryEligibility?.status === "category_ineligible"
+  ) {
+    return true;
+  }
+  return (
+    typeof candidateText === "string" &&
+    /\bis not eligible for product category\b/i.test(candidateText) &&
+    /\(permitted category constraints:[^)]*\)/i.test(candidateText)
+  );
+}
+
 export function getShortPlainNotice(row, isRefChoicesBusy = false) {
   const {
     contract,
@@ -616,9 +637,15 @@ export function getShortPlainNotice(row, isRefChoicesBusy = false) {
     }
     if (resolvedTypeCheck.code === "destination_definition_error") {
       if (contract.namespace === "shopify" && resolvedTypeCheck.reason) {
+        const displayReason = hasCategoryIneligibleDisplayContext(
+          row,
+          resolvedTypeCheck.reason
+        )
+          ? stripPermittedCategoryConstraintsFromNotice(resolvedTypeCheck.reason)
+          : resolvedTypeCheck.reason;
         return {
           tone: "error",
-          text: resolvedTypeCheck.reason
+          text: displayReason
         };
       }
       return {
@@ -678,9 +705,14 @@ export function getShortPlainNotice(row, isRefChoicesBusy = false) {
       };
     }
     if (validation && !validation.valid) {
+      const displayValidationReason =
+        contract.namespace === "shopify" &&
+        hasCategoryIneligibleDisplayContext(row, validation.reason)
+          ? stripPermittedCategoryConstraintsFromNotice(validation.reason)
+          : validation.reason;
       return {
         tone: "error",
-        text: validation.reason
+        text: displayValidationReason
       };
     }
     if (validation && validation.isUnchangedFromStored) {
@@ -706,9 +738,17 @@ export function getShortPlainNotice(row, isRefChoicesBusy = false) {
   if (contract.namespace === "shopify") {
     if (!referenceEvidence || !referenceEvidence.evidenceLoaded) {
       if (resolvedActionableScanMeta) {
+        const displayScanSummary = hasCategoryIneligibleDisplayContext(
+          row,
+          resolvedActionableScanMeta.summaryText
+        )
+          ? stripPermittedCategoryConstraintsFromNotice(
+              resolvedActionableScanMeta.summaryText
+            )
+          : resolvedActionableScanMeta.summaryText;
         return {
           tone: resolvedActionableScanMeta.tone,
-          text: resolvedActionableScanMeta.summaryText
+          text: displayScanSummary
         };
       }
       return {
@@ -719,18 +759,30 @@ export function getShortPlainNotice(row, isRefChoicesBusy = false) {
       };
     }
     if (!referenceEvidence.isComplete) {
+      const rawRefErr =
+        referenceEvidence.error ||
+        "Reference entry enumeration failed or is incomplete — use Retry Reference Choices if needed.";
+      const displayRefErr = hasCategoryIneligibleDisplayContext(row, rawRefErr)
+        ? stripPermittedCategoryConstraintsFromNotice(rawRefErr)
+        : rawRefErr;
       return {
         tone: "error",
-        text:
-          referenceEvidence.error ||
-          "Reference entry enumeration failed or is incomplete — use Retry Reference Choices if needed."
+        text: displayRefErr
       };
     }
     if (referenceEvidence.entriesByGid.size === 0) {
       if (resolvedActionableScanMeta) {
+        const displayScanSummary = hasCategoryIneligibleDisplayContext(
+          row,
+          resolvedActionableScanMeta.summaryText
+        )
+          ? stripPermittedCategoryConstraintsFromNotice(
+              resolvedActionableScanMeta.summaryText
+            )
+          : resolvedActionableScanMeta.summaryText;
         return {
           tone: resolvedActionableScanMeta.tone,
-          text: resolvedActionableScanMeta.summaryText
+          text: displayScanSummary
         };
       }
       return {
@@ -741,9 +793,19 @@ export function getShortPlainNotice(row, isRefChoicesBusy = false) {
   }
 
   if (resolvedActionableScanMeta) {
+    const displayScanSummary =
+      contract.namespace === "shopify" &&
+      hasCategoryIneligibleDisplayContext(
+        row,
+        resolvedActionableScanMeta.summaryText
+      )
+        ? stripPermittedCategoryConstraintsFromNotice(
+            resolvedActionableScanMeta.summaryText
+          )
+        : resolvedActionableScanMeta.summaryText;
     return {
       tone: resolvedActionableScanMeta.tone,
-      text: resolvedActionableScanMeta.summaryText
+      text: displayScanSummary
     };
   }
 
@@ -961,7 +1023,7 @@ export function getDrawerConnectionSubtitle(drawer) {
     (r) =>
       r.contract.batchStage === "TASK_RESTRICTED_READ_ONLY" ||
       r.contract.writeCapability === "TASK_RESTRICTED_NO_WRITE"
-  );
+    );
   const compatRows = readOnlyRows.filter(
     (r) =>
       r.contract.batchStage === "READ_ONLY_COMPATIBILITY" ||

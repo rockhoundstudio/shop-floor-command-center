@@ -10,7 +10,8 @@ import {
 } from "./bench-v2.contract.jsx";
 import {
   formatRawBaselineValueForInspection,
-  getShortPlainNotice
+  getShortPlainNotice,
+  stripPermittedCategoryConstraintsFromNotice
 } from "./bench-v2.field-filters.jsx";
 import {
   BenchV2FieldProposedEditorBox
@@ -59,6 +60,22 @@ export const DETAILS_PANEL_STYLE = Object.freeze({
   borderRadius: "6px"
 });
 
+function formatCardCategoryIneligibleDisplayText(row, candidateText) {
+  if (typeof candidateText !== "string" || candidateText === "") {
+    return candidateText;
+  }
+  const hasIneligibleContext =
+    row?.isConfirmedCategoryIneligible === true ||
+    row?.baselineObservation?.categoryEligibility?.status ===
+      "category_ineligible" ||
+    (/\bis not eligible for product category\b/i.test(candidateText) &&
+      /\(permitted category constraints:[^)]*\)/i.test(candidateText));
+  if (!hasIneligibleContext) {
+    return candidateText;
+  }
+  return stripPermittedCategoryConstraintsFromNotice(candidateText);
+}
+
 export function inspectActiveReferenceSelectionForCard({
   row,
   isShopifyReference,
@@ -95,6 +112,10 @@ export function inspectActiveReferenceSelectionForCard({
   if (row.hasProposalKey) {
     const rawDraft = typeof row.proposedValue === "string" ? row.proposedValue : "";
     const trimmedDraft = rawDraft.trim();
+    const displayValidationReason = formatCardCategoryIneligibleDisplayText(
+      row,
+      row.validation?.reason
+    );
 
     if (trimmedDraft === "") {
       return {
@@ -116,7 +137,7 @@ export function inspectActiveReferenceSelectionForCard({
         items: [],
         removedSavedItems: [],
         error:
-          row.validation?.reason ||
+          displayValidationReason ||
           "Active draft is not a canonical JSON array of Metaobject GIDs. Fix the draft or click Reset to Saved."
       };
     }
@@ -128,7 +149,7 @@ export function inspectActiveReferenceSelectionForCard({
         items: [],
         removedSavedItems: [],
         error:
-          row.validation?.reason ||
+          displayValidationReason ||
           "Active draft is not a JSON array of Metaobject GIDs. Fix the draft or click Reset to Saved."
       };
     }
@@ -140,7 +161,7 @@ export function inspectActiveReferenceSelectionForCard({
         items: [],
         removedSavedItems: storedGids.map(mapGidToItem),
         error:
-          row.validation?.reason ||
+          displayValidationReason ||
           "Clearing the last reference entry to an empty list is not supported by the current app validation and writer. Click Reset to Saved to restore the saved selection."
       };
     }
@@ -158,7 +179,7 @@ export function inspectActiveReferenceSelectionForCard({
         items: [],
         removedSavedItems: [],
         error:
-          row.validation?.reason ||
+          displayValidationReason ||
           draftCheck.error ||
           "Active draft contains duplicate, untrimmed, or invalid Metaobject GIDs. Fix the draft or click Reset to Saved."
       };
@@ -179,7 +200,7 @@ export function inspectActiveReferenceSelectionForCard({
       valid: isDraftValidForRemoval,
       items,
       removedSavedItems,
-      error: !isDraftValidForRemoval ? row.validation?.reason || null : null
+      error: !isDraftValidForRemoval ? displayValidationReason || null : null
     };
   }
 
@@ -322,7 +343,8 @@ export function BenchV2FieldCard({
       contract.isWritableInBatch1 &&
       obs.evidenceAvailable &&
       typeAndCompleteness?.ready !== true &&
-      obs.categoryEligibility?.status === "category_ineligible"
+      (row.isConfirmedCategoryIneligible === true ||
+        obs.categoryEligibility?.status === "category_ineligible")
   );
 
   const isUnchangedStagedDraft = Boolean(
@@ -368,12 +390,30 @@ export function BenchV2FieldCard({
   }
 
   const shortNotice = getShortPlainNotice(row, isRefChoicesBusy);
+  const displayActionableScanMeta = React.useMemo(() => {
+    if (!actionableScanMeta || !isShopifyReference) {
+      return actionableScanMeta;
+    }
+    const rawSummary = actionableScanMeta.summaryText;
+    const formattedSummary = formatCardCategoryIneligibleDisplayText(
+      row,
+      rawSummary
+    );
+    if (formattedSummary === rawSummary) {
+      return actionableScanMeta;
+    }
+    return Object.freeze({
+      ...actionableScanMeta,
+      summaryText: formattedSummary
+    });
+  }, [actionableScanMeta, isShopifyReference, row]);
+
   const showSeparateActionableScanNotice = Boolean(
     contract.isWritableInBatch1 &&
-      actionableScanMeta &&
-      actionableScanMeta.summaryText &&
+      displayActionableScanMeta &&
+      displayActionableScanMeta.summaryText &&
       (!shortNotice ||
-        shortNotice.text !== actionableScanMeta.summaryText)
+        shortNotice.text !== displayActionableScanMeta.summaryText)
   );
 
   const activeReferenceSelection = isListReferenceContract
@@ -404,6 +444,7 @@ export function BenchV2FieldCard({
         "Product baseline not loaded — reload product first";
     } else if (typeAndCompleteness?.ready !== true) {
       selectPlaceholderLabel =
+        isCategoryIneligibleRow ||
         obs.categoryEligibility?.status === "category_ineligible"
           ? "Ineligible for this product category (blocked)"
           : "Blocked by category or definition constraint on this product";
@@ -661,7 +702,7 @@ export function BenchV2FieldCard({
           proposedDisplayValue={proposedDisplayValue}
           proposalSource={proposalSource}
           heldAiAlternative={heldAiAlternative}
-          actionableScanMeta={actionableScanMeta}
+          actionableScanMeta={displayActionableScanMeta}
           isApproved={isApproved}
           isKeepOriginal={isKeepOriginal}
           canSelectKeepOriginal={canSelectKeepOriginal}
