@@ -4,7 +4,9 @@
 // ==========================================================================
 
 import {
+  BENCH_V2_CONNECTED_STANDARDIZED_DESTINATIONS,
   BENCH_V2_DRAWER_GROUPS,
+  isExactProductGid,
   isParkedOrProtectedDrawerId,
   isManualOnlyNoAiDestination,
   checkExistingWriterStringFidelity,
@@ -12,9 +14,13 @@ import {
   evaluateBenchV2FieldRow,
   isKeepOriginalRecordValid
 } from "./bench-v2.contract.jsx";
+import {
+  inspectDestinationCategoryEligibility
+} from "./meta-injector.standardized.jsx";
 
 export const BENCH_V2_FILTER_OPTIONS = Object.freeze([
   { label: "All Fields (Default)", value: "All" },
+  { label: "Ineligible only", value: "Ineligible only" },
   { label: "Needs Review", value: "Needs review" },
   { label: "Proposed Changes", value: "Proposed changes" },
   { label: "Conflicts & Held Alternatives", value: "Conflicts" },
@@ -35,6 +41,288 @@ const ACTIONABLE_UNRESOLVED_SCAN_DISPOSITIONS = Object.freeze(
     "Pending verified reference choices (will resolve automatically when ready)"
   ])
 );
+
+const MULTILINE_SCOPED_DESTINATION_ERROR_REGEX = /^\[([^\]]+)\]\s*([\s\S]+)$/;
+
+function normalizeCategoryIdOrNull(catObj) {
+  if (!catObj || typeof catObj !== "object" || Array.isArray(catObj)) {
+    return null;
+  }
+  return typeof catObj.id === "string" && catObj.id.trim() !== ""
+    ? catObj.id.trim()
+    : null;
+}
+
+function isDirectCategoryEligibilityConfirmedIneligible(rawElig) {
+  if (!rawElig || typeof rawElig !== "object" || Array.isArray(rawElig)) {
+    return false;
+  }
+  return (
+    rawElig.isComplete === true &&
+    rawElig.isEligible === false &&
+    rawElig.status === "category_ineligible"
+  );
+}
+
+function inspectBoundResolutionCategoryIneligibility(
+  currentBaseline,
+  activeProductId,
+  destinationKey
+) {
+  if (!currentBaseline || typeof currentBaseline !== "object") {
+    return { hasValidResolutionSource: false, confirmedIneligible: false };
+  }
+
+  const productGid = currentBaseline.productId;
+  if (!isExactProductGid(productGid)) {
+    return { hasValidResolutionSource: false, confirmedIneligible: false };
+  }
+  if (
+    activeProductId !== null &&
+    activeProductId !== undefined &&
+    (!isExactProductGid(activeProductId) || productGid !== activeProductId)
+  ) {
+    return { hasValidResolutionSource: false, confirmedIneligible: false };
+  }
+
+  const baselineCatId = normalizeCategoryIdOrNull(currentBaseline.productCategory);
+
+  const topResEnvelope =
+    currentBaseline.standardizedReferenceResolutions &&
+    typeof currentBaseline.standardizedReferenceResolutions === "object" &&
+    !Array.isArray(currentBaseline.standardizedReferenceResolutions)
+      ? currentBaseline.standardizedReferenceResolutions
+      : null;
+
+  if (topResEnvelope) {
+    const topRawErrors = Array.isArray(topResEnvelope.errors)
+      ? topResEnvelope.errors.filter((e) => typeof e === "string" && e.trim() !== "")
+      : [];
+    if (
+      typeof topResEnvelope.error === "string" &&
+      topResEnvelope.error.trim() !== "" &&
+      !topRawErrors.includes(topResEnvelope.error.trim())
+    ) {
+      topRawErrors.unshift(topResEnvelope.error.trim());
+    }
+
+    const hasResolutionsMap = Boolean(
+      topResEnvelope.resolutions &&
+        typeof topResEnvelope.resolutions === "object" &&
+        !Array.isArray(topResEnvelope.resolutions)
+    );
+    const hasCategoryEligibilityMap = Boolean(
+      topResEnvelope.categoryEligibility &&
+        typeof topResEnvelope.categoryEligibility === "object" &&
+        !Array.isArray(topResEnvelope.categoryEligibility)
+    );
+
+    const hasUnscopedOrGlobalError = topRawErrors.some((errText) => {
+      const bracketMatch = MULTILINE_SCOPED_DESTINATION_ERROR_REGEX.exec(
+        errText.trim()
+      );
+      if (!bracketMatch) return true;
+      const scopedDest = bracketMatch[1].trim();
+      return !scopedDest.includes(".");
+    });
+
+    const responseCatId = normalizeCategoryIdOrNull(topResEnvelope.productCategory);
+    const categoryMatchesBaseline =
+      topResEnvelope.productCategory !== undefined &&
+      baselineCatId === responseCatId;
+
+    if (
+      topResEnvelope.intent === "resolveStandardizedCandidates" &&
+      topResEnvelope.pieceId === productGid &&
+      topResEnvelope.readOnly === true &&
+      topResEnvelope.defsReadComplete === true &&
+      hasResolutionsMap &&
+      hasCategoryEligibilityMap &&
+      categoryMatchesBaseline &&
+      !hasUnscopedOrGlobalError
+    ) {
+      const fieldResolution = topResEnvelope.resolutions[destinationKey] || null;
+      const metaKey = destinationKey.startsWith("shopify.")
+        ? destinationKey.slice(8)
+        : destinationKey;
+      const hasResolutionEvidenceForDest = Boolean(
+        (fieldResolution && typeof fieldResolution === "object") ||
+          Object.prototype.hasOwnProperty.call(
+            topResEnvelope.categoryEligibility,
+            destinationKey
+          ) ||
+          Object.prototype.hasOwnProperty.call(
+            topResEnvelope.categoryEligibility,
+            metaKey
+          )
+      );
+
+      if (hasResolutionEvidenceForDest) {
+        const catCheck = inspectDestinationCategoryEligibility(
+          destinationKey,
+          fieldResolution,
+          topResEnvelope,
+          currentBaseline
+        );
+        const eligCatObj = catCheck.categoryEligibility?.productCategory;
+        const eligCatMatchesBaseline =
+          eligCatObj === undefined ||
+          normalizeCategoryIdOrNull(eligCatObj) === baselineCatId;
+
+        if (
+          catCheck.isComplete === true &&
+          catCheck.isEligible === false &&
+          eligCatMatchesBaseline &&
+          (catCheck.status === "category_ineligible" ||
+            (fieldResolution?.status === "category_ineligible" &&
+              catCheck.status !== "missing_product_category" &&
+              catCheck.status !== "missing_eligibility" &&
+              catCheck.status !== "incomplete" &&
+              catCheck.status !== "incomplete_constraints"))
+        ) {
+          return {
+            hasValidResolutionSource: true,
+            confirmedIneligible: true
+          };
+        }
+
+        if (catCheck.isComplete === true && eligCatMatchesBaseline) {
+          return {
+            hasValidResolutionSource: true,
+            confirmedIneligible: false
+          };
+        }
+      }
+    }
+  }
+
+  const directEntry =
+    currentBaseline.verifiedReferenceEntriesByDestination &&
+    typeof currentBaseline.verifiedReferenceEntriesByDestination === "object" &&
+    !Array.isArray(currentBaseline.verifiedReferenceEntriesByDestination)
+      ? currentBaseline.verifiedReferenceEntriesByDestination[destinationKey]
+      : null;
+
+  if (
+    directEntry &&
+    typeof directEntry === "object" &&
+    !Array.isArray(directEntry) &&
+    (directEntry.pieceId === undefined || directEntry.pieceId === productGid) &&
+    directEntry.categoryEligibility &&
+    typeof directEntry.categoryEligibility === "object" &&
+    !Array.isArray(directEntry.categoryEligibility)
+  ) {
+    const entryCatId = normalizeCategoryIdOrNull(
+      directEntry.categoryEligibility.productCategory
+    );
+    const directCatMatches =
+      directEntry.categoryEligibility.productCategory !== undefined &&
+      entryCatId === baselineCatId;
+
+    if (directCatMatches) {
+      const catCheck = inspectDestinationCategoryEligibility(
+        destinationKey,
+        directEntry,
+        null,
+        currentBaseline
+      );
+      if (
+        catCheck.isComplete === true &&
+        catCheck.isEligible === false &&
+        (catCheck.status === "category_ineligible" ||
+          (directEntry.status === "category_ineligible" &&
+            catCheck.status !== "missing_product_category" &&
+            catCheck.status !== "missing_eligibility" &&
+            catCheck.status !== "incomplete" &&
+            catCheck.status !== "incomplete_constraints"))
+      ) {
+        return {
+          hasValidResolutionSource: true,
+          confirmedIneligible: true
+        };
+      }
+
+      if (catCheck.isComplete === true) {
+        return {
+          hasValidResolutionSource: true,
+          confirmedIneligible: false
+        };
+      }
+    }
+  }
+
+  return { hasValidResolutionSource: false, confirmedIneligible: false };
+}
+
+function isRowConfirmedCategoryIneligible({
+  contract,
+  baselineObservation: obs,
+  currentBaseline = null,
+  activeProductId = null
+}) {
+  if (!contract || !obs) return false;
+  if (contract.owner !== "PRODUCT" || contract.namespace === "native") {
+    return false;
+  }
+  if (
+    obs.evidenceAvailable !== true ||
+    obs.presence === "baseline_not_loaded" ||
+    obs.presence === "invalid_product_gid" ||
+    obs.presence === "unknown_contract"
+  ) {
+    return false;
+  }
+
+  if (
+    obs.defsCompleteState !== "complete" ||
+    obs.productCategoryCompleteState !== "complete"
+  ) {
+    return false;
+  }
+
+  if (
+    activeProductId !== null &&
+    activeProductId !== undefined &&
+    !isExactProductGid(activeProductId)
+  ) {
+    return false;
+  }
+
+  if (currentBaseline && typeof currentBaseline === "object") {
+    if (!isExactProductGid(currentBaseline.productId)) {
+      return false;
+    }
+    if (
+      activeProductId &&
+      currentBaseline.productId !== activeProductId
+    ) {
+      return false;
+    }
+
+    const boundResolutionCheck = inspectBoundResolutionCategoryIneligibility(
+      currentBaseline,
+      activeProductId,
+      contract.destinationKey
+    );
+    if (boundResolutionCheck.hasValidResolutionSource) {
+      return boundResolutionCheck.confirmedIneligible;
+    }
+  }
+
+  if (!isDirectCategoryEligibilityConfirmedIneligible(obs.categoryEligibility)) {
+    return false;
+  }
+
+  const eligCatObj = obs.categoryEligibility?.productCategory;
+  if (eligCatObj && typeof eligCatObj === "object") {
+    const eligCatId = normalizeCategoryIdOrNull(eligCatObj);
+    if (eligCatId !== (obs.productCategoryId || null)) {
+      return false;
+    }
+  }
+
+  return true;
+}
 
 export function evaluateActionableScanProposalMeta({
   contract,
@@ -465,6 +753,16 @@ export function getShortPlainNotice(row, isRefChoicesBusy = false) {
 export function matchesBenchV2Filter(row, activeFilter) {
   if (!row || typeof row !== "object") return false;
   if (!activeFilter || activeFilter === "All") return true;
+
+  if (activeFilter === "Ineligible only") {
+    if (typeof row.isConfirmedCategoryIneligible === "boolean") {
+      return row.isConfirmedCategoryIneligible;
+    }
+    return isRowConfirmedCategoryIneligible({
+      contract: row.contract,
+      baselineObservation: row.baselineObservation
+    });
+  }
 
   const {
     contract,
@@ -951,6 +1249,13 @@ export function evaluateAndFilterBenchV2Drawers({
         canSelectKeepOriginalForStagedDraft || canSelectKeepOriginalForUnstagedCandidate
       );
 
+      const isConfirmedCategoryIneligible = isRowConfirmedCategoryIneligible({
+        contract: fieldContract,
+        baselineObservation: obs,
+        currentBaseline,
+        activeProductId
+      });
+
       const enrichedRow = {
         ...baseEval,
         isKeepOriginal: effectiveIsKeepOriginal,
@@ -965,7 +1270,8 @@ export function evaluateAndFilterBenchV2Drawers({
         effectiveStatusReason,
         plainLabel,
         readableSaved,
-        canSelectKeepOriginal
+        canSelectKeepOriginal,
+        isConfirmedCategoryIneligible
       };
 
       const isEditorRetained = activeRetainedEditorsMap[destKey] === true;
