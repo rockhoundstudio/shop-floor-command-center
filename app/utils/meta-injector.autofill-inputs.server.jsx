@@ -97,7 +97,7 @@ export const STONE_IDENTITY_KEYS = new Set([
 
 export function normalizeTitleMojibakeEmDashes(str) {
   return String(str)
-    .replace(/ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬ ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬ ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬ ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬ ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â/g, "—")
+    .replace(/ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬ ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬ ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬ ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬ ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â/g, "—")
     .replace(/ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬ ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â/g, "—")
     .replace(/ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â/g, "—")
     .replace(/ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â/g, "—")
@@ -107,10 +107,10 @@ export function normalizeTitleMojibakeEmDashes(str) {
 
 export function replaceCandidateMojibakeEmDashes(str) {
   return str
-    .replace(/ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬ ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬ ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬ ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬"/g, "—")
+    .replace(/ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬ ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬ ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬ ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬"/g, "—")
     .replace(/ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬ ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬"/g, "—")
-    .replace(/ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â/g, "—")
-    .replace(/ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬"/g, "—")
+    .replace(/ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â/g, "—")
+    .replace(/ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡Ãƒâ€šÃ‚Â¬"/g, "—")
     .replace(/ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â/g, "—")
     .replace(/ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬"/g, "—")
     .replace(/ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â/g, "—");
@@ -189,6 +189,17 @@ function findMatchedPicklistStoneFamilyOption(rawFamily) {
   return checkOptionMatch(cleaned);
 }
 
+// Non-blank, non-hardware, non-filler picklist-recognized stone identity
+// (retains exact picklist variety/multiword identities without asserting
+// a parent base-family relationship when none is established).
+function findRecognizedPicklistIdentity(rawCandidate) {
+  return findMatchedPicklistStoneFamilyOption(rawCandidate);
+}
+
+// Resolves canonical base family ONLY when a constrained rule in this file
+// establishes a base-family relationship (never calls extractValidatedInclusionFreeStoneStem
+// or resolveCanonicalBaseFamilyForStoneCandidate, never uses blanket last-word heuristics,
+// and never invents mappings for unresolved multiword/variety names).
 function resolveCanonicalBaseFamilyWithoutInclusionSplit(rawCandidate) {
   if (typeof rawCandidate !== "string") return "";
   const cleaned = cleanStoneFamilyShape(rawCandidate.trim());
@@ -202,17 +213,11 @@ function resolveCanonicalBaseFamilyWithoutInclusionSplit(rawCandidate) {
   ) {
     return "";
   }
-  const directPicklist = findMatchedPicklistStoneFamilyOption(cleaned);
-  if (directPicklist) {
-    return directPicklist;
-  }
-  const extracted = extractLastBaseRockWordFromPlainSection(cleaned);
-  if (extracted && extracted !== "Unknown") {
-    const extractedPicklist = findMatchedPicklistStoneFamilyOption(extracted);
-    if (extractedPicklist) {
-      return extractedPicklist;
-    }
-  }
+
+  // Constrained rule 1: prefix-derived material via getDerivedMaterial verified as a
+  // picklist entry (e.g. "Red Jasper" -> "Jasper"), without claiming unverified
+  // prefix-only chains like "Blue Lace Agate" -> "Agate" when intermediate stripping
+  // requires unmapped heuristics.
   const derived = getDerivedMaterial(cleaned);
   if (derived && derived !== cleaned) {
     const derivedPicklist = findMatchedPicklistStoneFamilyOption(derived);
@@ -220,6 +225,24 @@ function resolveCanonicalBaseFamilyWithoutInclusionSplit(rawCandidate) {
       return derivedPicklist;
     }
   }
+
+  // Constrained rule 2: direct picklist match that is already a base family
+  // (i.e. getDerivedMaterial is unchanged or resolves to itself, and no distinct
+  // base family is derived from it). Variety entries in DROPDOWN_OPTIONS.stone_family
+  // (such as "Red Jasper") are NOT automatically treated as their own base family
+  // when a supported base family ("Jasper") is derived above.
+  const directPicklist = findMatchedPicklistStoneFamilyOption(cleaned);
+  if (directPicklist) {
+    const derivedOfDirect = getDerivedMaterial(directPicklist);
+    if (!derivedOfDirect || derivedOfDirect.toLowerCase() === directPicklist.toLowerCase()) {
+      return directPicklist;
+    }
+    const parentOfDirect = findMatchedPicklistStoneFamilyOption(derivedOfDirect);
+    if (!parentOfDirect) {
+      return directPicklist;
+    }
+  }
+
   return "";
 }
 
@@ -241,11 +264,11 @@ function splitLeadingInclusionClauses(cleanedStr) {
 }
 
 /**
- * Separates a trailing `with <inclusion...>` qualifier ONLY when the remaining
- * leading stone identity validates under existing canonical stone-family/variety
- * rules (while preserving any full phrase that is itself a direct picklist option).
- * Returns `""` when no `with ...` clause is present or when the remaining stem is
- * ambiguous/unrecognized so unsupported names stay held without guessing.
+- Separates a trailing `with <inclusion...>` qualifier ONLY when the remaining
+- leading stone identity validates under existing canonical stone-family/variety
+- rules (while preserving any full phrase that is itself a direct picklist option).
+- Returns `""` when no `with ...` clause is present or when the remaining stem is
+- ambiguous/unrecognized so unsupported names stay held without guessing.
  */
 export function extractValidatedInclusionFreeStoneStem(rawCandidate) {
   if (typeof rawCandidate !== "string") return "";
@@ -276,7 +299,10 @@ export function extractValidatedInclusionFreeStoneStem(rawCandidate) {
     ) {
       continue;
     }
-    if (resolveCanonicalBaseFamilyWithoutInclusionSplit(stem) !== "") {
+    if (
+      resolveCanonicalBaseFamilyWithoutInclusionSplit(stem) !== "" ||
+      findRecognizedPicklistIdentity(stem) !== ""
+    ) {
       return stem;
     }
   }
@@ -284,12 +310,12 @@ export function extractValidatedInclusionFreeStoneStem(rawCandidate) {
 }
 
 /**
- * Resolves the canonical stone-identity stem for a specific variety or stone
- * candidate: returns the validated inclusion-free variety stem when a trailing
- * `with <inclusion...>` qualifier was separated (e.g. `"Leopard Rhyolite with Mica"`
- * -> `"Leopard Rhyolite"`), or the shape-cleaned stone string itself when it
- * directly validates under canonical stone rules. Returns `""` for unvalidated
- * or ambiguous strings.
+- Resolves the canonical stone-identity stem for a specific variety or stone
+- candidate: returns the validated inclusion-free variety stem when a trailing
+- `with <inclusion...>` qualifier was separated (e.g. `"Leopard Rhyolite with Mica"`
+- -> `"Leopard Rhyolite"`), or the shape-cleaned stone string itself when it
+- directly validates under canonical stone rules. Returns `""` for unvalidated
+- or ambiguous strings.
  */
 export function resolveValidatedStoneVarietyStem(rawCandidate) {
   if (typeof rawCandidate !== "string") return "";
@@ -368,6 +394,10 @@ export function resolvePicklistStoneFamily(rawFamily) {
 
   const inclusionFreeStem = extractValidatedInclusionFreeStoneStem(cleaned);
   if (inclusionFreeStem) {
+    const stemDirectMatch = findMatchedPicklistStoneFamilyOption(inclusionFreeStem);
+    if (stemDirectMatch) {
+      return stemDirectMatch;
+    }
     const stemBaseFamily = resolveCanonicalBaseFamilyWithoutInclusionSplit(inclusionFreeStem);
     if (stemBaseFamily) {
       return stemBaseFamily;
@@ -411,14 +441,12 @@ export function resolveCanonicalBaseFamilyForStoneCandidate(rawCandidate) {
     return "";
   }
 
-  const directPicklistMatch = findMatchedPicklistStoneFamilyOption(cleaned);
-  if (directPicklistMatch) {
-    return directPicklistMatch;
-  }
-
   const inclusionFreeStem = extractValidatedInclusionFreeStoneStem(cleaned);
   if (inclusionFreeStem) {
-    return resolveCanonicalBaseFamilyWithoutInclusionSplit(inclusionFreeStem);
+    const stemBaseFamily = resolveCanonicalBaseFamilyWithoutInclusionSplit(inclusionFreeStem);
+    if (stemBaseFamily) {
+      return stemBaseFamily;
+    }
   }
 
   return resolveCanonicalBaseFamilyWithoutInclusionSplit(cleaned);
@@ -452,13 +480,13 @@ export function isValidatedSpecificVarietyOfBaseFamily(rawCandidate, targetBaseF
 }
 
 /**
- * Returns the ordered exact authoritative-DB lookup keys (`lowercase`) that are
- * allowed to satisfy a validated specific stone variety without degrading to its
- * generic base family:
- *   1) Full shape-cleaned candidate (e.g. `"leopard rhyolite with mica inclusions"`)
- *   2) Validated inclusion-free variety stem when distinct and still a specific
- *      variety of the same base family (e.g. `"leopard rhyolite"`)
- * Never includes the generic base family (e.g. `"rhyolite"`).
+- Returns the ordered exact authoritative-DB lookup keys (`lowercase`) that are
+- allowed to satisfy a validated specific stone variety without degrading to its
+- generic base family:
+-   1) Full shape-cleaned candidate (e.g. `"leopard rhyolite with mica inclusions"`)
+-   2) Validated inclusion-free variety stem when distinct and still a specific
+-      variety of the same base family (e.g. `"leopard rhyolite"`)
+- Never includes the generic base family (e.g. `"rhyolite"`).
  */
 export function buildAllowedSpecificVarietyDbMatchNames(rawCandidate, targetBaseFamily = "") {
   if (typeof rawCandidate !== "string") return [];
@@ -494,7 +522,10 @@ export function buildAllowedSpecificVarietyDbMatchNames(rawCandidate, targetBase
 }
 
 function isConfirmedPicklistOrVarietyStoneIdentity(rawCandidate) {
-  return resolveCanonicalBaseFamilyForStoneCandidate(rawCandidate) !== "";
+  return (
+    findRecognizedPicklistIdentity(rawCandidate) !== "" ||
+    resolveCanonicalBaseFamilyForStoneCandidate(rawCandidate) !== ""
+  );
 }
 
 const EXACT_CANONICAL_ROCK_COMPOSITION_LABELS = Object.freeze({
@@ -522,26 +553,26 @@ const EXACT_CANONICAL_ROCK_COMPOSITION_LABELS = Object.freeze({
 });
 
 /**
- * Bounded canonical normalization for the 4 producer-backed standardized
- * geology reference companions (`shopify.crystal-system`, `shopify.mineral-class`,
- * `shopify.rock-composition`, `shopify.rock-formation`).
+- Bounded canonical normalization for the 4 producer-backed standardized
+- geology reference companions (`shopify.crystal-system`, `shopify.mineral-class`,
+- `shopify.rock-composition`, `shopify.rock-formation`).
  *
- * - Full descriptive DB strings remain untouched in `custom.*`.
- * - Maps only unambiguous observed equivalents:
- *     * `shopify.crystal-system`: `"Trigonal (Microcrystalline Quartz)"` -> `"Trigonal"`
- *     * `shopify.mineral-class`: `"Silicate"` / `"Silicate (Quartz Group)"` -> `"Silicates"`
- *     * `shopify.rock-composition`: maps ONLY when `confirmedRockIdentity` (from
- *       confirmed current stone identity/provenance) or `rawGeoStr` itself is an
- *       exact canonical rock composition label (e.g. `"Jasper"`). Never maps generic
- *       `SiO2` / chemical descriptions to a rock identity when stone identity is
- *       not an exact canonical rock label; retains the original descriptive string
- *       so downstream resolution holds it with a clear diagnostic reason.
- *     * `shopify.rock-formation`: maps exact `"Sedimentary"` or the accepted
- *       combined Geo Library phrase `"Sedimentary / Hydrothermal precipitation"`
- *       (ignoring case and permitting whitespace around `/`) -> `"Sedimentary"`.
- *       All other multi-mechanism or unrecognized formation strings remain as-is
- *       so downstream resolution holds them as ambiguous/unmatched without global
- *       hydrothermal stripping or arbitrary mixed-label classification.
+- - Full descriptive DB strings remain untouched in `custom.*`.
+- - Maps only unambiguous observed equivalents:
+-     * `shopify.crystal-system`: `"Trigonal (Microcrystalline Quartz)"` -> `"Trigonal"`
+-     * `shopify.mineral-class`: `"Silicate"` / `"Silicate (Quartz Group)"` -> `"Silicates"`
+-     * `shopify.rock-composition`: maps ONLY when `confirmedRockIdentity` (from
+-       confirmed current stone identity/provenance) or `rawGeoStr` itself is an
+-       exact canonical rock composition label (e.g. `"Jasper"`). Never maps generic
+-       `SiO2` / chemical descriptions to a rock identity when stone identity is
+-       not an exact canonical rock label; retains the original descriptive string
+-       so downstream resolution holds it with a clear diagnostic reason.
+-     * `shopify.rock-formation`: maps exact `"Sedimentary"` or the accepted
+-       combined Geo Library phrase `"Sedimentary / Hydrothermal precipitation"`
+-       (ignoring case and permitting whitespace around `/`) -> `"Sedimentary"`.
+-       All other multi-mechanism or unrecognized formation strings remain as-is
+-       so downstream resolution holds them as ambiguous/unmatched without global
+-       hydrothermal stripping or arbitrary mixed-label classification.
  */
 export function normalizeCanonicalGeologyReferenceCandidate(
   geoKey,
@@ -1503,12 +1534,24 @@ function resolveBenchV2MaterialAndFamilyContext({
         )
       : "";
 
+  const canonicalLockedFamily =
+    idOrigin?.explicitStoneFamily && currentData.stone_family
+      ? (resolveCanonicalBaseFamilyForStoneCandidate(currentData.stone_family) ||
+          resolvePicklistStoneFamily(currentData.stone_family))
+      : "";
+  const canonicalVisFamily = rawVisStoneFamily
+    ? (resolveCanonicalBaseFamilyForStoneCandidate(rawVisStoneFamily) ||
+        normalizedVisStoneFamily)
+    : "";
+  const canonicalTitleFamily = titleDerivedStoneFamily
+    ? (resolveCanonicalBaseFamilyForStoneCandidate(titleDerivedStoneFamily) ||
+        titleDerivedStoneFamily)
+    : "";
+
   const effectiveBaseFamily =
-    (idOrigin?.explicitStoneFamily && currentData.stone_family
-      ? resolvePicklistStoneFamily(currentData.stone_family)
-      : "") ||
-    normalizedVisStoneFamily ||
-    titleDerivedStoneFamily ||
+    canonicalLockedFamily ||
+    canonicalVisFamily ||
+    canonicalTitleFamily ||
     "";
 
   // If Vision echoed a bare base family (e.g. "Jasper") while the 3-segment title carries
@@ -1519,10 +1562,13 @@ function resolveBenchV2MaterialAndFamilyContext({
     cleanTitleStoneVariety &&
     effectiveBaseFamily &&
     cleanTitleStoneVariety.toLowerCase() !== effectiveBaseFamily.toLowerCase() &&
-    resolvePicklistStoneFamily(
-      extractStoneName(cleanTitleStoneVariety) !== "Unknown"
-        ? extractStoneName(cleanTitleStoneVariety)
-        : cleanTitleStoneVariety
+    (
+      resolveCanonicalBaseFamilyForStoneCandidate(cleanTitleStoneVariety) ||
+      resolvePicklistStoneFamily(
+        extractStoneName(cleanTitleStoneVariety) !== "Unknown"
+          ? extractStoneName(cleanTitleStoneVariety)
+          : cleanTitleStoneVariety
+      )
     ).toLowerCase() === effectiveBaseFamily.toLowerCase()
   );
 
@@ -1577,18 +1623,18 @@ function resolveBenchV2MaterialAndFamilyContext({
     rawTitleSegments,
     rawTitleStoneSegment,
     cleanTitleStoneVariety,
-    normalizedVisStoneFamily,
-    titleDerivedStoneFamily,
+    normalizedVisStoneFamily: canonicalVisFamily || normalizedVisStoneFamily,
+    titleDerivedStoneFamily: canonicalTitleFamily || titleDerivedStoneFamily,
     effectiveBaseFamily,
     materialProposal
   };
 }
 
 /**
- * Computes the exact `custom.material` value that `buildBenchV2ProducerProposals`
- * will stage for the current scan inputs, using the identical precedence rules as
- * `buildBenchV2ProducerProposals` (operator lock -> `rawVisMaterial` ->
- * `rawVisPrimaryMedium` -> 3-segment title variety).
+- Computes the exact `custom.material` value that `buildBenchV2ProducerProposals`
+- will stage for the current scan inputs, using the identical precedence rules as
+- `buildBenchV2ProducerProposals` (operator lock -> `rawVisMaterial` ->
+- `rawVisPrimaryMedium` -> 3-segment title variety).
  */
 export function resolveBenchV2ProducedMaterialCandidate({
   idOrigin,
