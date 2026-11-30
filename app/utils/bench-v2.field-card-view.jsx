@@ -11,6 +11,7 @@ import {
 import {
   formatRawBaselineValueForInspection,
   getShortPlainNotice,
+  hasCategoryIneligibleDisplayContext,
   stripPermittedCategoryConstraintsFromNotice
 } from "./bench-v2.field-filters.jsx";
 import {
@@ -64,13 +65,7 @@ function formatCardCategoryIneligibleDisplayText(row, candidateText) {
   if (typeof candidateText !== "string" || candidateText === "") {
     return candidateText;
   }
-  const hasIneligibleContext =
-    row?.isConfirmedCategoryIneligible === true ||
-    row?.baselineObservation?.categoryEligibility?.status ===
-      "category_ineligible" ||
-    (/\bis not eligible for product category\b/i.test(candidateText) &&
-      /\(permitted category constraints:[^)]*\)/i.test(candidateText));
-  if (!hasIneligibleContext) {
+  if (!hasCategoryIneligibleDisplayContext(row, candidateText)) {
     return candidateText;
   }
   return stripPermittedCategoryConstraintsFromNotice(candidateText);

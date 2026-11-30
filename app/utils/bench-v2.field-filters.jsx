@@ -45,6 +45,8 @@ const ACTIONABLE_UNRESOLVED_SCAN_DISPOSITIONS = Object.freeze(
 const MULTILINE_SCOPED_DESTINATION_ERROR_REGEX = /^\[([^\]]+)\]\s*([\s\S]+)$/;
 const PERMITTED_CATEGORY_CONSTRAINTS_SUFFIX_REGEX =
   /\s*\(permitted category constraints:[^)]*\)/gi;
+const DEFINITION_CONSTRAINTS_BRACKET_LIST_REGEX =
+  /(\bCategory constraint mismatch on\s+[^\s:]+\s*:\s*product category\s+(?:"[^"]*"|\S+)\s+is not permitted)\s+by definition constraints\s*\[[^\]]*\]/gi;
 
 function normalizeCategoryIdOrNull(catObj) {
   if (!catObj || typeof catObj !== "object" || Array.isArray(catObj)) {
@@ -526,20 +528,27 @@ export function cleanFieldHeading(rawLabel) {
 
 export function stripPermittedCategoryConstraintsFromNotice(reasonText) {
   if (typeof reasonText !== "string") return reasonText;
-  return reasonText.replace(PERMITTED_CATEGORY_CONSTRAINTS_SUFFIX_REGEX, "");
+  return reasonText
+    .replace(PERMITTED_CATEGORY_CONSTRAINTS_SUFFIX_REGEX, "")
+    .replace(DEFINITION_CONSTRAINTS_BRACKET_LIST_REGEX, "$1");
 }
 
-function hasCategoryIneligibleDisplayContext(row, candidateText) {
+export function hasCategoryIneligibleDisplayContext(row, candidateText) {
   if (
     row?.isConfirmedCategoryIneligible === true ||
     row?.baselineObservation?.categoryEligibility?.status === "category_ineligible"
   ) {
     return true;
   }
+  if (typeof candidateText !== "string" || candidateText === "") {
+    return false;
+  }
   return (
-    typeof candidateText === "string" &&
-    /\bis not eligible for product category\b/i.test(candidateText) &&
-    /\(permitted category constraints:[^)]*\)/i.test(candidateText)
+    (/\bis not eligible for product category\b/i.test(candidateText) &&
+      /\(permitted category constraints:[^)]*\)/i.test(candidateText)) ||
+    (/\bCategory constraint mismatch on\s+[^\s:]+\s*:\s*product category\s+(?:"[^"]*"|\S+)\s+is not permitted\s+by definition constraints\s*\[[^\]]*\]/i.test(
+      candidateText
+    ))
   );
 }
 
