@@ -33,11 +33,14 @@ export const BENCH_V2_FILTER_OPTIONS = Object.freeze([
   { label: "Source: Manual", value: "Manual" }
 ]);
 
+export const CATEGORY_OR_INCOMPLETE_REF_HELD_DISPOSITION =
+  "Held (category-ineligible or incomplete reference evidence)";
+
 const ACTIONABLE_UNRESOLVED_SCAN_DISPOSITIONS = Object.freeze(
   new Set([
     "Rejected (invalid)",
     "Held (no unique/equivalent verified reference entry match)",
-    "Held (category-ineligible or incomplete reference evidence)",
+    CATEGORY_OR_INCOMPLETE_REF_HELD_DISPOSITION,
     "Pending verified reference choices (will resolve automatically when ready)"
   ])
 );
@@ -258,7 +261,7 @@ function inspectBoundResolutionCategoryIneligibility(
   return { hasValidResolutionSource: false, confirmedIneligible: false };
 }
 
-function isRowConfirmedCategoryIneligible({
+export function isRowConfirmedCategoryIneligible({
   contract,
   baselineObservation: obs,
   currentBaseline = null,
@@ -328,13 +331,62 @@ function isRowConfirmedCategoryIneligible({
   return true;
 }
 
+export function shouldSuppressConfirmedCategoryIneligibleNoOpScanHold({
+  disposition,
+  contract,
+  baselineObservation,
+  currentBaseline = null,
+  activeProductId = null,
+  isConfirmedCategoryIneligible = null,
+  hasProposalKey = false,
+  heldAiAlternative = null,
+  isApproved = false,
+  isKeepOriginal = false,
+  hasSaveErrorOrConflict = false
+}) {
+  const normalizedDisposition =
+    typeof disposition === "string" ? disposition.trim() : "";
+  if (normalizedDisposition !== CATEGORY_OR_INCOMPLETE_REF_HELD_DISPOSITION) {
+    return false;
+  }
+
+  if (
+    Boolean(hasProposalKey) ||
+    Boolean(heldAiAlternative) ||
+    Boolean(isApproved) ||
+    Boolean(isKeepOriginal) ||
+    Boolean(hasSaveErrorOrConflict)
+  ) {
+    return false;
+  }
+
+  const confirmedIneligible =
+    typeof isConfirmedCategoryIneligible === "boolean"
+      ? isConfirmedCategoryIneligible
+      : isRowConfirmedCategoryIneligible({
+          contract,
+          baselineObservation,
+          currentBaseline,
+          activeProductId
+        });
+
+  return confirmedIneligible === true;
+}
+
 export function evaluateActionableScanProposalMeta({
   contract,
   baselineObservation,
-  hasProposalKey,
-  proposedValue,
+  hasProposalKey = false,
+  proposedValue = "",
   scanProposalMeta,
-  verifiedInLastSave = false
+  verifiedInLastSave = false,
+  currentBaseline = null,
+  activeProductId = null,
+  isConfirmedCategoryIneligible = null,
+  heldAiAlternative = null,
+  isApproved = false,
+  isKeepOriginal = false,
+  hasSaveErrorOrConflict = false
 }) {
   if (!contract || isParkedOrProtectedDrawerId(contract.drawerId)) {
     return null;
@@ -355,6 +407,24 @@ export function evaluateActionableScanProposalMeta({
   }
 
   if (verifiedInLastSave) {
+    return null;
+  }
+
+  if (
+    shouldSuppressConfirmedCategoryIneligibleNoOpScanHold({
+      disposition,
+      contract,
+      baselineObservation,
+      currentBaseline,
+      activeProductId,
+      isConfirmedCategoryIneligible,
+      hasProposalKey,
+      heldAiAlternative,
+      isApproved,
+      isKeepOriginal,
+      hasSaveErrorOrConflict
+    })
+  ) {
     return null;
   }
 
@@ -560,11 +630,15 @@ export function getShortPlainNotice(row, isRefChoicesBusy = false) {
     referenceEvidence,
     hasProposalKey,
     proposedValue,
+    heldAiAlternative,
     scanProposalMeta,
     actionableScanMeta,
     validation,
     fidelityCheck,
-    isKeepOriginal
+    isApproved,
+    isKeepOriginal,
+    hasSaveErrorOrConflict,
+    isConfirmedCategoryIneligible
   } = row;
 
   const resolvedActionableScanMeta =
@@ -576,7 +650,15 @@ export function getShortPlainNotice(row, isRefChoicesBusy = false) {
           hasProposalKey,
           proposedValue,
           scanProposalMeta,
-          verifiedInLastSave: false
+          verifiedInLastSave: false,
+          isConfirmedCategoryIneligible:
+            typeof isConfirmedCategoryIneligible === "boolean"
+              ? isConfirmedCategoryIneligible
+              : null,
+          heldAiAlternative,
+          isApproved,
+          isKeepOriginal,
+          hasSaveErrorOrConflict
         });
 
   if (!obs.evidenceAvailable) {
@@ -849,7 +931,8 @@ export function matchesBenchV2Filter(row, activeFilter) {
     isApproved,
     isKeepOriginal,
     fidelityCheck,
-    hasSaveErrorOrConflict
+    hasSaveErrorOrConflict,
+    isConfirmedCategoryIneligible
   } = row;
 
   const isBlankBaseline =
@@ -885,7 +968,15 @@ export function matchesBenchV2Filter(row, activeFilter) {
           hasProposalKey,
           proposedValue,
           scanProposalMeta,
-          verifiedInLastSave: false
+          verifiedInLastSave: false,
+          isConfirmedCategoryIneligible:
+            typeof isConfirmedCategoryIneligible === "boolean"
+              ? isConfirmedCategoryIneligible
+              : null,
+          heldAiAlternative,
+          isApproved,
+          isKeepOriginal,
+          hasSaveErrorOrConflict
         });
 
   if (activeFilter === "Blank") {
@@ -1131,6 +1222,7 @@ export function evaluateAndFilterBenchV2Drawers({
         keepOriginalMapForProduct: currentKeepOriginalMap
       });
 
+      const obs = baseEval.baselineObservation;
       const rawPropEntry = currentProposedMap[destKey];
       const proposalOrigin =
         rawPropEntry && typeof rawPropEntry === "object" && rawPropEntry.origin === "AI"
@@ -1172,17 +1264,55 @@ export function evaluateAndFilterBenchV2Drawers({
           activeSaveReportForCurrentProduct.verifiedDestinations.includes(destKey)
       );
 
+      const isConfirmedCategoryIneligible = isRowConfirmedCategoryIneligible({
+        contract: fieldContract,
+        baselineObservation: obs,
+        currentBaseline,
+        activeProductId
+      });
+
+      const keepOrigRec = currentKeepOriginalMap?.[destKey] || null;
+      const rawUnstagedScanCandidateValue =
+        !baseEval.hasProposalKey &&
+        scanProposalMeta &&
+        typeof scanProposalMeta === "object" &&
+        !Array.isArray(scanProposalMeta) &&
+        typeof scanProposalMeta.value === "string"
+          ? scanProposalMeta.value.trim()
+          : "";
+
+      const hasValidKeepOriginalForScanCandidate = Boolean(
+        !baseEval.hasProposalKey &&
+          rawUnstagedScanCandidateValue !== "" &&
+          isKeepOriginalRecordValid({
+            keepOriginalRecord: keepOrigRec,
+            productId: activeProductId,
+            destinationKey: destKey,
+            currentProposedValue: rawUnstagedScanCandidateValue,
+            baselineSnapshot: currentBaseline
+          })
+      );
+
+      const hasAnyKeepOriginalDecision = Boolean(
+        baseEval.isKeepOriginal || hasValidKeepOriginalForScanCandidate
+      );
+
       const rawActionableScanMeta = evaluateActionableScanProposalMeta({
         contract: fieldContract,
-        baselineObservation: baseEval.baselineObservation,
+        baselineObservation: obs,
         hasProposalKey: baseEval.hasProposalKey,
         proposedValue: baseEval.proposedValue,
         scanProposalMeta,
-        verifiedInLastSave
+        verifiedInLastSave,
+        currentBaseline,
+        activeProductId,
+        isConfirmedCategoryIneligible,
+        heldAiAlternative,
+        isApproved: baseEval.isApproved,
+        isKeepOriginal: hasAnyKeepOriginalDecision,
+        hasSaveErrorOrConflict
       });
 
-      const obs = baseEval.baselineObservation;
-      const keepOrigRec = currentKeepOriginalMap?.[destKey] || null;
       const unstagedCandidateValue =
         !baseEval.hasProposalKey &&
         rawActionableScanMeta &&
@@ -1193,13 +1323,7 @@ export function evaluateAndFilterBenchV2Drawers({
       const isKeepOriginalForUnstagedCandidate = Boolean(
         !baseEval.hasProposalKey &&
           unstagedCandidateValue !== "" &&
-          isKeepOriginalRecordValid({
-            keepOriginalRecord: keepOrigRec,
-            productId: activeProductId,
-            destinationKey: destKey,
-            currentProposedValue: unstagedCandidateValue,
-            baselineSnapshot: currentBaseline
-          })
+          hasValidKeepOriginalForScanCandidate
       );
 
       const effectiveIsKeepOriginal = Boolean(
@@ -1319,13 +1443,6 @@ export function evaluateAndFilterBenchV2Drawers({
       const canSelectKeepOriginal = Boolean(
         canSelectKeepOriginalForStagedDraft || canSelectKeepOriginalForUnstagedCandidate
       );
-
-      const isConfirmedCategoryIneligible = isRowConfirmedCategoryIneligible({
-        contract: fieldContract,
-        baselineObservation: obs,
-        currentBaseline,
-        activeProductId
-      });
 
       const enrichedRow = {
         ...baseEval,

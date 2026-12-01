@@ -19,7 +19,8 @@ import {
   isExactProductGid
 } from "./bench-v2.contract.jsx";
 import {
-  evaluateActionableScanProposalMeta
+  evaluateActionableScanProposalMeta,
+  isRowConfirmedCategoryIneligible
 } from "./bench-v2.field-filters.jsx";
 import {
   REGISTRY_BY_OWNER_IDENTITY,
@@ -601,7 +602,8 @@ export function useBenchV2LiveTelemetryPublisher({
           effectiveStatusReason,
           plainLabel,
           readableSaved,
-          canSelectKeepOriginal
+          canSelectKeepOriginal,
+          isConfirmedCategoryIneligible
         } = row;
 
         const destKey = contract.destinationKey;
@@ -639,6 +641,16 @@ export function useBenchV2LiveTelemetryPublisher({
           activeSaveReportForCurrentProduct?.unconfirmedDestinations?.includes(destKey)
         );
 
+        const resolvedConfirmedCategoryIneligible =
+          typeof isConfirmedCategoryIneligible === "boolean"
+            ? isConfirmedCategoryIneligible
+            : isRowConfirmedCategoryIneligible({
+                contract,
+                baselineObservation: obs,
+                currentBaseline,
+                activeProductId
+              });
+
         const resolvedActionableScanMeta =
           actionableScanMeta !== undefined
             ? actionableScanMeta
@@ -648,7 +660,14 @@ export function useBenchV2LiveTelemetryPublisher({
                 hasProposalKey,
                 proposedValue,
                 scanProposalMeta,
-                verifiedInLastSave: Boolean(!hasProposalKey && verifiedInLastRepair)
+                verifiedInLastSave: Boolean(!hasProposalKey && verifiedInLastRepair),
+                currentBaseline,
+                activeProductId,
+                isConfirmedCategoryIneligible: resolvedConfirmedCategoryIneligible,
+                heldAiAlternative,
+                isApproved,
+                isKeepOriginal,
+                hasSaveErrorOrConflict
               });
 
         const hasActionableUnresolvedScanCandidate = Boolean(
