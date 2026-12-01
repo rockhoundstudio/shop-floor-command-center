@@ -346,6 +346,171 @@ export function buildStandardizedBaselineContextSignature(
   return `${productId}::${catState}:${catId}:${catFullName}::${mfComplete}::${defsComplete}::${catComplete}::${mfReadErr}::${defReadErrs}::${topErrs}::${perDestParts}`;
 }
 
+/**
+ * Builds a structural baseline signature (product, category, read completeness,
+ * live PRODUCT definitions, constraints, category eligibility, and conflicting
+ * stored metafield types - excluding stored metafield value/presence and
+ * matching stored types) solely to bound post-Save auto-refresh suppression so
+ * absent/present value transitions do not break suppression while a genuine
+ * category, definition, constraint, or stored-type conflict still auto-loads.
+ */
+function buildPostSaveSuppressionStructureSig(
+  baselineSnap,
+  supportedBareKeys = ACTIVE_BENCH_V2_SUPPORTED_BARE_KEYS
+) {
+  if (!baselineSnap || typeof baselineSnap !== "object") return "no_baseline";
+  const productId =
+    typeof baselineSnap.productId === "string" && baselineSnap.productId.trim() !== ""
+      ? baselineSnap.productId.trim()
+      : "no_product";
+  const hasCatObj =
+    baselineSnap.productCategory && typeof baselineSnap.productCategory === "object";
+  const catState =
+    baselineSnap.productCategory === undefined
+      ? "cat_missing"
+      : baselineSnap.productCategory === null
+        ? "cat_null"
+        : "cat_object";
+  const catId =
+    hasCatObj && typeof baselineSnap.productCategory.id === "string"
+      ? baselineSnap.productCategory.id
+      : "";
+  const catFullName =
+    hasCatObj && typeof baselineSnap.productCategory.fullName === "string"
+      ? baselineSnap.productCategory.fullName
+      : "";
+  const mfComplete =
+    baselineSnap.metafieldsReadComplete === true
+      ? "complete"
+      : baselineSnap.metafieldsReadComplete === false
+        ? "incomplete"
+        : "unknown";
+  const defsComplete =
+    baselineSnap.defsReadComplete === true
+      ? "complete"
+      : baselineSnap.defsReadComplete === false
+        ? "incomplete"
+        : "unknown";
+  const catComplete =
+    baselineSnap.productCategoryReadComplete === true
+      ? "complete"
+      : baselineSnap.productCategoryReadComplete === false
+        ? "incomplete"
+        : "unknown";
+  const mfReadErr =
+    typeof baselineSnap.metafieldsReadError === "string"
+      ? baselineSnap.metafieldsReadError
+      : "";
+  const defReadErrs = Array.isArray(baselineSnap.defReadErrors)
+    ? baselineSnap.defReadErrors.map((e) => String(e ?? "")).join(";")
+    : "no_def_err_array";
+  const topErrs = Array.isArray(baselineSnap.errors)
+    ? baselineSnap.errors.map((e) => String(e ?? "")).join(";")
+    : "no_top_err_array";
+
+  const hasLiveDefsMap = Boolean(
+    baselineSnap.liveDefinitions &&
+      typeof baselineSnap.liveDefinitions === "object" &&
+      !Array.isArray(baselineSnap.liveDefinitions)
+  );
+  const hasEligMap = Boolean(
+    baselineSnap.categoryEligibilityByDestination &&
+      typeof baselineSnap.categoryEligibilityByDestination === "object" &&
+      !Array.isArray(baselineSnap.categoryEligibilityByDestination)
+  );
+  const hasConstraintErrMap = Boolean(
+    baselineSnap.constraintErrorsByDestination &&
+      typeof baselineSnap.constraintErrorsByDestination === "object" &&
+      !Array.isArray(baselineSnap.constraintErrorsByDestination)
+  );
+  const hasMfTypesMap = Boolean(
+    baselineSnap.currentMetafieldTypes &&
+      typeof baselineSnap.currentMetafieldTypes === "object" &&
+      !Array.isArray(baselineSnap.currentMetafieldTypes)
+  );
+
+  const filteredCandidateBareKeys = Array.isArray(supportedBareKeys)
+    ? supportedBareKeys.filter(
+        (k) =>
+          AUTHORITATIVE_SUPPORTED_BARE_KEY_SET.has(k) &&
+          BENCH_V2_CONNECTED_STANDARDIZED_DESTINATIONS.has(`shopify.${k}`)
+      )
+    : [];
+
+  const keysToInspect =
+    filteredCandidateBareKeys.length > 0
+      ? filteredCandidateBareKeys
+      : ACTIVE_BENCH_V2_SUPPORTED_BARE_KEYS;
+
+  const perDestParts = keysToInspect
+    .map((k) => {
+      const dest = `shopify.${k}`;
+      const hasDef =
+        hasLiveDefsMap &&
+        Object.prototype.hasOwnProperty.call(baselineSnap.liveDefinitions, dest) &&
+        baselineSnap.liveDefinitions[dest] !== undefined &&
+        baselineSnap.liveDefinitions[dest] !== null;
+      const def = hasDef ? baselineSnap.liveDefinitions[dest] : null;
+      const defConstraints =
+        def && def.constraints && typeof def.constraints === "object"
+          ? def.constraints
+          : null;
+      const constraintVals = Array.isArray(defConstraints?.values)
+        ? defConstraints.values.map((v) => String(v ?? "")).join(",")
+        : "no_vals";
+
+      const hasElig =
+        hasEligMap &&
+        Object.prototype.hasOwnProperty.call(
+          baselineSnap.categoryEligibilityByDestination,
+          dest
+        ) &&
+        baselineSnap.categoryEligibilityByDestination[dest] !== undefined &&
+        baselineSnap.categoryEligibilityByDestination[dest] !== null;
+      const elig = hasElig ? baselineSnap.categoryEligibilityByDestination[dest] : null;
+
+      const constraintErr =
+        hasConstraintErrMap &&
+        Object.prototype.hasOwnProperty.call(
+          baselineSnap.constraintErrorsByDestination,
+          dest
+        )
+          ? String(baselineSnap.constraintErrorsByDestination[dest] ?? "")
+          : "";
+
+      const rawStoredType =
+        hasMfTypesMap &&
+        Object.prototype.hasOwnProperty.call(baselineSnap.currentMetafieldTypes, dest) &&
+        baselineSnap.currentMetafieldTypes[dest] !== undefined &&
+        baselineSnap.currentMetafieldTypes[dest] !== null
+          ? String(baselineSnap.currentMetafieldTypes[dest]).trim()
+          : "";
+      const liveDefType = typeof def?.type === "string" ? def.type.trim() : "";
+      const conflictingStoredType =
+        rawStoredType !== "" && rawStoredType !== liveDefType ? rawStoredType : "";
+
+      return JSON.stringify([
+        dest,
+        hasLiveDefsMap ? (hasDef ? "def_present" : "def_absent") : "defs_map_missing",
+        def?.id || "",
+        def?.type || "",
+        def?.restrictedMetaobjectDefinitionId || def?.requiredDefinitionId || "",
+        defConstraints
+          ? `${String(defConstraints.hasConstraints)}:${defConstraints.key || ""}:${String(defConstraints.isComplete)}:${defConstraints.error || ""}:${constraintVals}`
+          : "no_constraints_obj",
+        hasEligMap ? (hasElig ? "elig_present" : "elig_absent") : "elig_map_missing",
+        elig
+          ? `${String(elig.isComplete)}:${String(elig.isEligible)}:${elig.status || ""}:${elig.matchedConstraintValue || ""}:${elig.reason || ""}`
+          : "no_elig_obj",
+        constraintErr,
+        conflictingStoredType
+      ]);
+    })
+    .join("|");
+
+  return `${productId}::${catState}:${catId}:${catFullName}::${mfComplete}::${defsComplete}::${catComplete}::${mfReadErr}::${defReadErrs}::${topErrs}::${perDestParts}`;
+}
+
 export function buildAutoRefChoicesAttemptKey(
   benchSessionId,
   productId,
@@ -822,6 +987,8 @@ export function useStandardizedReferenceChoiceLoader({
   getLatestBaselineForProduct,
   getStagedCandidatesForProduct,
   isExternalBusy = false,
+  isWriterBusy = false,
+  isBaselineReloading = false,
   onPrevalidationNotice = null,
   onClearNotice = null,
   requestedDestinations = null,
@@ -843,6 +1010,13 @@ export function useStandardizedReferenceChoiceLoader({
   const autoRefChoicesAttemptedKeysRef = useRef(new Set());
   const pendingStaleRecoveryByProductRef = useRef({});
   const staleDiscardAutoRecoveryCountByAttemptKeyRef = useRef(new Map());
+
+  // Tracks active Save transitions per product so post-Save baseline updates and
+  // post-Save revalidation do not auto-launch a reference-choices refresh, while
+  // keeping initial load, product switch, category/definition changes, AI Scan,
+  // and manual Retry Reference Choices intact.
+  const writerActiveForProductRef = useRef(null);
+  const postSaveAutoSuppressByProductRef = useRef({});
 
   const refChoicesFetcherRef = useRef(refChoicesFetcher);
   refChoicesFetcherRef.current = refChoicesFetcher;
@@ -897,6 +1071,87 @@ export function useStandardizedReferenceChoiceLoader({
       ),
     [rawBaseline, destinationPolicy]
   );
+
+  const currentBaselineStructureSig = React.useMemo(
+    () =>
+      buildPostSaveSuppressionStructureSig(
+        rawBaseline,
+        destinationPolicy.ok
+          ? destinationPolicy.bareKeys
+          : ACTIVE_BENCH_V2_SUPPORTED_BARE_KEYS
+      ),
+    [rawBaseline, destinationPolicy]
+  );
+
+  // Synchronously observe writer activity and post-Save baseline transitions so
+  // neither the Save read-back baseline update nor its resulting revalidation
+  // triggers an automatic reference-choices refresh.
+  if (isWriterBusy && isExactProductGid(productId) && !isSwitchingProduct) {
+    if (
+      !writerActiveForProductRef.current ||
+      writerActiveForProductRef.current.productId !== productId ||
+      writerActiveForProductRef.current.sessionId !== sessionId
+    ) {
+      writerActiveForProductRef.current = {
+        sessionId,
+        productId,
+        preSaveContextSig:
+          rawBaseline && rawBaseline.productId === productId
+            ? currentBaselineContextSig
+            : null,
+        preSaveStructureSig:
+          rawBaseline && rawBaseline.productId === productId
+            ? currentBaselineStructureSig
+            : null
+      };
+    }
+  } else if (!isWriterBusy && writerActiveForProductRef.current) {
+    const completedWriterMeta = writerActiveForProductRef.current;
+    writerActiveForProductRef.current = null;
+
+    if (
+      completedWriterMeta.sessionId === sessionId &&
+      isExactProductGid(completedWriterMeta.productId)
+    ) {
+      const targetProdId = completedWriterMeta.productId;
+      const latestForSavedProd =
+        targetProdId === productId && rawBaseline && rawBaseline.productId === targetProdId
+          ? rawBaseline
+          : typeof getLatestBaselineForProduct === "function"
+            ? getLatestBaselineForProduct(targetProdId)
+            : null;
+
+      const bareKeysForSig = destinationPolicy.ok
+        ? destinationPolicy.bareKeys
+        : ACTIVE_BENCH_V2_SUPPORTED_BARE_KEYS;
+
+      const postSaveStructureSig = latestForSavedProd
+        ? buildPostSaveSuppressionStructureSig(latestForSavedProd, bareKeysForSig)
+        : completedWriterMeta.preSaveStructureSig;
+      const postSaveContextSig = latestForSavedProd
+        ? buildStandardizedBaselineContextSignature(latestForSavedProd, bareKeysForSig)
+        : null;
+
+      // Latch suppression ONLY when Save completed (either changing stored values
+      // on the same structural product/category/definition context or kicking off
+      // post-Save revalidator reload).
+      if (
+        isBaselineReloading ||
+        (postSaveContextSig &&
+          completedWriterMeta.preSaveContextSig &&
+          postSaveContextSig !== completedWriterMeta.preSaveContextSig)
+      ) {
+        postSaveAutoSuppressByProductRef.current[targetProdId] = {
+          sessionId,
+          productId: targetProdId,
+          structureSig: postSaveStructureSig || completedWriterMeta.preSaveStructureSig || null
+        };
+        if (pendingStaleRecoveryByProductRef.current[targetProdId]) {
+          delete pendingStaleRecoveryByProductRef.current[targetProdId];
+        }
+      }
+    }
+  }
 
   const isCurrentBaselineReadyForStandardizedLookup = Boolean(
     destinationPolicy.ok &&
@@ -1000,6 +1255,9 @@ export function useStandardizedReferenceChoiceLoader({
       autoRefChoicesAttemptedKeysRef.current.add(attemptKey);
       if (pendingStaleRecoveryByProductRef.current[targetProductId]) {
         delete pendingStaleRecoveryByProductRef.current[targetProductId];
+      }
+      if (postSaveAutoSuppressByProductRef.current[targetProductId]) {
+        delete postSaveAutoSuppressByProductRef.current[targetProductId];
       }
 
       const requestId = `${cleanPrefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -1157,12 +1415,16 @@ export function useStandardizedReferenceChoiceLoader({
   // - Normal path: fires at most once per (sessionId, productId, factual baselineContextSig)
   //   when the selected product baseline is genuinely ready, recording the attempt key
   //   synchronously before submitting so Strict Mode or revalidation cannot loop.
+  // - Post-Save suppression: when a Save just completed on `productId` (and across its
+  //   ensuing baseline revalidation), suppresses the automatic post-Save refresh on the
+  //   same structural context (product/category/definitions/constraints/types) without
+  //   falsely marking old choices fresh and without blocking manual Retry Reference Choices,
+  //   explicit AI Scan, product switching, or genuine category/definition changes.
   // - Stale-discard recovery path: if a prior in-flight request for `productId` in the
-  //   active session was discarded as stale (`state === "discarded_stale"`), allows at
-  //   most one bounded automatic recovery submission for the CURRENT ready baseline
-  //   context once the fetcher is idle and external operations are no longer busy,
-  //   even if that current context signature was attempted earlier before a transient
-  //   change. Never deletes attempt keys on `failed_or_incomplete` or `partial_or_blocked`.
+  //   active session was discarded as stale (`state === "discarded_stale"`) outside a
+  //   suppressed post-Save transition, allows at most one bounded automatic recovery
+  //   submission for the CURRENT ready baseline context once the fetcher is idle and
+  //   external operations are no longer busy.
   useEffect(() => {
     if (!isCurrentBaselineReadyForStandardizedLookup || !rawBaseline) {
       return;
@@ -1187,6 +1449,27 @@ export function useStandardizedReferenceChoiceLoader({
       productId,
       currentBaselineContextSig
     );
+
+    const postSaveSuppression = postSaveAutoSuppressByProductRef.current[productId];
+    if (postSaveSuppression) {
+      const matchesSuppressedPostSaveStructure =
+        postSaveSuppression.sessionId === sessionIdRef.current &&
+        postSaveSuppression.productId === productId &&
+        postSaveSuppression.structureSig !== null &&
+        postSaveSuppression.structureSig === currentBaselineStructureSig;
+
+      if (matchesSuppressedPostSaveStructure) {
+        autoRefChoicesAttemptedKeysRef.current.add(attemptKey);
+        if (pendingStaleRecoveryByProductRef.current[productId]) {
+          delete pendingStaleRecoveryByProductRef.current[productId];
+        }
+        return;
+      }
+
+      // Genuine structural change (e.g., category, definition, constraint, or stored
+      // type changed on reload): lift the post-Save suppression and allow normal load.
+      delete postSaveAutoSuppressByProductRef.current[productId];
+    }
 
     if (!autoRefChoicesAttemptedKeysRef.current.has(attemptKey)) {
       submitStandardizedReferenceChoicesRequest({
@@ -1225,6 +1508,7 @@ export function useStandardizedReferenceChoiceLoader({
     isCurrentRefChoicesBoundAndFresh,
     productId,
     currentBaselineContextSig,
+    currentBaselineStructureSig,
     rawBaseline,
     isExternalBusy,
     isSwitchingProduct,
@@ -1362,10 +1646,19 @@ export function useStandardizedReferenceChoiceLoader({
       actionPath: resolvedActionPath
     });
 
+    const isPostSaveSuppressedForReqProduct = Boolean(
+      reqProductId &&
+        (postSaveAutoSuppressByProductRef.current[reqProductId]?.sessionId ===
+          sessionIdRef.current ||
+          (writerActiveForProductRef.current?.sessionId === sessionIdRef.current &&
+            writerActiveForProductRef.current?.productId === reqProductId))
+    );
+
     if (
       evaluatedRecord.state === "discarded_stale" &&
       (pendingReq.sessionId ?? pendingReq.benchSessionId) === sessionIdRef.current &&
-      reqProductId
+      reqProductId &&
+      !isPostSaveSuppressedForReqProduct
     ) {
       pendingStaleRecoveryByProductRef.current[reqProductId] = {
         discardedRequestId: pendingReq.requestId,
@@ -1376,7 +1669,8 @@ export function useStandardizedReferenceChoiceLoader({
       setStaleRecoverySignal((prevSig) => prevSig + 1);
     } else if (
       evaluatedRecord.state === "choices_loaded" ||
-      evaluatedRecord.state === "partial_or_blocked"
+      evaluatedRecord.state === "partial_or_blocked" ||
+      isPostSaveSuppressedForReqProduct
     ) {
       if (pendingStaleRecoveryByProductRef.current[reqProductId]) {
         delete pendingStaleRecoveryByProductRef.current[reqProductId];
@@ -1530,6 +1824,8 @@ export function useBenchV2StandardizedReferenceLoader({
     isExternalBusy: Boolean(
       isWriterBusy || isBaselineReloading || isSwitchingSelectedProduct
     ),
+    isWriterBusy: Boolean(isWriterBusy),
+    isBaselineReloading: Boolean(isBaselineReloading),
     onPrevalidationNotice: handlePrevalidationNotice,
     onClearNotice: handleClearNotice,
     requestIdPrefix: DEFAULT_REFERENCE_CHOICES_REQUEST_PREFIX,
