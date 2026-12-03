@@ -55,8 +55,8 @@ export function doesCategoryMatchConstraintValue(productCategoryId, constraintVa
 }
 
 /**
- * Evaluates category constraint eligibility for a destination using live
- * PRODUCT metafield definition constraints and the product's taxonomy category.
+- Evaluates category constraint eligibility for a destination using live
+- PRODUCT metafield definition constraints and the product's taxonomy category.
  */
 export function evaluateStandardizedCategoryEligibility({
   productId = null,
@@ -351,29 +351,29 @@ export function evaluateStandardizedCategoryEligibility({
 }
 
 /**
- * Continues category-constraint pagination from a valid, authoritative clean page-cap
- * cursor for a single PRODUCT MetafieldDefinition and product category context.
+- Continues category-constraint pagination from a valid, authoritative clean page-cap
+- cursor for a single PRODUCT MetafieldDefinition and product category context.
  *
- * - Executes ONLY when `defsReadComplete === true`, `productCategoryReadComplete === true`,
- *   `productCategory?.id` is a valid non-empty category ID, `liveDef?.id` is an exact
- *   MetafieldDefinition GID, `liveDef.constraints` stopped cleanly at `stopReason === "max_pages_reached"`
- *   with a non-empty `endCursor` and zero errors, and initial `evaluateStandardizedCategoryEligibility`
- *   returned `status === "incomplete_constraints"`.
- * - Bounded to `maxAdditionalPages` (default 20) and `maxBudgetMs` (default 8000ms) with
- *   per-request timeout enforcement against remaining time budget.
- * - Preserves the distinction between:
- *   1. Positive exact/ancestor category match found early while `hasNextPage === true`
- *      (`liveDef.constraints.isComplete = false`, `stopReason: "matched_product_category_early"`),
- *      which proves category eligibility for `productCategory.id` without claiming full
- *      constraint-list exhaustion or Metaobject entry completeness.
- *   2. Full constraint-list exhaustion (`hasNextPage === false`), which sets
- *      `liveDef.constraints.isComplete = true` and `liveDef.constraints.continuation = null`
- *      (whether a category match was found on the final page or not).
- *   3. Still unresolved after bounded pages or time budget (`hasNextPage === true`), which
- *      retains `liveDef.constraints.isComplete = false` with truthful `stopReason`
- *      (`"max_pages_reached"` or `"time_budget_reached"`) and updated `endCursor`/`pagesFetched`.
- *   4. Transport, timeout, GraphQL, or cursor-integrity errors, which record `liveDef.constraints.error`
- *      and fail closed.
+- - Executes ONLY when `defsReadComplete === true`, `productCategoryReadComplete === true`,
+-   `productCategory?.id` is a valid non-empty category ID, `liveDef?.id` is an exact
+-   MetafieldDefinition GID, `liveDef.constraints` stopped cleanly at `stopReason === "max_pages_reached"`
+-   with a non-empty `endCursor` and zero errors, and initial `evaluateStandardizedCategoryEligibility`
+-   returned `status === "incomplete_constraints"`.
+- - Bounded to `maxAdditionalPages` (default 20) and `maxBudgetMs` (default 8000ms) with
+-   per-request timeout enforcement against remaining time budget.
+- - Preserves the distinction between:
+-   1. Positive exact/ancestor category match found early while `hasNextPage === true`
+-      (`liveDef.constraints.isComplete = false`, `stopReason: "matched_product_category_early"`),
+-      which proves category eligibility for `productCategory.id` without claiming full
+-      constraint-list exhaustion or Metaobject entry completeness.
+-   2. Full constraint-list exhaustion (`hasNextPage === false`), which sets
+-      `liveDef.constraints.isComplete = true` and `liveDef.constraints.continuation = null`
+-      (whether a category match was found on the final page or not).
+-   3. Still unresolved after bounded pages or time budget (`hasNextPage === true`), which
+-      retains `liveDef.constraints.isComplete = false` with truthful `stopReason`
+-      (`"max_pages_reached"` or `"time_budget_reached"`) and updated `endCursor`/`pagesFetched`.
+-   4. Transport, timeout, GraphQL, or cursor-integrity errors, which record `liveDef.constraints.error`
+-      and fail closed.
  */
 export async function continueProductDefinitionCategoryConstraintMatch({
   admin,
@@ -749,9 +749,9 @@ export async function continueProductDefinitionCategoryConstraintMatch({
 }
 
 /**
- * Shared read-only helper that enumerates live metafieldDefinitions for a specified
- * ownerType ("PRODUCT" or "PRODUCTVARIANT") and paginates their constraint values
- * with cursor/loop/budget guards.
+- Shared read-only helper that enumerates live metafieldDefinitions for a specified
+- ownerType ("PRODUCT" or "PRODUCTVARIANT") and paginates their constraint values
+- with cursor/loop/budget guards.
  */
 export async function readMetafieldDefinitionsByOwnerTypeWithConstraints(admin, ownerType = "PRODUCT") {
   const normalizedOwnerType =
@@ -1174,8 +1174,8 @@ export async function readVariantMetafieldDefinitionsWithConstraints(admin) {
 }
 
 /**
- * Paginates remaining connection edges on a single owner GID with strict
- * cursor-loop and page-budget guards.
+- Paginates remaining connection edges on a single owner GID with strict
+- cursor-loop and page-budget guards.
  */
 export async function paginateProductConnection({
   admin,
@@ -1328,8 +1328,8 @@ export async function paginateProductConnection({
 }
 
 /**
- * Exact caller-signature adapter for app/routes/app.meta-injector-api.jsx
- * (`ownerGid` -> `productGid`, `connectionLabel` -> `connectionName`).
+- Exact caller-signature adapter for app/routes/app.meta-injector-api.jsx
+- (`ownerGid` -> `productGid`, `connectionLabel` -> `connectionName`).
  */
 export async function paginateOwnerMetafieldsConnection({
   admin,
@@ -1354,12 +1354,12 @@ export async function paginateOwnerMetafieldsConnection({
 }
 
 /**
- * Fetches and paginates metafields for a single verified ProductVariant GID
- * bound to expectedProductId.
- * - Never nests 250 metafields under 250 variants.
- * - Verifies that the returned ProductVariant node matches variantId and
- *   belongs to expectedProductId.
- * - Preserves raw values, types, and IDs verbatim.
+- Fetches and paginates metafields for a single verified ProductVariant GID
+- bound to expectedProductId.
+- - Never nests 250 metafields under 250 variants.
+- - Verifies that the returned ProductVariant node matches variantId and
+-   belongs to expectedProductId.
+- - Preserves raw values, types, and IDs verbatim.
  */
 export async function readSingleVariantMetafields(admin, expectedProductId, variantId) {
   if (!admin || typeof admin.graphql !== "function") {
@@ -1501,8 +1501,8 @@ export async function readSingleVariantMetafields(admin, expectedProductId, vari
 }
 
 /**
- * Reads the complete single-product baseline and live PRODUCT + PRODUCTVARIANT
- * metafield definitions required by app/utils/bench-v2.contract.jsx.
+- Reads the complete single-product baseline and live PRODUCT + PRODUCTVARIANT
+- metafield definitions required by app/utils/bench-v2.contract.jsx.
  */
 export async function loadSingleProductBaselineSnapshot(admin, productId) {
   if (!admin || typeof admin.graphql !== "function") {
@@ -1529,6 +1529,9 @@ export async function loadSingleProductBaselineSnapshot(admin, productId) {
         product(id: $id) {
           id
           title
+          handle
+          vendor
+          status
           descriptionHtml
           seo {
             title
@@ -1563,6 +1566,8 @@ export async function loadSingleProductBaselineSnapshot(admin, productId) {
                 id
                 title
                 price
+                sku
+                barcode
                 inventoryItem {
                   measurement {
                     weight {
@@ -1681,6 +1686,8 @@ export async function loadSingleProductBaselineSnapshot(admin, productId) {
                 id
                 title
                 price
+                sku
+                barcode
                 inventoryItem {
                   measurement {
                     weight {
@@ -1778,6 +1785,25 @@ export async function loadSingleProductBaselineSnapshot(admin, productId) {
   const nativeIsComplete =
     unverifiedNativeFields.length === 0 && nativeLoadErrors.length === 0;
 
+  // Read-only product-owned channel inspection fields (handle, vendor, status).
+  // Tracked in a separate read-only unverified list so missing optional inspection
+  // evidence stays UNKNOWN in evaluateProductChannelAndCategoryFlow without
+  // fabricating empty strings or destabilizing nativeIsComplete for core Bench V2 drawers.
+  const unverifiedReadOnlyInspectionFields = [];
+  const hasNativeHandle =
+    Object.prototype.hasOwnProperty.call(product, "handle") &&
+    typeof product.handle === "string";
+  const hasNativeVendor =
+    Object.prototype.hasOwnProperty.call(product, "vendor") &&
+    (typeof product.vendor === "string" || product.vendor === null);
+  const hasNativeStatus =
+    Object.prototype.hasOwnProperty.call(product, "status") &&
+    typeof product.status === "string";
+
+  if (!hasNativeHandle) unverifiedReadOnlyInspectionFields.push("handle");
+  if (!hasNativeVendor) unverifiedReadOnlyInspectionFields.push("vendor");
+  if (!hasNativeStatus) unverifiedReadOnlyInspectionFields.push("status");
+
   const variantCount = variantsPaginated.isComplete ? uniqueVariants.length : null;
   const candidateSingleVariantId =
     variantsPaginated.isComplete && uniqueVariants.length === 1
@@ -1807,6 +1833,20 @@ export async function loadSingleProductBaselineSnapshot(admin, productId) {
     primaryVariantNode && typeof primaryVariantNode.price === "string"
       ? primaryVariantNode.price
       : undefined;
+  const hasPrimaryVariantSku = Boolean(
+    primaryVariantNode &&
+      Object.prototype.hasOwnProperty.call(primaryVariantNode, "sku") &&
+      (typeof primaryVariantNode.sku === "string" || primaryVariantNode.sku === null)
+  );
+  const hasPrimaryVariantBarcode = Boolean(
+    primaryVariantNode &&
+      Object.prototype.hasOwnProperty.call(primaryVariantNode, "barcode") &&
+      (typeof primaryVariantNode.barcode === "string" || primaryVariantNode.barcode === null)
+  );
+
+  if (!hasPrimaryVariantSku) unverifiedReadOnlyInspectionFields.push("sku");
+  if (!hasPrimaryVariantBarcode) unverifiedReadOnlyInspectionFields.push("barcode");
+
   const primaryVariantWeightObj =
     primaryVariantNode?.inventoryItem?.measurement?.weight || null;
   const primaryVariantShippingWeight =
@@ -1822,6 +1862,9 @@ export async function loadSingleProductBaselineSnapshot(admin, productId) {
   const nativeTargets = {
     productId: product.id,
     productTitle: hasNativeTitle ? product.title : undefined,
+    ...(hasNativeHandle ? { handle: product.handle } : {}),
+    ...(hasNativeVendor ? { vendor: product.vendor } : {}),
+    ...(hasNativeStatus ? { status: product.status } : {}),
     descriptionHtml: hasNativeDescriptionHtml ? product.descriptionHtml : undefined,
     seo: hasNativeSeo
       ? {
@@ -1830,11 +1873,14 @@ export async function loadSingleProductBaselineSnapshot(admin, productId) {
         }
       : undefined,
     price: primaryVariantPrice,
+    ...(hasPrimaryVariantSku ? { sku: primaryVariantNode.sku } : {}),
+    ...(hasPrimaryVariantBarcode ? { barcode: primaryVariantNode.barcode } : {}),
     shippingWeight: primaryVariantShippingWeight,
     category: productCategory,
     isComplete: nativeIsComplete,
     loadError: nativeLoadErrors.length > 0 ? nativeLoadErrors.join(" | ") : null,
     unverifiedFields: unverifiedNativeFields,
+    unverifiedInspectionFields: unverifiedReadOnlyInspectionFields,
     variants: {
       edges: uniqueVariants,
       pageInfo: variantsPaginated.pageInfo
@@ -1967,6 +2013,12 @@ export async function loadSingleProductBaselineSnapshot(admin, productId) {
   const baselineSnapshot = {
     productId: product.id,
     productTitle: hasNativeTitle ? product.title : "",
+    productHandle: hasNativeHandle ? product.handle : null,
+    productVendor: hasNativeVendor ? product.vendor : null,
+    productStatus: hasNativeStatus ? product.status : null,
+    handleReadComplete: hasNativeHandle,
+    vendorReadComplete: hasNativeVendor,
+    statusReadComplete: hasNativeStatus,
     productCategory,
     productCategoryReadComplete,
     nativeTargets,
@@ -1978,6 +2030,10 @@ export async function loadSingleProductBaselineSnapshot(admin, productId) {
     variantsReadComplete: variantsPaginated.isComplete === true,
     mediaReadComplete: mediaPaginated.isComplete === true,
     primaryVariantId,
+    primaryVariantSku: hasPrimaryVariantSku ? primaryVariantNode.sku : null,
+    primaryVariantBarcode: hasPrimaryVariantBarcode ? primaryVariantNode.barcode : null,
+    skuReadComplete: hasPrimaryVariantSku,
+    barcodeReadComplete: hasPrimaryVariantBarcode,
     variantCount,
     variantTargetStatus,
     currentVariantMetafields,

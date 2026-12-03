@@ -75,6 +75,7 @@ import {
   evaluateDescriptionReviewVisibility
 } from "../components/meta-injector.bench-chrome.jsx";
 import {
+  LoadedStockChannelFlowSummaryPanel,
   StockBezelCleanupPanel,
   SidekickLiveSyncStatusBox,
   DevTemplateAuditCard,
@@ -3919,6 +3920,24 @@ export function OperationsMatrixTab({ products }) {
                   onSelectAllCandidates={handleSelectAllStockCleanupCandidates}
                   onStageSelectedCandidates={handleStageSelectedStockCleanupCandidates}
                   onDismissFeedback={() => setStockCleanupInlineFeedback(null)}
+                />
+
+                {/* READ-ONLY LOADED-STOCK CHANNEL & CATEGORY FLOW SUMMARY PANEL */}
+                <LoadedStockChannelFlowSummaryPanel
+                  totalCatalogProductCount={safeProducts.length}
+                  queueIds={queueIds}
+                  manifestData={manifestData}
+                  productStates={productStates}
+                  baselineMetaByProduct={baselineMetaByProductRef.current}
+                  repairHistory={repairHistory}
+                  standardizedCandidatesByProduct={standardizedCandidatesByProduct}
+                  referenceMatchResultsByProduct={referenceMatchResultsByProduct}
+                  referenceMatchStatusByProduct={referenceMatchStatusByProduct}
+                  pendingReferenceMatch={pendingReferenceMatch}
+                  selectedBenchId={selectedBenchId}
+                  isLoadingData={isLoadingData}
+                  isExecuting={isExecuting}
+                  onSelectBenchItem={handleSelectBenchItem}
                 />
 
                 <SidekickLiveSyncStatusBox

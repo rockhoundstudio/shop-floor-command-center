@@ -2,13 +2,1066 @@
 // ROCKHOUND STUDIO — MATRIX ORCHESTRATOR & DIAGNOSTIC PRESENTATIONAL PANELS
 // File: app/components/meta-injector.matrix-panels.jsx
 // Pure browser-safe presentational components extracted from
-// app/routes/app.meta-injector.matrix.jsx (Panels 1–4).
-// Zero hooks, zero state ownership, zero server/DB/network imports.
+// app/routes/app.meta-injector.matrix.jsx (Panels 1–5).
+// Zero server/DB/network imports, zero automatic fetches, zero writes.
 // ==========================================================================
 
 import React from "react";
 import { BlockStack, Card, Text, Banner, Button, InlineStack, Box, Badge } from "@shopify/polaris";
-import { validArray, validObj } from "../utils/meta-injector.standardized.jsx";
+import {
+  CHANNEL_FLOW_CONSUMERS,
+  CHANNEL_FLOW_EPISTEMIC_STAGES,
+  CHANNEL_FLOW_SOURCE_STATES,
+  INITIAL_CHANNEL_MAPPING_SNAPSHOT_REGISTRY,
+  evaluateProductChannelAndCategoryFlow
+} from "../utils/meta-injector.constants.jsx";
+import {
+  buildCanonicalCandidateBundle,
+  evaluateProductReferenceMatchReadiness,
+  validArray,
+  validObj
+} from "../utils/meta-injector.standardized.jsx";
+
+const MATRIX_EXACT_PRODUCT_GID_REGEX = /^gid:\/\/shopify\/Product\/\d+$/;
+
+function isMatrixExactProductGid(rawVal) {
+  return typeof rawVal === "string" && MATRIX_EXACT_PRODUCT_GID_REGEX.test(rawVal.trim());
+}
+
+/**
+- Pure adapter that converts a loaded Matrix `manifestData[productId]` record
+- (plus optional validated `referenceMatchResultsByProduct[productId]`) into
+- the exact snapshot contract consumed by `evaluateProductChannelAndCategoryFlow`
+- without inventing completeness flags, variant metafields, or unqueried definitions.
+ *
+- Why explicit flags matter for Matrix (`executeLoadProductData`):
+- - `executeLoadProductData` fetches `metafields(first: 250)` WITHOUT `pageInfo.hasNextPage`,
+-   does NOT read `PRODUCT` or `PRODUCTVARIANT` `metafieldDefinitions` (unless a fresh,
+-   complete `resolveStandardizedCandidates` record is present for `shopify.*`), and
+-   does NOT read `currentVariantMetafields`, `vendor`, `handle`, `status`, `sku`, or `barcode`.
+- - Setting `metafieldsReadComplete: false`, `defsReadComplete: false`,
+-   `variantMetafieldsReadComplete: false`, and `variantDefsReadComplete: false`
+-   guarantees that positive saved `custom.*` / `shopify.*` values present in
+-   `currentMetafields` ARE reported accurately, while any absent/unpaginated
+-   metafield, variant attribute, or uninspected definition constraint remains
+-   honestly `UNKNOWN` (`UNREAD_OR_INCOMPLETE`), NEVER converted to absent,
+-   intentional blank, category-ineligible, or failed sync.
+ */
+export function adaptMatrixManifestForChannelFlow({
+  productId,
+  manifest,
+  productState = null,
+  baselineMeta = null,
+  RepairHistoryEntry = null,
+  rawStandardizedCandidates = null,
+  refMatchResult = null,
+  refMatchStatus = null,
+  pendingReferenceMatch = null
+} = {}) {
+  const cleanProductId = typeof productId === "string" ? productId.trim() : "";
+  if (!isMatrixExactProductGid(cleanProductId) || !manifest || typeof manifest !== "object") {
+    return {
+      usable: false,
+      readHealth: "unloaded",
+      readHealthTone: "new",
+      readHealthReason: "Manifest baseline is not loaded in browser state.",
+      revisionSignature: `unloaded::${cleanProductId || "none"}`,
+      adaptedSnapshot: null,
+      hasFreshRefMatch: false
+    };
+  }
+
+  const nt = manifest.nativeTargets && typeof manifest.nativeTargets === "object"
+    ? manifest.nativeTargets
+    : null;
+  const manifestProductId =
+    (typeof nt?.productId === "string" && nt.productId.trim()) ||
+    (typeof manifest.productId === "string" && manifest.productId.trim()) ||
+    null;
+
+  if (!manifestProductId || manifestProductId !== cleanProductId) {
+    return {
+      usable: false,
+      readHealth: "identity_mismatch",
+      readHealthTone: "critical",
+      readHealthReason: `Manifest productId (${manifestProductId || "missing"}) does not match row product GID (${cleanProductId}).`,
+      revisionSignature: `mismatch::${cleanProductId}::${manifestProductId || "none"}`,
+      adaptedSnapshot: null,
+      hasFreshRefMatch: false
+    };
+  }
+
+  const diag = validObj(manifest.diagnostics);
+  const hasExplicitReadFailure =
+    manifest.success === false ||
+    manifest.readBackVerified === false ||
+    diag.shopifyRead === "Failed" ||
+    Boolean(nt?.loadError);
+  const hasPartialNativeRead = Boolean(nt && nt.isComplete === false);
+  const stateLabel = typeof productState?.status === "string" ? productState.status : "";
+
+  const hasCurrentMetafieldsObj = Boolean(
+    manifest.currentMetafields &&
+      typeof manifest.currentMetafields === "object" &&
+      !Array.isArray(manifest.currentMetafields)
+  );
+
+  if (!hasCurrentMetafieldsObj && !nt) {
+    return {
+      usable: false,
+      readHealth: "failed_read",
+      readHealthTone: "critical",
+      readHealthReason:
+        nt?.loadError ||
+        diag.error ||
+        "Manifest lacks both nativeTargets and currentMetafields.",
+      revisionSignature: `failed::${cleanProductId}`,
+      adaptedSnapshot: null,
+      hasFreshRefMatch: false
+    };
+  }
+
+  // Check whether `refMatchResult` is bound, complete, and fresh for this exact product & category
+  const baselineCatObj =
+    manifest.productCategory !== undefined
+      ? manifest.productCategory
+      : nt?.category !== undefined
+        ? nt.category
+        : undefined;
+  const hasCategoryProperty =
+    Object.prototype.hasOwnProperty.call(manifest, "productCategory") ||
+    Boolean(nt && Object.prototype.hasOwnProperty.call(nt, "category"));
+  const productCategoryReadComplete = Boolean(
+    hasCategoryProperty && !hasExplicitReadFailure
+  );
+
+  let effectiveRefMatchEnvelope = null;
+  let hasFreshRefMatch = false;
+
+  if (
+    refMatchResult &&
+    typeof refMatchResult === "object" &&
+    refMatchResult.pieceId === cleanProductId &&
+    refMatchResult.intent === "resolveStandardizedCandidates" &&
+    refMatchResult.readOnly === true &&
+    refMatchResult.success === true &&
+    refMatchResult.isComplete === true
+  ) {
+    const candidateBundle = buildCanonicalCandidateBundle(rawStandardizedCandidates || {});
+    const readiness = evaluateProductReferenceMatchReadiness({
+      productId: cleanProductId,
+      data: manifest,
+      rawCandidates: rawStandardizedCandidates || {},
+      refMatchResult,
+      refMatchStatus,
+      pendingReferenceMatch
+    });
+    const baselineCatId = baselineCatObj?.id || null;
+    const matchCatId = refMatchResult.productCategory?.id || null;
+    const categoryConsistent =
+      refMatchResult.productCategory === undefined || baselineCatId === matchCatId;
+
+    const statusSupersedesMatch = Boolean(
+      refMatchStatus &&
+        ((refMatchStatus.state === "submitting" ||
+          refMatchStatus.state === "awaiting_response" ||
+          refMatchStatus.state === "failed" ||
+          refMatchStatus.state === "cancelled" ||
+          refMatchStatus.state === "discarded_stale") &&
+          (!refMatchStatus.requestId ||
+            refMatchStatus.requestId !== refMatchResult.requestId))
+    );
+
+    if (
+      categoryConsistent &&
+      !statusSupersedesMatch &&
+      (!candidateBundle.hasSupported || readiness.state === "matched_complete")
+    ) {
+      hasFreshRefMatch = true;
+      effectiveRefMatchEnvelope = {
+        ...refMatchResult,
+        defsReadComplete:
+          typeof refMatchResult.defsReadComplete === "boolean"
+            ? refMatchResult.defsReadComplete
+            : true
+      };
+    }
+  }
+
+  // Only treat metafieldsReadComplete as true if an explicit boolean true was supplied on the manifest
+  // (executeLoadProductData does not paginate metafields beyond 250, so default is false -> unread blanks stay UNKNOWN).
+  const metafieldsReadComplete =
+    manifest.metafieldsReadComplete === true && !hasExplicitReadFailure;
+  const defsReadComplete =
+    manifest.defsReadComplete === true && !hasExplicitReadFailure;
+
+  const mfKeysCount = hasCurrentMetafieldsObj
+    ? Object.keys(manifest.currentMetafields).length
+    : 0;
+  const loadedAtStamp =
+    (typeof baselineMeta?.loadedAt === "string" && baselineMeta.loadedAt) ||
+    (typeof manifest.loadedAt === "string" && manifest.loadedAt) ||
+    (typeof RepairHistoryEntry?.completedAt === "string" && RepairHistoryEntry.completedAt) ||
+    null;
+
+  let readHealth = "partial_matrix_read";
+  let readHealthTone = "info";
+  let readHealthReason =
+    "Matrix loadProductData snapshot: observed saved product metafields & category inspected; unpaginated product metafield absence, variant metafields, and full live definition constraints remain UNKNOWN until opened in Bench V2.";
+
+  if (hasExplicitReadFailure) {
+    readHealth = "degraded_or_failed_read";
+    readHealthTone = "critical";
+    readHealthReason =
+      nt?.loadError ||
+      diag.error ||
+      (manifest.readBackVerified === false
+        ? "Last repair read-back verification reported a mismatch or incomplete read."
+        : "Product load reported an error; unobserved fields remain UNKNOWN.");
+  } else if (hasPartialNativeRead) {
+    readHealth = "incomplete_native_pagination";
+    readHealthTone = "warning";
+    readHealthReason =
+      "Variants or media pagination did not complete in Matrix loadProductData; variant/media-dependent checks remain UNKNOWN.";
+  } else if (refMatchStatus?.state === "discarded_stale") {
+    readHealth = "stale_ref_match_discarded";
+    readHealthTone = "warning";
+    readHealthReason =
+      "Stale standardized reference match was ignored; open in Bench V2 or re-run Match Reference Choices.";
+  }
+
+  const revisionSignature = [
+    cleanProductId,
+    loadedAtStamp || "session_load",
+    baselineCatObj?.id || "unassigned",
+    readHealth,
+    stateLabel || "no_state",
+    String(mfKeysCount),
+    hasFreshRefMatch ? (refMatchResult?.requestId || "ref_fresh") : "no_ref_match"
+  ].join("::");
+
+  const adaptedSnapshot = {
+    productId: cleanProductId,
+    productTitle:
+      typeof nt?.productTitle === "string"
+        ? nt.productTitle
+        : typeof manifest.productTitle === "string"
+          ? manifest.productTitle
+          : "",
+    descriptionHtml:
+      typeof nt?.descriptionHtml === "string"
+        ? nt.descriptionHtml
+        : typeof manifest.descriptionHtml === "string"
+          ? manifest.descriptionHtml
+          : undefined,
+    productCategory: productCategoryReadComplete ? (baselineCatObj || null) : undefined,
+    productCategoryReadComplete,
+    nativeTargets: nt || undefined,
+    currentMetafields: hasCurrentMetafieldsObj ? manifest.currentMetafields : null,
+    currentMetafieldTypes: validObj(manifest.currentMetafieldTypes),
+    metafieldsReadComplete,
+    currentVariantMetafields:
+      manifest.currentVariantMetafields &&
+      typeof manifest.currentVariantMetafields === "object" &&
+      !Array.isArray(manifest.currentVariantMetafields)
+        ? manifest.currentVariantMetafields
+        : null,
+    variantMetafieldsReadComplete:
+      manifest.variantMetafieldsReadComplete === true && !hasExplicitReadFailure,
+    liveDefinitions:
+      manifest.liveDefinitions &&
+      typeof manifest.liveDefinitions === "object" &&
+      !Array.isArray(manifest.liveDefinitions)
+        ? manifest.liveDefinitions
+        : null,
+    defsReadComplete,
+    categoryEligibilityByDestination: hasFreshRefMatch
+      ? validObj(effectiveRefMatchEnvelope?.categoryEligibility)
+      : validObj(manifest.categoryEligibilityByDestination),
+    liveVariantDefinitions: null,
+    variantDefsReadComplete: false,
+    standardizedReferenceResolutions: effectiveRefMatchEnvelope
+  };
+
+  return {
+    usable: true,
+    readHealth,
+    readHealthTone,
+    readHealthReason,
+    loadedAtStamp,
+    revisionSignature,
+    adaptedSnapshot,
+    hasFreshRefMatch
+  };
+}
+
+function formatCohortBadgeLabel(cohortId) {
+  if (cohortId === "gemstones_finished_stone_artwork") {
+    return "Gemstones Stone Art";
+  }
+  if (cohortId === "jewelry_making_material_exception") {
+    return "BQH / Jewelry-Making Material Exception";
+  }
+  if (cohortId === "purchased_hardware_accessory_exception") {
+    return "Standalone Hardware / Accessory Exception";
+  }
+  if (cohortId === "unassigned_category") {
+    return "Unassigned Category";
+  }
+  if (cohortId === "unknown_category_unread") {
+    return "UNKNOWN (Category Unread)";
+  }
+  return cohortId || "Other Assigned Category";
+}
+
+function resolveCohortBadgeTone(cohortId) {
+  if (cohortId === "gemstones_finished_stone_artwork") return "success";
+  if (
+    cohortId === "jewelry_making_material_exception" ||
+    cohortId === "purchased_hardware_accessory_exception"
+  ) {
+    return "info";
+  }
+  if (cohortId === "unknown_category_unread" || cohortId === "unassigned_category") {
+    return "warning";
+  }
+  return "new";
+}
+
+/**
+- Collapsible READ-ONLY Loaded-Stock Channel & Category Flow Summary Panel
+- for `app/routes/app.meta-injector.matrix.jsx` (Step 5 integration caller).
+ *
+- Explicit Props Contract for Step 5 Caller (`OperationsMatrixTab`):
+- - `totalCatalogProductCount`: number (`safeProducts.length` — distinguishes loaded subset from total catalog)
+- - `queueIds`: string[] (ordered selected product GIDs)
+- - `manifestData`: Record<productGid, manifestObj> (observed loaded Matrix baselines)
+- - `productStates`: Record<productGid, { status, logs }> (optional observed per-product load/exec status)
+- - `baselineMetaByProduct`: Record<productGid, { loadedAt }> (optional observed load timestamps)
+- - `repairHistory`: Record<productGid, historyObj> (optional post-repair verification records)
+- - `standardizedCandidatesByProduct`: Record<productGid, candidatesObj> (optional staged Vision candidates)
+- - `referenceMatchResultsByProduct`: Record<productGid, matchRecord> (optional read-only reference match records)
+- - `referenceMatchStatusByProduct`: Record<productGid, statusRecord> (optional match status records)
+- - `pendingReferenceMatch`: object | null (optional in-flight match lock)
+- - `selectedBenchId`: string | null (optional currently focused bench GID)
+- - `isLoadingData`: boolean
+- - `isExecuting`: boolean
+- - `onSelectBenchItem`: optional `(productGid: string) => void` (focuses loaded item in Matrix without writing)
+ *
+- Verified Deep-Link Contract to Bench V2 (`app/routes/app.bench-v2.jsx` lines 162–188):
+- - `BenchV2Route` loader reads `url.searchParams.get("productId")` and accepts any exact
+-   `gid://shopify/Product/<digits>` string (`/app/bench-v2?productId=${encodeURIComponent(productId)}`).
+- - Rendered strictly as a user-clicked link (`target="_self"` or new tab via browser choice; never auto-navigated).
+ */
+export function LoadedStockChannelFlowSummaryPanel({
+  totalCatalogProductCount = 0,
+  queueIds = [],
+  manifestData = {},
+  productStates = {},
+  baselineMetaByProduct = {},
+  repairHistory = {},
+  standardizedCandidatesByProduct = {},
+  referenceMatchResultsByProduct = {},
+  referenceMatchStatusByProduct = {},
+  pendingReferenceMatch = null,
+  selectedBenchId = null,
+  isLoadingData = false,
+  isExecuting = false,
+  onSelectBenchItem = null
+}) {
+  const [isOpen, setIsOpen] = React.useState(false);
+  const [cohortFilter, setCohortFilter] = React.useState("ALL");
+  const [expandedProductIds, setExpandedProductIds] = React.useState({});
+
+  const safeManifestMap = validObj(manifestData);
+  const safeQueueIds = validArray(queueIds);
+  const safeStatesMap = validObj(productStates);
+  const safeBaselineMetaMap = validObj(baselineMetaByProduct);
+  const safeHistoryMap = validObj(repairHistory);
+  const safeCandidatesMap = validObj(standardizedCandidatesByProduct);
+  const safeRefResultsMap = validObj(referenceMatchResultsByProduct);
+  const safeRefStatusMap = validObj(referenceMatchStatusByProduct);
+
+  // Build ordered list of loaded product GIDs (queue order first, then any other loaded manifest GID)
+  const orderedLoadedProductIds = React.useMemo(() => {
+    const seen = new Set();
+    const ordered = [];
+    safeQueueIds.forEach((rawId) => {
+      if (isMatrixExactProductGid(rawId)) {
+        const clean = rawId.trim();
+        if (safeManifestMap[clean] && !seen.has(clean)) {
+          seen.add(clean);
+          ordered.push(clean);
+        }
+      }
+    });
+    Object.keys(safeManifestMap).forEach((rawId) => {
+      if (isMatrixExactProductGid(rawId)) {
+        const clean = rawId.trim();
+        if (safeManifestMap[clean] && !seen.has(clean)) {
+          seen.add(clean);
+          ordered.push(clean);
+        }
+      }
+    });
+    return ordered;
+  }, [safeQueueIds, safeManifestMap]);
+
+  const loadedCount = orderedLoadedProductIds.length;
+  const safeTotalCatalog =
+    typeof totalCatalogProductCount === "number" && Number.isFinite(totalCatalogProductCount) && totalCatalogProductCount >= 0
+      ? Math.floor(totalCatalogProductCount)
+      : 0;
+  const unloadedCatalogCount =
+    safeTotalCatalog > loadedCount ? safeTotalCatalog - loadedCount : 0;
+
+  // Evaluate ONLY when panel is expanded so collapsed rendering costs zero work and triggers zero side effects
+  const evaluatedStockSummary = React.useMemo(() => {
+    if (!isOpen || loadedCount === 0) {
+      return null;
+    }
+
+    const rows = [];
+    const cohortCounts = {
+      gemstones_finished_stone_artwork: 0,
+      jewelry_making_material_exception: 0,
+      purchased_hardware_accessory_exception: 0,
+      other_assigned_category: 0,
+      unassigned_category: 0,
+      unknown_category_unread: 0,
+      unusable_or_failed: 0
+    };
+
+    for (let i = 0; i < orderedLoadedProductIds.length; i += 1) {
+      const pid = orderedLoadedProductIds[i];
+      const manifest = safeManifestMap[pid];
+      const adapted = adaptMatrixManifestForChannelFlow({
+        productId: pid,
+        manifest,
+        productState: safeStatesMap[pid] || null,
+        baselineMeta: safeBaselineMetaMap[pid] || null,
+        RepairHistoryEntry: safeHistoryMap[pid] || null,
+        rawStandardizedCandidates: safeCandidatesMap[pid] || null,
+        refMatchResult: safeRefResultsMap[pid] || null,
+        refMatchStatus: safeRefStatusMap[pid] || null,
+        pendingReferenceMatch
+      });
+
+      if (!adapted.usable || !adapted.adaptedSnapshot) {
+        cohortCounts.unusable_or_failed += 1;
+        rows.push({
+          productId: pid,
+          productTitle:
+            manifest?.nativeTargets?.productTitle ||
+            manifest?.productTitle ||
+            pid,
+          usable: false,
+          adapted,
+          evaluation: null,
+          geologyPopulatedCount: 0,
+          geologyTotalCount: 0,
+          wearablePopulatedCount: 0,
+          retainedShopifyRefCount: 0,
+          qualifiedValueCount: 0,
+          metaProseMatchedCount: 0,
+          deepLinkHref: isMatrixExactProductGid(pid)
+            ? `/app/bench-v2?productId=${encodeURIComponent(pid)}`
+            : null
+        });
+        continue;
+      }
+
+      const evaluation = evaluateProductChannelAndCategoryFlow({
+        snapshot: adapted.adaptedSnapshot
+      });
+
+      const cid = evaluation.cohort.cohortId;
+      if (Object.prototype.hasOwnProperty.call(cohortCounts, cid)) {
+        cohortCounts[cid] += 1;
+      } else {
+        cohortCounts.other_assigned_category += 1;
+      }
+
+      const geoFacts = evaluation.factEvaluations.filter(
+        (f) => f.groupId === "geology_custom_and_references"
+      );
+      const geoPopulated = geoFacts.filter(
+        (f) =>
+          f.sourceState === CHANNEL_FLOW_SOURCE_STATES.SAVED_VALUE_PRESENT ||
+          f.sourceState === CHANNEL_FLOW_SOURCE_STATES.SAVED_WITH_QUALIFICATION ||
+          f.sourceState === CHANNEL_FLOW_SOURCE_STATES.SAVED_REFERENCES_RETAINED ||
+          f.sourceState === CHANNEL_FLOW_SOURCE_STATES.EXPLICIT_NONE_OR_NA
+      ).length;
+
+      const wearableFacts = evaluation.factEvaluations.filter(
+        (f) => f.groupId === "wearable_setting_and_measurements"
+      );
+      const wearablePopulated = wearableFacts.filter(
+        (f) =>
+          f.sourceState === CHANNEL_FLOW_SOURCE_STATES.SAVED_VALUE_PRESENT ||
+          f.sourceState === CHANNEL_FLOW_SOURCE_STATES.SAVED_WITH_QUALIFICATION ||
+          f.sourceState === CHANNEL_FLOW_SOURCE_STATES.SAVED_REFERENCES_RETAINED ||
+          f.sourceState === CHANNEL_FLOW_SOURCE_STATES.EXPLICIT_NONE_OR_NA
+      ).length;
+
+      const retainedShopifyRefCount = evaluation.factEvaluations.filter(
+        (f) =>
+          f.namespace === "shopify" &&
+          Array.isArray(f.savedReferenceGids) &&
+          f.savedReferenceGids.length > 0
+      ).length;
+
+      const qualifiedValueCount = evaluation.factEvaluations.filter(
+        (f) => Array.isArray(f.qualifications) && f.qualifications.length > 0
+      ).length;
+
+      const metaProseMatchedCount = evaluation.factEvaluations.filter(
+        (f) =>
+          f.byConsumer?.meta_facebook_instagram?.epistemicStage ===
+          CHANNEL_FLOW_EPISTEMIC_STAGES.PRESENT_IN_MAPPED_SOURCE
+      ).length;
+
+      rows.push({
+        productId: pid,
+        productTitle: evaluation.productTitle || pid,
+        usable: true,
+        adapted,
+        evaluation,
+        geologyPopulatedCount: geoPopulated,
+        geologyTotalCount: geoFacts.length,
+        wearablePopulatedCount: wearablePopulated,
+        wearableTotalCount: wearableFacts.length,
+        retainedShopifyRefCount,
+        qualifiedValueCount,
+        metaProseMatchedCount,
+        deepLinkHref: isMatrixExactProductGid(pid)
+          ? `/app/bench-v2?productId=${encodeURIComponent(pid)}`
+          : null
+      });
+    }
+
+    return {
+      rows,
+      cohortCounts
+    };
+  }, [
+    isOpen,
+    loadedCount,
+    orderedLoadedProductIds,
+    safeManifestMap,
+    safeStatesMap,
+    safeBaselineMetaMap,
+    safeHistoryMap,
+    safeCandidatesMap,
+    safeRefResultsMap,
+    safeRefStatusMap,
+    pendingReferenceMatch
+  ]);
+
+  const toggleProductDetails = (productId) => {
+    setExpandedProductIds((prev) => ({
+      ...prev,
+      [productId]: !prev[productId]
+    }));
+  };
+
+  const filteredRows = React.useMemo(() => {
+    if (!evaluatedStockSummary?.rows) return [];
+    if (cohortFilter === "ALL") return evaluatedStockSummary.rows;
+    return evaluatedStockSummary.rows.filter((r) => {
+      if (cohortFilter === "UNUSABLE_OR_FAILED") return !r.usable;
+      return r.evaluation?.cohort?.cohortId === cohortFilter;
+    });
+  }, [evaluatedStockSummary, cohortFilter]);
+
+  return (
+    <Box padding="300" background="bg-surface-secondary" borderRadius="200" borderColor="border" borderWidth="1">
+      <BlockStack gap="200">
+        <InlineStack align="space-between" blockAlign="center" wrap>
+          <InlineStack gap="200" blockAlign="center" wrap>
+            <Badge tone="info">Read-Only Channel Flow Audit</Badge>
+            <Text as="h4" variant="headingSm" fontWeight="bold">
+              Loaded-Stock Category, Geology/Wearable &amp; Multi-Consumer Flow Summary
+            </Text>
+            <Badge tone={loadedCount > 0 ? "success" : "new"}>
+              {safeTotalCatalog > 0
+                ? `Loaded: ${loadedCount} of ${safeTotalCatalog} catalog product(s)`
+                : `Loaded: ${loadedCount} product(s)`}
+            </Badge>
+            {unloadedCatalogCount > 0 && (
+              <Badge tone="warning">
+                {`Not Loaded (UNKNOWN): ${unloadedCatalogCount}`}
+              </Badge>
+            )}
+          </InlineStack>
+
+          <Button
+            size="slim"
+            variant={isOpen ? "primary" : "secondary"}
+            onClick={() => setIsOpen((prev) => !prev)}
+            ariaExpanded={isOpen}
+          >
+            {isOpen ? "Hide Channel Flow Summary" : `Inspect Loaded Stock Flow (${loadedCount})`}
+          </Button>
+        </InlineStack>
+
+        <Text as="p" variant="bodySm" tone="subdued">
+          Read-only summary of <strong>currently loaded Matrix baselines only</strong> (zero bulk reads, zero writes, zero category flips). Unloaded catalog items, unpaginated metafield absence beyond 250, variant <code>mm-google-shopping.*</code> metafields, unqueried live <code>MetafieldDefinition</code> constraints, and external channel receipt/approval/display remain explicitly <strong>UNKNOWN</strong> until inspected in Bench V2 or external channel consoles.
+        </Text>
+
+        {isOpen && (
+          <Box padding="300" background="bg-surface" borderRadius="200" borderColor="border" borderWidth="1">
+            <BlockStack gap="300">
+              {(isLoadingData || isExecuting) && (
+                <Banner tone="warning" title="Matrix operation currently in flight">
+                  <Text as="p" variant="bodySm">
+                    {isLoadingData
+                      ? "Product baselines are actively loading; counts below reflect only manifests received so far."
+                      : "An execution pipeline is currently running; wait for completion before relying on final revision states."}
+                  </Text>
+                </Banner>
+              )}
+
+              {loadedCount === 0 || !evaluatedStockSummary ? (
+                <Banner tone="info" title="No product baselines loaded into Matrix state yet">
+                  <Text as="p" variant="bodySm">
+                    Select products in Column 1 and click <strong>GENERATE REPAIR PLAN (LOAD DATA)</strong> above to inspect loaded category/geology/wearable flow here, or open any product directly in <strong>Bench V2</strong> for full single-product variant + live definition constraint verification.
+                  </Text>
+                </Banner>
+              ) : (
+                <>
+                  {/* Dynamic Loaded-Cohort Breakdown & Filter Bar (Never Hardcoded 44/4/2) */}
+                  <Box padding="200" background="bg-surface-secondary" borderRadius="150" borderColor="border" borderWidth="1">
+                    <BlockStack gap="200">
+                      <InlineStack align="space-between" blockAlign="center" wrap>
+                        <InlineStack gap="150" wrap>
+                          <Badge tone="success">
+                            {`Gemstones Stone Art: ${evaluatedStockSummary.cohortCounts.gemstones_finished_stone_artwork}`}
+                          </Badge>
+                          <Badge tone="info">
+                            {`BQH / Material Exceptions: ${evaluatedStockSummary.cohortCounts.jewelry_making_material_exception}`}
+                          </Badge>
+                          <Badge tone="info">
+                            {`Hardware / Accessory Exceptions: ${evaluatedStockSummary.cohortCounts.purchased_hardware_accessory_exception}`}
+                          </Badge>
+                          {evaluatedStockSummary.cohortCounts.other_assigned_category > 0 && (
+                            <Badge>
+                              {`Other Category: ${evaluatedStockSummary.cohortCounts.other_assigned_category}`}
+                            </Badge>
+                          )}
+                          {evaluatedStockSummary.cohortCounts.unassigned_category > 0 && (
+                            <Badge tone="warning">
+                              {`Unassigned Category: ${evaluatedStockSummary.cohortCounts.unassigned_category}`}
+                            </Badge>
+                          )}
+                          {evaluatedStockSummary.cohortCounts.unknown_category_unread > 0 && (
+                            <Badge tone="warning">
+                              {`Category Unread (UNKNOWN): ${evaluatedStockSummary.cohortCounts.unknown_category_unread}`}
+                            </Badge>
+                          )}
+                          {evaluatedStockSummary.cohortCounts.unusable_or_failed > 0 && (
+                            <Badge tone="critical">
+                              {`Failed / Mismatched Load: ${evaluatedStockSummary.cohortCounts.unusable_or_failed}`}
+                            </Badge>
+                          )}
+                        </InlineStack>
+
+                        <div style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "12px" }}>
+                          <label htmlFor="matrix-flow-cohort-filter" style={{ fontWeight: 600, color: "#334155" }}>
+                            Filter Loaded Cohort:
+                          </label>
+                          <select
+                            id="matrix-flow-cohort-filter"
+                            value={cohortFilter}
+                            onChange={(e) => setCohortFilter(e.target.value)}
+                            style={{
+                              padding: "4px 8px",
+                              borderRadius: "6px",
+                              border: "1px solid #cbd5e1",
+                              fontSize: "12px",
+                              backgroundColor: "#ffffff"
+                            }}
+                          >
+                            <option value="ALL">{`All Loaded (${evaluatedStockSummary.rows.length})`}</option>
+                            <option value="gemstones_finished_stone_artwork">
+                              {`Gemstones Stone Art (${evaluatedStockSummary.cohortCounts.gemstones_finished_stone_artwork})`}
+                            </option>
+                            <option value="jewelry_making_material_exception">
+                              {`BQH / Material Exceptions (${evaluatedStockSummary.cohortCounts.jewelry_making_material_exception})`}
+                            </option>
+                            <option value="purchased_hardware_accessory_exception">
+                              {`Hardware / Accessory Exceptions (${evaluatedStockSummary.cohortCounts.purchased_hardware_accessory_exception})`}
+                            </option>
+                            <option value="other_assigned_category">
+                              {`Other Assigned Category (${evaluatedStockSummary.cohortCounts.other_assigned_category})`}
+                            </option>
+                            <option value="unassigned_category">
+                              {`Unassigned Category (${evaluatedStockSummary.cohortCounts.unassigned_category})`}
+                            </option>
+                            <option value="unknown_category_unread">
+                              {`Category Unread (${evaluatedStockSummary.cohortCounts.unknown_category_unread})`}
+                            </option>
+                            {evaluatedStockSummary.cohortCounts.unusable_or_failed > 0 && (
+                              <option value="UNUSABLE_OR_FAILED">
+                                {`Failed / Mismatched (${evaluatedStockSummary.cohortCounts.unusable_or_failed})`}
+                              </option>
+                            )}
+                          </select>
+                        </div>
+                      </InlineStack>
+
+                      <details style={{ fontSize: "12px", color: "#475569" }}>
+                        <summary style={{ cursor: "pointer", fontWeight: "600" }}>
+                          8-Consumer Evidence Boundaries &amp; Matrix Read Limits (Click to expand)
+                        </summary>
+                        <div style={{ marginTop: "6px", lineHeight: 1.5 }}>
+                          <div>
+                            {"\u2022"} <strong>Separate Consumers ({CHANNEL_FLOW_CONSUMERS.length}):</strong>{" "}
+                            {CHANNEL_FLOW_CONSUMERS.map((c) => `${c.label} [${INITIAL_CHANNEL_MAPPING_SNAPSHOT_REGISTRY[c.consumerId]?.mappingStatus || "unknown"}]`).join(" | ")}.
+                          </div>
+                          <div>
+                            {"\u2022"} <strong>Matrix vs. Bench V2 Boundary:</strong> Legacy Matrix{" "}
+                            <code>loadProductData</code> does not load <code>PRODUCTVARIANT</code>{" "}
+                            <code>mm-google-shopping.*</code> metafields, full paginated{" "}
+                            <code>MetafieldDefinition</code> category constraints, or{" "}
+                            <code>vendor</code>/<code>handle</code>/<code>status</code>/<code>sku</code>/<code>barcode</code>. Those fields stay{" "}
+                            <strong>UNKNOWN</strong> here (never reported as blank, ineligible, or failed). Click{" "}
+                            <strong>Open in Bench V2</strong> on any row for full single-product verification and exact-approval review.
+                          </div>
+                        </div>
+                      </details>
+                    </BlockStack>
+                  </Box>
+
+                  {/* Loaded Products Flow Table */}
+                  <div style={{ overflowX: "auto" }}>
+                    <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "12px", backgroundColor: "#ffffff" }}>
+                      <thead>
+                        <tr style={{ backgroundColor: "#f1f5f9", borderBottom: "2px solid #cbd5e1", textAlign: "left" }}>
+                          <th style={{ padding: "8px" }}>Loaded Product &amp; Revision</th>
+                          <th style={{ padding: "8px" }}>Shopify Category &amp; Cohort</th>
+                          <th style={{ padding: "8px" }}>Observed Geology</th>
+                          <th style={{ padding: "8px" }}>Observed Wearable / Hardware</th>
+                          <th style={{ padding: "8px" }}>Retained Refs &amp; Qualifications</th>
+                          <th style={{ padding: "8px" }}>Consumer Snapshot Boundary</th>
+                          <th style={{ padding: "8px" }}>Inspect / Deep Link</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {filteredRows.map((row) => {
+                          const isSelectedOnMatrixBench = Boolean(
+                            selectedBenchId && selectedBenchId === row.productId
+                          );
+                          const isExpanded = Boolean(expandedProductIds[row.productId]);
+
+                          if (!row.usable || !row.evaluation) {
+                            return (
+                              <tr
+                                key={row.productId}
+                                style={{
+                                  borderBottom: "1px solid #e2e8f0",
+                                  backgroundColor: "#fff5f5",
+                                  verticalAlign: "top"
+                                }}
+                              >
+                                <td style={{ padding: "8px", wordBreak: "break-word" }}>
+                                  <div style={{ fontWeight: 700, color: "#991b1b" }}>{row.productTitle}</div>
+                                  <div style={{ fontFamily: "monospace", fontSize: "11px", color: "#475569" }}>
+                                    {row.productId}
+                                  </div>
+                                </td>
+                                <td colSpan={5} style={{ padding: "8px", color: "#991b1b" }}>
+                                  <Badge tone="critical">{row.adapted.readHealth}</Badge>{" "}
+                                  <span>{row.adapted.readHealthReason}</span>
+                                </td>
+                                <td style={{ padding: "8px" }}>
+                                  {row.deepLinkHref && (
+                                    <a
+                                      href={row.deepLinkHref}
+                                      style={{
+                                        display: "inline-block",
+                                        padding: "4px 8px",
+                                        borderRadius: "4px",
+                                        border: "1px solid #0f172a",
+                                        color: "#0f172a",
+                                        textDecoration: "none",
+                                        fontWeight: 600,
+                                        fontSize: "11px"
+                                      }}
+                                    >
+                                      Open in Bench V2
+                                    </a>
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          }
+
+                          const ev = row.evaluation;
+                          const cohortObj = ev.cohort;
+                          const wc = ev.wearableContext;
+
+                          return (
+                            <React.Fragment key={row.productId}>
+                              <tr
+                                style={{
+                                  borderBottom: isExpanded ? "none" : "1px solid #e2e8f0",
+                                  backgroundColor: isSelectedOnMatrixBench ? "#f0fdf4" : "#ffffff",
+                                  verticalAlign: "top"
+                                }}
+                              >
+                                <td style={{ padding: "8px", minWidth: "200px", wordBreak: "break-word" }}>
+                                  <div style={{ fontWeight: 700, color: "#0f172a" }}>
+                                    {row.productTitle}
+                                    {isSelectedOnMatrixBench ? " (Active on Matrix)" : ""}
+                                  </div>
+                                  <div style={{ fontFamily: "monospace", fontSize: "11px", color: "#475569" }}>
+                                    {row.productId}
+                                  </div>
+                                  <div style={{ marginTop: "4px", display: "flex", flexWrap: "wrap", gap: "4px" }}>
+                                    <Badge tone={row.adapted.readHealthTone}>
+                                      {row.adapted.readHealth}
+                                    </Badge>
+                                    {row.adapted.loadedAtStamp && (
+                                      <span style={{ fontSize: "11px", color: "#64748b" }}>
+                                        {`Loaded: ${row.adapted.loadedAtStamp}`}
+                                      </span>
+                                    )}
+                                  </div>
+                                </td>
+
+                                <td style={{ padding: "8px", minWidth: "190px", wordBreak: "break-word" }}>
+                                  <Badge tone={resolveCohortBadgeTone(cohortObj.cohortId)}>
+                                    {formatCohortBadgeLabel(cohortObj.cohortId)}
+                                  </Badge>
+                                  <div style={{ fontSize: "11px", color: "#334155", marginTop: "4px" }}>
+                                    {ev.productCategoryReadComplete
+                                      ? ev.productCategory?.fullName || "Unassigned"
+                                      : "UNKNOWN (Category Unread)"}
+                                  </div>
+                                </td>
+
+                                <td style={{ padding: "8px", minWidth: "155px" }}>
+                                  <div style={{ fontWeight: 600, color: "#0f172a" }}>
+                                    {`Observed Saved: ${row.geologyPopulatedCount}/${row.geologyTotalCount}`}
+                                  </div>
+                                  <div style={{ fontSize: "11px", color: "#475569", marginTop: "2px" }}>
+                                    AGE vs. retired ERA kept distinct; unpaginated blanks stay UNKNOWN.
+                                  </div>
+                                </td>
+
+                                <td style={{ padding: "8px", minWidth: "175px" }}>
+                                  <div style={{ fontWeight: 600, color: "#0f172a" }}>
+                                    {`Observed Saved: ${row.wearablePopulatedCount}/${row.wearableTotalCount}`}
+                                  </div>
+                                  <div style={{ fontSize: "11px", color: "#475569", marginTop: "2px" }}>
+                                    {wc.hasConfirmedChainOrCord || wc.hasConfirmedBailOrFinding || wc.hasConfirmedWireWrap
+                                      ? `Hardware evidenced (${[
+                                          wc.hasConfirmedBailOrFinding ? "bail/finding" : null,
+                                          wc.hasConfirmedChainOrCord ? "chain/cord" : null,
+                                          wc.hasConfirmedWireWrap ? "wire" : null
+                                        ]
+                                          .filter(Boolean)
+                                          .join(", ")})`
+                                      : wc.hasExplicitNoChain || wc.hasExplicitNoBail
+                                        ? "Explicit None / N/A recorded"
+                                        : "No positive hardware token observed (unpaginated = UNKNOWN)"}
+                                  </div>
+                                </td>
+
+                                <td style={{ padding: "8px", minWidth: "165px" }}>
+                                  <div>
+                                    <strong>Retained <code>shopify.*</code> Lists:</strong>{" "}
+                                    {row.retainedShopifyRefCount}
+                                  </div>
+                                  <div style={{ fontSize: "11px", color: "#854d0e", marginTop: "2px" }}>
+                                    <strong>Qualified/Preserved Values:</strong>{" "}
+                                    {row.qualifiedValueCount}
+                                  </div>
+                                  <div style={{ fontSize: "11px", color: "#64748b", marginTop: "2px" }}>
+                                    {row.adapted.hasFreshRefMatch
+                                      ? "Ref match: Fresh (7 candidate keys)"
+                                      : "Live def constraints: UNKNOWN in Matrix"}
+                                  </div>
+                                </td>
+
+                                <td style={{ padding: "8px", minWidth: "195px" }}>
+                                  <div>
+                                    <strong>Meta (Bounded 8-Field):</strong>{" "}
+                                    {`${row.metaProseMatchedCount} mapped/prose match(es)`}
+                                  </div>
+                                  <div style={{ fontSize: "11px", color: "#64748b", marginTop: "2px" }}>
+                                    Google, Catalog, Shop, Filters, Web JSON-LD, POS, Inbox &amp; External Receipt:{" "}
+                                    <strong>UNKNOWN</strong>
+                                  </div>
+                                </td>
+
+                                <td style={{ padding: "8px", minWidth: "160px" }}>
+                                  <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+                                    <button
+                                      type="button"
+                                      onClick={() => toggleProductDetails(row.productId)}
+                                      style={{
+                                        padding: "4px 8px",
+                                        borderRadius: "4px",
+                                        border: "1px solid #cbd5e1",
+                                        backgroundColor: isExpanded ? "#e2e8f0" : "#f8fafc",
+                                        color: "#0f172a",
+                                        fontWeight: 600,
+                                        fontSize: "11px",
+                                        cursor: "pointer",
+                                        textAlign: "center"
+                                      }}
+                                    >
+                                      {isExpanded ? "Hide Observed Facts" : "Show Observed Facts"}
+                                    </button>
+
+                                    {typeof onSelectBenchItem === "function" && !isSelectedOnMatrixBench && (
+                                      <button
+                                        type="button"
+                                        onClick={() => onSelectBenchItem(row.productId)}
+                                        disabled={isLoadingData || isExecuting}
+                                        style={{
+                                          padding: "4px 8px",
+                                          borderRadius: "4px",
+                                          border: "1px solid #94a3b8",
+                                          backgroundColor: "#ffffff",
+                                          color: "#334155",
+                                          fontWeight: 600,
+                                          fontSize: "11px",
+                                          cursor: isLoadingData || isExecuting ? "not-allowed" : "pointer",
+                                          textAlign: "center"
+                                        }}
+                                      >
+                                        Focus in Matrix
+                                      </button>
+                                    )}
+
+                                    {row.deepLinkHref && (
+                                      <a
+                                        href={row.deepLinkHref}
+                                        style={{
+                                          display: "inline-block",
+                                          padding: "5px 8px",
+                                          borderRadius: "4px",
+                                          border: "1px solid #0f766e",
+                                          backgroundColor: "#0f766e",
+                                          color: "#ffffff",
+                                          textDecoration: "none",
+                                          fontWeight: 600,
+                                          fontSize: "11px",
+                                          textAlign: "center"
+                                        }}
+                                      >
+                                        Open in Bench V2 &rarr;
+                                      </a>
+                                    )}
+                                  </div>
+                                </td>
+                              </tr>
+
+                              {isExpanded && (
+                                <tr style={{ borderBottom: "1px solid #cbd5e1", backgroundColor: "#f8fafc" }}>
+                                  <td colSpan={7} style={{ padding: "10px 14px" }}>
+                                    <div style={{ display: "flex", flexDirection: "column", gap: "8px", fontSize: "12px" }}>
+                                      <div style={{ color: "#334155" }}>
+                                        <strong>Revision Key:</strong> <code>{row.adapted.revisionSignature}</code> |{" "}
+                                        <strong>Read Note:</strong> {row.adapted.readHealthReason}
+                                      </div>
+
+                                      <div
+                                        style={{
+                                          display: "grid",
+                                          gridTemplateColumns: "repeat(auto-fit, minmax(250px, 1fr))",
+                                          gap: "8px"
+                                        }}
+                                      >
+                                        {ev.factGroups.map((grp) => {
+                                          const grpFacts = ev.factEvaluations.filter(
+                                            (f) =>
+                                              f.groupId === grp.groupId &&
+                                              (f.sourceState === CHANNEL_FLOW_SOURCE_STATES.SAVED_VALUE_PRESENT ||
+                                                f.sourceState === CHANNEL_FLOW_SOURCE_STATES.SAVED_WITH_QUALIFICATION ||
+                                                f.sourceState === CHANNEL_FLOW_SOURCE_STATES.SAVED_REFERENCES_RETAINED ||
+                                                f.sourceState === CHANNEL_FLOW_SOURCE_STATES.EXPLICIT_NONE_OR_NA ||
+                                                f.sourceState === CHANNEL_FLOW_SOURCE_STATES.GENUINELY_MISSING_APPLICABLE)
+                                          );
+                                          const unknownCount = ev.factEvaluations.filter(
+                                            (f) =>
+                                              f.groupId === grp.groupId &&
+                                              f.sourceState === CHANNEL_FLOW_SOURCE_STATES.UNREAD_OR_INCOMPLETE
+                                          ).length;
+
+                                          return (
+                                            <div
+                                              key={grp.groupId}
+                                              style={{
+                                                padding: "8px 10px",
+                                                backgroundColor: "#ffffff",
+                                                border: "1px solid #e2e8f0",
+                                                borderRadius: "6px"
+                                              }}
+                                            >
+                                              <div style={{ fontWeight: 700, color: "#0f172a", marginBottom: "4px" }}>
+                                                {grp.label}
+                                              </div>
+                                              {grpFacts.length === 0 ? (
+                                                <div style={{ color: "#64748b", fontSize: "11px" }}>
+                                                  No populated facts observed in Matrix snapshot ({unknownCount} unread/UNKNOWN).
+                                                </div>
+                                              ) : (
+                                                <div style={{ display: "flex", flexDirection: "column", gap: "4px", fontSize: "11px" }}>
+                                                  {grpFacts.map((f) => (
+                                                    <div key={f.destinationKey} style={{ wordBreak: "break-word" }}>
+                                                      <code>{f.destinationKey}</code>:{" "}
+                                                      <strong>
+                                                        {f.namespace === "shopify"
+                                                          ? `${f.savedReferenceGids.length} saved ref(s)`
+                                                          : f.destinationKey === "native_description"
+                                                            ? `HTML (${String(f.rawValue || "").length} chars)`
+                                                            : String(f.rawValue ?? "(missing)")}
+                                                      </strong>
+                                                      {f.qualifications.length > 0 && (
+                                                        <span style={{ color: "#854d0e" }}>
+                                                          {" "}
+                                                          [{f.qualifications[0]}]
+                                                        </span>
+                                                      )}
+                                                      {f.textCoverage?.status === "TEXT_MATCH_OBSERVED" && (
+                                                        <span style={{ color: "#166534" }}> [In Prose]</span>
+                                                      )}
+                                                    </div>
+                                                  ))}
+                                                  {unknownCount > 0 && (
+                                                    <div style={{ color: "#92400e", marginTop: "2px" }}>
+                                                      + {unknownCount} field(s) UNKNOWN in Matrix (inspect in Bench V2 for full variant/constraint read).
+                                                    </div>
+                                                  )}
+                                                </div>
+                                              )}
+                                            </div>
+                                          );
+                                        })}
+                                      </div>
+                                    </div>
+                                  </td>
+                                </tr>
+                              )}
+                            </React.Fragment>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              )}
+            </BlockStack>
+          </Box>
+        )}
+      </BlockStack>
+    </Box>
+  );
+}
 
 export function StockBezelCleanupPanel({
   loadedManifestCount,

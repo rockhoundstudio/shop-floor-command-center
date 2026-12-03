@@ -31,6 +31,14 @@ import {
   createKeepOriginalRecord
 } from "../utils/bench-v2.contract.jsx";
 import {
+  CHANNEL_FLOW_CONSUMERS,
+  CHANNEL_FLOW_EPISTEMIC_STAGES,
+  CHANNEL_FLOW_SOURCE_STATES,
+  INITIAL_CHANNEL_MAPPING_SNAPSHOT_REGISTRY,
+  validateChannelMappingSnapshotRecord,
+  evaluateProductChannelAndCategoryFlow
+} from "../utils/meta-injector.constants.jsx";
+import {
   isExactMetaobjectGid
 } from "../utils/meta-injector.standardized.jsx";
 import {
@@ -295,6 +303,1402 @@ function inspectActiveReferenceListDraft(
     gids: draftCheck.gids,
     error: draftCheck.error
   };
+}
+
+// ==========================================================================
+// BENCH V2 COLLAPSIBLE CHANNEL & CATEGORY FLOW INSPECTOR
+// Uses plain semantic HTML + inline styles matching Bench V2's exact UI layer.
+// Zero network calls on render, zero eval/Liquid execution, zero auto-approvals.
+// ==========================================================================
+
+function formatFlowValuePreview(fact) {
+  if (!fact.readComplete) {
+    return "UNKNOWN (Unread / Incomplete)";
+  }
+  if (fact.namespace === "shopify") {
+    if (fact.referenceParseError) {
+      return `Parse Error (${fact.referenceParseError})`;
+    }
+    if (Array.isArray(fact.savedReferenceGids) && fact.savedReferenceGids.length > 0) {
+      return `${fact.savedReferenceGids.length} saved Metaobject GID(s): ${fact.savedReferenceGids.join(", ")}`;
+    }
+    return "Unassigned ([])";
+  }
+  if (fact.rawValue === null || fact.rawValue === undefined || fact.rawValue === "") {
+    return "Blank / Absent";
+  }
+  const str = String(fact.rawValue);
+  if (fact.destinationKey === "native_description") {
+    return `HTML (${str.length} chars)`;
+  }
+  return str.length > 140 ? `${str.slice(0, 140)}… (${str.length} chars)` : str;
+}
+
+function getSourceStatePillStyle(sourceState) {
+  switch (sourceState) {
+    case CHANNEL_FLOW_SOURCE_STATES.SAVED_VALUE_PRESENT:
+      return { bg: "#dcfce7", fg: "#166534", border: "#86efac", label: "SAVED AT SOURCE" };
+    case CHANNEL_FLOW_SOURCE_STATES.SAVED_WITH_QUALIFICATION:
+      return { bg: "#fef9c3", fg: "#854d0e", border: "#fde047", label: "SAVED (QUALIFIED / PRESERVED)" };
+    case CHANNEL_FLOW_SOURCE_STATES.SAVED_REFERENCES_RETAINED:
+      return { bg: "#dbeafe", fg: "#1e40af", border: "#93c5fd", label: "SAVED REFS RETAINED" };
+    case CHANNEL_FLOW_SOURCE_STATES.EXPLICIT_NONE_OR_NA:
+      return { bg: "#f1f5f9", fg: "#334155", border: "#cbd5e1", label: "EXPLICIT NONE / N/A" };
+    case CHANNEL_FLOW_SOURCE_STATES.DOCUMENTED_HOLD_OR_PARKED:
+      return { bg: "#f3e8ff", fg: "#6b21a8", border: "#d8b4fe", label: "DOCUMENTED HOLD" };
+    case CHANNEL_FLOW_SOURCE_STATES.ABSENT_NOT_APPLICABLE_CONFIRMED:
+      return { bg: "#f8fafc", fg: "#475569", border: "#e2e8f0", label: "CONFIRMED INAPPLICABLE" };
+    case CHANNEL_FLOW_SOURCE_STATES.ABSENT_UNKNOWN_APPLICABILITY:
+      return { bg: "#fff7ed", fg: "#9a3412", border: "#fed7aa", label: "BLANK (APPLICABILITY UNKNOWN)" };
+    case CHANNEL_FLOW_SOURCE_STATES.GENUINELY_MISSING_APPLICABLE:
+      return { bg: "#fee2e2", fg: "#991b1b", border: "#fca5a5", label: "MISSING APPLICABLE FACT" };
+    case CHANNEL_FLOW_SOURCE_STATES.UNREAD_OR_INCOMPLETE:
+    default:
+      return { bg: "#e2e8f0", fg: "#1e293b", border: "#94a3b8", label: "UNKNOWN (UNREAD)" };
+  }
+}
+
+function getEpistemicStagePillStyle(stage) {
+  if (stage === CHANNEL_FLOW_EPISTEMIC_STAGES.PRESENT_IN_MAPPED_SOURCE) {
+    return { bg: "#dcfce7", fg: "#166534", border: "#86efac" };
+  }
+  if (stage === CHANNEL_FLOW_EPISTEMIC_STAGES.SIMULATED_SOURCE_OUTPUT) {
+    return { bg: "#e0f2fe", fg: "#075985", border: "#7dd3fc" };
+  }
+  if (stage === CHANNEL_FLOW_EPISTEMIC_STAGES.SAVED_AT_SOURCE) {
+    return { bg: "#f1f5f9", fg: "#334155", border: "#cbd5e1" };
+  }
+  return { bg: "#fef3c7", fg: "#92400e", border: "#fcd34d" };
+}
+
+function computeChannelFlowBaselineRevisionKey(baseline) {
+  if (!baseline || typeof baseline !== "object" || !isExactProductGid(baseline.productId)) {
+    return "no_baseline";
+  }
+  const mfCount =
+    baseline.currentMetafields && typeof baseline.currentMetafields === "object"
+      ? Object.keys(baseline.currentMetafields).length
+      : -1;
+  const varMfCount =
+    baseline.currentVariantMetafields && typeof baseline.currentVariantMetafields === "object"
+      ? Object.keys(baseline.currentVariantMetafields).length
+      : -1;
+  return [
+    baseline.productId,
+    baseline.loadedAt || "no_loaded_at",
+    baseline.productCategory?.id || "unassigned",
+    String(Boolean(baseline.metafieldsReadComplete)),
+    String(Boolean(baseline.defsReadComplete)),
+    String(Boolean(baseline.variantMetafieldsReadComplete)),
+    String(mfCount),
+    String(varMfCount)
+  ].join("::");
+}
+
+function BenchV2ChannelFlowInspectorSection({
+  activeProductId,
+  activeProductHeadline,
+  currentBaseline,
+  baselineRevisionKey,
+  isCurrentRefChoicesBoundAndFresh,
+  canRetryRefChoicesForCurrentProduct,
+  isRefChoicesBusy,
+  isAnyOperationBusy,
+  isSwitchingSelectedProduct,
+  currentProposedMap,
+  currentApprovalsMap,
+  onLoadReferenceChoices,
+  onStageVerifiedReferenceRemedy
+}) {
+  const [isInspectorOpen, setIsInspectorOpen] = useState(false);
+  const [customMappingSnapshots, setCustomMappingSnapshots] = useState({});
+  const [snapshotJsonInput, setSnapshotJsonInput] = useState("");
+  const [snapshotFeedback, setSnapshotFeedback] = useState(null);
+  const [dryRunExpressionInput, setDryRunExpressionInput] = useState(
+    "{{ product.description }} | Material: {{ product.metafields.custom.material }} | Mohs: {{ product.metafields.custom.mohs_hardness }} | Chain: {{ product.metafields.custom.chain_material }}"
+  );
+  const [remedyActionNotice, setRemedyActionNotice] = useState(null);
+  const [openFactGroups, setOpenFactGroups] = useState({
+    core_identity_and_offer: false,
+    geology_custom_and_references: false,
+    wearable_setting_and_measurements: false,
+    channel_demographics_and_holds: false
+  });
+  const [showFullConsumerMatrix, setShowFullConsumerMatrix] = useState(false);
+
+  // Clear product-bound action notices whenever product or baseline revision changes
+  useEffect(() => {
+    setRemedyActionNotice(null);
+  }, [activeProductId, baselineRevisionKey]);
+
+  const effectiveBaselineForEval = React.useMemo(() => {
+    if (
+      !currentBaseline ||
+      typeof currentBaseline !== "object" ||
+      currentBaseline.productId !== activeProductId ||
+      isSwitchingSelectedProduct
+    ) {
+      return null;
+    }
+    // Strip stale standardized reference choice pools unless bound & fresh for the active product/baseline
+    if (!isCurrentRefChoicesBoundAndFresh) {
+      const stripped = { ...currentBaseline };
+      delete stripped.standardizedReferenceResolutions;
+      delete stripped.verifiedReferenceEntriesByDestination;
+      return stripped;
+    }
+    return currentBaseline;
+  }, [
+    currentBaseline,
+    activeProductId,
+    isSwitchingSelectedProduct,
+    isCurrentRefChoicesBoundAndFresh
+  ]);
+
+  const flowEvaluation = React.useMemo(() => {
+    if (!effectiveBaselineForEval) return null;
+    const trimmedDryRun =
+      typeof dryRunExpressionInput === "string" ? dryRunExpressionInput.trim() : "";
+    return evaluateProductChannelAndCategoryFlow({
+      snapshot: effectiveBaselineForEval,
+      channelMappingSnapshots: customMappingSnapshots,
+      customSimulationExpressions: trimmedDryRun
+        ? { operator_dry_run: dryRunExpressionInput }
+        : null
+    });
+  }, [effectiveBaselineForEval, customMappingSnapshots, dryRunExpressionInput]);
+
+  const handleApplySnapshotJson = (e) => {
+    if (e && typeof e.preventDefault === "function") e.preventDefault();
+    const trimmed = snapshotJsonInput.trim();
+    if (!trimmed) {
+      setSnapshotFeedback({
+        tone: "warning",
+        text: "Paste a JSON ChannelMappingSnapshot object (with consumerId, mappingStatus, rules, etc.) before applying."
+      });
+      return;
+    }
+    if (trimmed.length > 65536) {
+      setSnapshotFeedback({
+        tone: "error",
+        text: "Rejected snapshot JSON exceeding 64 KB safety bound."
+      });
+      return;
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (err) {
+      setSnapshotFeedback({
+        tone: "error",
+        text: `Invalid JSON: ${err.message}`
+      });
+      return;
+    }
+
+    const candidates = Array.isArray(parsed) ? parsed : [parsed];
+    const nextUpdates = {};
+    for (let i = 0; i < candidates.length; i += 1) {
+      const check = validateChannelMappingSnapshotRecord(candidates[i]);
+      if (!check.valid || !check.record) {
+        setSnapshotFeedback({
+          tone: "error",
+          text: `Snapshot validation failed${candidates.length > 1 ? ` at index ${i}` : ""}: ${check.error}`
+        });
+        return;
+      }
+      nextUpdates[check.record.consumerId] = check.record;
+    }
+
+    setCustomMappingSnapshots((prev) => ({
+      ...prev,
+      ...nextUpdates
+    }));
+    setSnapshotFeedback({
+      tone: "success",
+      text: `Validated and applied ${Object.keys(nextUpdates).length} session-local mapping snapshot(s) (${Object.keys(nextUpdates).join(", ")}). Uninspected overrides, embedded sync, and external receipt remain UNKNOWN unless explicitly evidenced.`
+    });
+  };
+
+  const handleResetSnapshots = () => {
+    setCustomMappingSnapshots({});
+    setSnapshotFeedback({
+      tone: "info",
+      text: "Reset channel mapping snapshots to initial bounded baseline (Meta 8-field historical snapshot; all other channels UNKNOWN)."
+    });
+  };
+
+  const handleClickStageRemedy = (remedy) => {
+    if (!remedy || !effectiveBaselineForEval) return;
+    const liveEvalKey = computeChannelFlowBaselineRevisionKey(effectiveBaselineForEval);
+    if (
+      isAnyOperationBusy ||
+      isSwitchingSelectedProduct ||
+      remedy.productId !== activeProductId ||
+      liveEvalKey !== baselineRevisionKey
+    ) {
+      setRemedyActionNotice({
+        tone: "error",
+        text: "Rejected stale remedy action: active product or baseline changed. Re-inspect current baseline first."
+      });
+      return;
+    }
+    if (!isCurrentRefChoicesBoundAndFresh) {
+      setRemedyActionNotice({
+        tone: "warning",
+        text: `Verified reference choices are not fresh for ${activeProductHeadline}. Click "Load / Refresh Reference Choices" first.`
+      });
+      return;
+    }
+
+    onStageVerifiedReferenceRemedy(remedy, liveEvalKey);
+    setRemedyActionNotice({
+      tone: "success",
+      text: `Staged UNAPPROVED draft on ${remedy.destinationKey}: "${remedy.matchedCanonicalLabel}" (${remedy.matchedMetaobjectGid}), preserving ${remedy.existingSavedGidsPreserved.length} existing saved reference(s). Open the corresponding drawer below, review, check Approve, and click Save Approved Changes when ready.`
+    });
+  };
+
+  const toggleFactGroup = (groupId) => {
+    setOpenFactGroups((prev) => ({
+      ...prev,
+      [groupId]: !prev[groupId]
+    }));
+  };
+
+  const pillBaseStyle = {
+    display: "inline-block",
+    padding: "2px 8px",
+    borderRadius: "999px",
+    fontSize: "12px",
+    fontWeight: 600,
+    lineHeight: 1.4
+  };
+
+  const summaryCounts = flowEvaluation?.summaryCounts || null;
+  const cohort = flowEvaluation?.cohort || null;
+  const completeness = flowEvaluation?.completenessFlags || null;
+  const dryRunSim = flowEvaluation?.customSimulations?.operator_dry_run || null;
+
+  return (
+    <section
+      aria-label="Channel and Category Flow Inspector"
+      style={{
+        backgroundColor: "#ffffff",
+        border: "1px solid #cbd5e1",
+        borderRadius: "10px",
+        marginBottom: "20px",
+        boxShadow: "0 1px 2px rgba(15, 23, 42, 0.05)"
+      }}
+    >
+      {/* Collapsible Header Bar */}
+      <div
+        style={{
+          display: "flex",
+          flexWrap: "wrap",
+          justifyContent: "space-between",
+          alignItems: "center",
+          gap: "12px",
+          padding: "14px 18px",
+          backgroundColor: isInspectorOpen ? "#f8fafc" : "#ffffff",
+          borderBottom: isInspectorOpen ? "1px solid #e2e8f0" : "none",
+          borderRadius: isInspectorOpen ? "10px 10px 0 0" : "10px"
+        }}
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: "4px", minWidth: 0 }}>
+          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px" }}>
+            <span
+              style={{
+                ...pillBaseStyle,
+                backgroundColor: "#0f766e",
+                color: "#ffffff",
+                border: "1px solid #0f766e"
+              }}
+            >
+              Stone Art Channel Flow
+            </span>
+            <strong style={{ fontSize: "16px", color: "#0f172a" }}>
+              Category, Constraint &amp; Multi-Consumer Flow Inspector
+            </strong>
+            {cohort && (
+              <span
+                style={{
+                  ...pillBaseStyle,
+                  backgroundColor:
+                    cohort.cohortId === "gemstones_finished_stone_artwork"
+                      ? "#dcfce7"
+                      : cohort.isEvidenceComplete
+                        ? "#e0f2fe"
+                        : "#fef3c7",
+                  color:
+                    cohort.cohortId === "gemstones_finished_stone_artwork"
+                      ? "#166534"
+                      : cohort.isEvidenceComplete
+                        ? "#075985"
+                        : "#92400e",
+                  border: "1px solid #cbd5e1"
+                }}
+              >
+                {`Cohort: ${cohort.cohortId}`}
+              </span>
+            )}
+          </div>
+          <div style={{ fontSize: "13px", color: "#475569" }}>
+            Traces saved Geology + Wearable/Hardware facts across live PRODUCT/VARIANT constraints, description prose, and 8 separate consumers without category flips, auto-writes, or assumed external receipt.
+          </div>
+        </div>
+
+        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px" }}>
+          {summaryCounts && (
+            <>
+              <span
+                style={{
+                  ...pillBaseStyle,
+                  backgroundColor: "#dcfce7",
+                  color: "#166534",
+                  border: "1px solid #86efac"
+                }}
+              >
+                {`Saved/Qualified: ${summaryCounts.savedOrQualifiedCount}/${summaryCounts.totalFactsInspected}`}
+              </span>
+              {summaryCounts.genuinelyMissingApplicableCount > 0 && (
+                <span
+                  style={{
+                    ...pillBaseStyle,
+                    backgroundColor: "#fee2e2",
+                    color: "#991b1b",
+                    border: "1px solid #fca5a5"
+                  }}
+                >
+                  {`Missing Applicable: ${summaryCounts.genuinelyMissingApplicableCount}`}
+                </span>
+              )}
+              {summaryCounts.unreadOrIncompleteCount > 0 && (
+                <span
+                  style={{
+                    ...pillBaseStyle,
+                    backgroundColor: "#fef3c7",
+                    color: "#92400e",
+                    border: "1px solid #fcd34d"
+                  }}
+                >
+                  {`Unread/Unknown: ${summaryCounts.unreadOrIncompleteCount}`}
+                </span>
+              )}
+              {summaryCounts.inertRemedyCandidateCount > 0 && (
+                <span
+                  style={{
+                    ...pillBaseStyle,
+                    backgroundColor: "#dbeafe",
+                    color: "#1e40af",
+                    border: "1px solid #93c5fd"
+                  }}
+                >
+                  {`Verified Ref Candidates: ${summaryCounts.inertRemedyCandidateCount}`}
+                </span>
+              )}
+            </>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setIsInspectorOpen((prev) => !prev)}
+            aria-expanded={isInspectorOpen}
+            style={{
+              padding: "8px 14px",
+              borderRadius: "6px",
+              border: "1px solid #334155",
+              backgroundColor: isInspectorOpen ? "#0f172a" : "#ffffff",
+              color: isInspectorOpen ? "#ffffff" : "#0f172a",
+              fontWeight: 600,
+              fontSize: "13px",
+              cursor: "pointer"
+            }}
+          >
+            {isInspectorOpen ? "Hide Channel Flow Inspector" : "Inspect Channel & Category Flow"}
+          </button>
+        </div>
+      </div>
+
+      {/* Collapsible Body */}
+      {isInspectorOpen && (
+        <div style={{ padding: "18px", display: "flex", flexDirection: "column", gap: "16px" }}>
+          {!flowEvaluation || isSwitchingSelectedProduct ? (
+            <div
+              style={{
+                padding: "14px",
+                borderRadius: "8px",
+                backgroundColor: "#fef3c7",
+                border: "1px solid #fcd34d",
+                color: "#92400e",
+                fontSize: "14px"
+              }}
+            >
+              {isSwitchingSelectedProduct
+                ? "Switching active product — holding flow evaluation until the new product baseline finishes loading."
+                : `Baseline snapshot is not loaded for ${activeProductId}. Click "Reload Baseline" above to inspect live product, variant, and definition constraints.`}
+            </div>
+          ) : (
+            <>
+              {/* 1. Governing Cohort, Category & Baseline Completeness Summary */}
+              <div
+                style={{
+                  padding: "14px",
+                  borderRadius: "8px",
+                  backgroundColor: "#f8fafc",
+                  border: "1px solid #e2e8f0",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "10px"
+                }}
+              >
+                <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", gap: "8px" }}>
+                  <div>
+                    <strong style={{ fontSize: "14px", color: "#0f172a" }}>
+                      Active Product: {activeProductHeadline} (<code>{flowEvaluation.productId}</code>)
+                    </strong>
+                    <div style={{ fontSize: "13px", color: "#334155", marginTop: "2px" }}>
+                      <strong>Shopify Taxonomy Category:</strong>{" "}
+                      {flowEvaluation.productCategoryReadComplete
+                        ? flowEvaluation.productCategory?.fullName
+                          ? `${flowEvaluation.productCategory.fullName} (${flowEvaluation.productCategory.id || "no-id"})`
+                          : "Unassigned"
+                        : "UNKNOWN (Category Read Incomplete)"}
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "center" }}>
+                    <span
+                      style={{
+                        ...pillBaseStyle,
+                        backgroundColor: isCurrentRefChoicesBoundAndFresh ? "#dcfce7" : "#fef3c7",
+                        color: isCurrentRefChoicesBoundAndFresh ? "#166534" : "#92400e",
+                        border: "1px solid #cbd5e1"
+                      }}
+                    >
+                      {isCurrentRefChoicesBoundAndFresh
+                        ? "Reference Choices: Bound & Fresh"
+                        : "Reference Choices: Not Loaded / Stale"}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={onLoadReferenceChoices}
+                      disabled={!canRetryRefChoicesForCurrentProduct || isAnyOperationBusy}
+                      style={{
+                        padding: "6px 12px",
+                        borderRadius: "6px",
+                        border: "1px solid #0284c7",
+                        backgroundColor:
+                          !canRetryRefChoicesForCurrentProduct || isAnyOperationBusy
+                            ? "#e2e8f0"
+                            : "#0284c7",
+                        color:
+                          !canRetryRefChoicesForCurrentProduct || isAnyOperationBusy
+                            ? "#64748b"
+                            : "#ffffff",
+                        fontSize: "12px",
+                        fontWeight: 600,
+                        cursor:
+                          !canRetryRefChoicesForCurrentProduct || isAnyOperationBusy
+                            ? "not-allowed"
+                            : "pointer"
+                      }}
+                    >
+                      {isRefChoicesBusy
+                        ? "Loading Reference Choices…"
+                        : "Load / Refresh Reference Choices"}
+                    </button>
+                  </div>
+                </div>
+
+                <div style={{ fontSize: "13px", color: "#334155" }}>
+                  <strong>Cohort Contract:</strong> {cohort.reason}
+                </div>
+
+                {/* Compact Summary Counts Grid */}
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "repeat(auto-fit, minmax(175px, 1fr))",
+                    gap: "8px",
+                    fontSize: "12px"
+                  }}
+                >
+                  <div style={{ padding: "8px 10px", backgroundColor: "#ffffff", border: "1px solid #e2e8f0", borderRadius: "6px" }}>
+                    <strong>Saved / Qualified / Retained:</strong> {summaryCounts.savedOrQualifiedCount}
+                  </div>
+                  <div style={{ padding: "8px 10px", backgroundColor: "#ffffff", border: "1px solid #e2e8f0", borderRadius: "6px" }}>
+                    <strong>Documented Holds / Retired ERA:</strong> {summaryCounts.documentedHoldCount}
+                  </div>
+                  <div style={{ padding: "8px 10px", backgroundColor: "#ffffff", border: "1px solid #e2e8f0", borderRadius: "6px" }}>
+                    <strong>Confirmed Inapplicable:</strong> {summaryCounts.absentConfirmedInapplicableCount}
+                  </div>
+                  <div style={{ padding: "8px 10px", backgroundColor: "#ffffff", border: "1px solid #e2e8f0", borderRadius: "6px" }}>
+                    <strong>Blank (Unknown Applicability):</strong> {summaryCounts.absentUnknownApplicabilityCount}
+                  </div>
+                  <div style={{ padding: "8px 10px", backgroundColor: "#ffffff", border: "1px solid #e2e8f0", borderRadius: "6px" }}>
+                    <strong>Missing Applicable Facts:</strong> {summaryCounts.genuinelyMissingApplicableCount}
+                  </div>
+                  <div style={{ padding: "8px 10px", backgroundColor: "#ffffff", border: "1px solid #e2e8f0", borderRadius: "6px" }}>
+                    <strong>Unread / Incomplete:</strong> {summaryCounts.unreadOrIncompleteCount}
+                  </div>
+                </div>
+
+                {/* Expandable Read Completeness & Physical Wearable Signals */}
+                <details style={{ fontSize: "12px", color: "#334155" }}>
+                  <summary style={{ cursor: "pointer", fontWeight: 600 }}>
+                    Baseline Read Completeness, Extra Native Fields &amp; Wearable Evidence Signals (Click to expand)
+                  </summary>
+                  <div
+                    style={{
+                      marginTop: "8px",
+                      padding: "10px",
+                      backgroundColor: "#ffffff",
+                      border: "1px solid #e2e8f0",
+                      borderRadius: "6px",
+                      display: "grid",
+                      gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
+                      gap: "6px 14px"
+                    }}
+                  >
+                    <div>
+                      <strong>Product Metafields Complete:</strong> {String(completeness.metafieldsReadComplete)}
+                    </div>
+                    <div>
+                      <strong>PRODUCT Defs + Constraints Complete:</strong> {String(completeness.defsReadComplete)}
+                    </div>
+                    <div>
+                      <strong>Single Variant Verified:</strong> {String(completeness.singleVariantVerified)}
+                    </div>
+                    <div>
+                      <strong>Variant Metafields Complete:</strong> {String(completeness.variantMetafieldsReadComplete)}
+                    </div>
+                    <div>
+                      <strong>VARIANT Defs Complete:</strong> {String(completeness.variantDefsReadComplete)}
+                    </div>
+                    <div>
+                      <strong>product.handle:</strong>{" "}
+                      {completeness.handleReadComplete
+                        ? <code>{currentBaseline?.nativeTargets?.handle || "(empty)"}</code>
+                        : "UNKNOWN"}
+                    </div>
+                    <div>
+                      <strong>product.vendor:</strong>{" "}
+                      {completeness.vendorReadComplete
+                        ? <code>{currentBaseline?.nativeTargets?.vendor || "(empty)"}</code>
+                        : "UNKNOWN"}
+                    </div>
+                    <div>
+                      <strong>product.status:</strong>{" "}
+                      {completeness.statusReadComplete
+                        ? <code>{currentBaseline?.nativeTargets?.status || "(empty)"}</code>
+                        : "UNKNOWN"}
+                    </div>
+                    <div>
+                      <strong>variant.sku (selected variant):</strong>{" "}
+                      {completeness.skuReadComplete
+                        ? <code>{currentBaseline?.nativeTargets?.sku || "(empty)"}</code>
+                        : "UNKNOWN"}
+                    </div>
+                    <div>
+                      <strong>variant.barcode (selected variant):</strong>{" "}
+                      {completeness.barcodeReadComplete
+                        ? <code>{currentBaseline?.nativeTargets?.barcode || "(empty)"}</code>
+                        : "UNKNOWN"}
+                    </div>
+                    <div>
+                      <strong>Confirmed Chain/Cord Present:</strong>{" "}
+                      {String(flowEvaluation.wearableContext.hasConfirmedChainOrCord)}
+                    </div>
+                    <div>
+                      <strong>Confirmed Bail/Finding Present:</strong>{" "}
+                      {String(flowEvaluation.wearableContext.hasConfirmedBailOrFinding)}
+                    </div>
+                    <div style={{ gridColumn: "1 / -1", color: "#475569", marginTop: "4px" }}>
+                      <strong>Missing-Source Boundary:</strong> <code>product.url</code> (canonical domain + tracking parameters),{" "}
+                      <code>variant.image</code> (variant-specific media binding), and multi-asset{" "}
+                      <code>product.media</code> gallery payloads remain <strong>UNKNOWN</strong> locally even when{" "}
+                      <code>handle</code>, <code>vendor</code>, <code>status</code>, <code>sku</code>, and{" "}
+                      <code>barcode</code> are read.
+                    </div>
+                  </div>
+                </details>
+              </div>
+
+              {/* 2. Supported Reviewable Reference Remedies (Inert until explicitly staged + approved in Drawer) */}
+              <div
+                style={{
+                  padding: "14px",
+                  borderRadius: "8px",
+                  backgroundColor:
+                    flowEvaluation.inertRemedyCandidates.length > 0 ? "#eff6ff" : "#f8fafc",
+                  border:
+                    flowEvaluation.inertRemedyCandidates.length > 0
+                      ? "1px solid #93c5fd"
+                      : "1px solid #e2e8f0"
+                }}
+              >
+                <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: "8px" }}>
+                  <strong style={{ fontSize: "14px", color: "#0f172a" }}>
+                    Supported Verified Standardized Reference Remedies ({flowEvaluation.inertRemedyCandidates.length})
+                  </strong>
+                  {!isCurrentRefChoicesBoundAndFresh && (
+                    <span style={{ fontSize: "12px", color: "#92400e", fontWeight: 600 }}>
+                      Load Reference Choices above to unlock exact Metaobject entry verification for eligible{" "}
+                      <code>shopify.*</code> companions.
+                    </span>
+                  )}
+                </div>
+
+                {remedyActionNotice && (
+                  <div
+                    role="status"
+                    style={{
+                      marginTop: "8px",
+                      padding: "10px 12px",
+                      borderRadius: "6px",
+                      fontSize: "13px",
+                      backgroundColor:
+                        remedyActionNotice.tone === "error"
+                          ? "#fee2e2"
+                          : remedyActionNotice.tone === "warning"
+                            ? "#fef3c7"
+                            : "#dcfce7",
+                      color:
+                        remedyActionNotice.tone === "error"
+                          ? "#991b1b"
+                          : remedyActionNotice.tone === "warning"
+                            ? "#92400e"
+                            : "#166534",
+                      border: "1px solid #cbd5e1"
+                    }}
+                  >
+                    {remedyActionNotice.text}
+                  </div>
+                )}
+
+                {flowEvaluation.inertRemedyCandidates.length === 0 ? (
+                  <div style={{ fontSize: "13px", color: "#475569", marginTop: "6px" }}>
+                    {isCurrentRefChoicesBoundAndFresh
+                      ? "No unpopulated category-eligible standardized reference companions with exact verified source matches were detected on this product."
+                      : "Once Reference Choices are loaded and fresh for this product, any category-eligible shopify.* companion backed by an exact saved source value will appear here as an optional unapproved draft."}
+                  </div>
+                ) : (
+                  <div style={{ marginTop: "10px", display: "flex", flexDirection: "column", gap: "8px" }}>
+                    {flowEvaluation.inertRemedyCandidates.map((rem) => {
+                      const existingDraftVal = getProposalValueString(
+                        currentProposedMap?.[rem.destinationKey]
+                      );
+                      const isAlreadyStagedExact =
+                        existingDraftVal === rem.proposedSerializedGidList;
+                      const isAlreadyApproved = Boolean(
+                        isAlreadyStagedExact && currentApprovalsMap?.[rem.destinationKey]
+                      );
+
+                      return (
+                        <div
+                          key={`${rem.productId}::${rem.destinationKey}`}
+                          style={{
+                            padding: "10px 12px",
+                            backgroundColor: "#ffffff",
+                            border: "1px solid #bfdbfe",
+                            borderRadius: "6px",
+                            display: "flex",
+                            flexWrap: "wrap",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                            gap: "10px",
+                            fontSize: "13px"
+                          }}
+                        >
+                          <div style={{ flex: "1 1 420px", minWidth: 0 }}>
+                            <div>
+                              <strong><code>{rem.destinationKey}</code></strong> &larr;{" "}
+                              <code>{rem.sourceCompanionKey}</code> (&quot;{rem.sourceCompanionValue}&quot;)
+                            </div>
+                            <div style={{ color: "#334155", fontSize: "12px", marginTop: "2px" }}>
+                              {rem.rationale}
+                            </div>
+                          </div>
+                          <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                            {isAlreadyStagedExact ? (
+                              <span
+                                style={{
+                                  ...pillBaseStyle,
+                                  backgroundColor: isAlreadyApproved ? "#dcfce7" : "#fef9c3",
+                                  color: isAlreadyApproved ? "#166534" : "#854d0e",
+                                  border: "1px solid #cbd5e1"
+                                }}
+                              >
+                                {isAlreadyApproved
+                                  ? "Staged & Approved in Drawer"
+                                  : "Staged in Drawer (Unapproved — Review Below)"}
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => handleClickStageRemedy(rem)}
+                                disabled={isAnyOperationBusy || !isCurrentRefChoicesBoundAndFresh}
+                                style={{
+                                  padding: "6px 12px",
+                                  borderRadius: "6px",
+                                  border: "1px solid #1d4ed8",
+                                  backgroundColor: "#1d4ed8",
+                                  color: "#ffffff",
+                                  fontSize: "12px",
+                                  fontWeight: 600,
+                                  cursor:
+                                    isAnyOperationBusy || !isCurrentRefChoicesBoundAndFresh
+                                      ? "not-allowed"
+                                      : "pointer"
+                                }}
+                              >
+                                Stage Unapproved Draft for Review
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* 3. Eight Separate Consumers: Snapshot Freshness, Scope & Simulated Source Outputs */}
+              <details
+                style={{
+                  border: "1px solid #cbd5e1",
+                  borderRadius: "8px",
+                  padding: "12px 14px",
+                  backgroundColor: "#ffffff"
+                }}
+              >
+                <summary style={{ cursor: "pointer", fontWeight: 700, fontSize: "14px", color: "#0f172a" }}>
+                  Consumer Evidence Boundaries, Mapping Snapshots &amp; Local Source Simulation (8 Separate Consumers — Click to expand)
+                </summary>
+
+                <div style={{ marginTop: "12px", display: "flex", flexDirection: "column", gap: "14px" }}>
+                  <div style={{ fontSize: "12px", color: "#475569" }}>
+                    <strong>Epistemic Rule:</strong> Local evaluation only proves{" "}
+                    <code>SAVED_AT_SOURCE</code>, <code>PRESENT_IN_MAPPED_SOURCE</code> (against a bounded snapshot), or{" "}
+                    <code>SIMULATED_SOURCE_OUTPUT</code>. It <strong>never</strong> proves Shopify-native{" "}
+                    <code>PREVIEWED_OUTGOING</code>, <code>SENT</code>, <code>RECEIVED</code>, <code>APPROVED</code>, or{" "}
+                    <code>DISPLAYED</code>. Per-product channel overrides and embedded app sync remain{" "}
+                    <strong>UNKNOWN</strong> unless explicitly recorded.
+                  </div>
+
+                  {/* 8 Consumers Summary Table */}
+                  <div style={{ overflowX: "auto" }}>
+                    <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "12px" }}>
+                      <thead>
+                        <tr style={{ backgroundColor: "#f1f5f9", borderBottom: "2px solid #cbd5e1", textAlign: "left" }}>
+                          <th style={{ padding: "6px 8px" }}>Consumer</th>
+                          <th style={{ padding: "6px 8px" }}>Mapping Snapshot Status</th>
+                          <th style={{ padding: "6px 8px" }}>Inspected At</th>
+                          <th style={{ padding: "6px 8px" }}>Per-Product Overrides</th>
+                          <th style={{ padding: "6px 8px" }}>Embedded Sync</th>
+                          <th style={{ padding: "6px 8px" }}>Downstream Receipt / Display</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {CHANNEL_FLOW_CONSUMERS.map((cons) => {
+                          const snapRec =
+                            flowEvaluation.mappingSnapshotsByConsumer[cons.consumerId] ||
+                            INITIAL_CHANNEL_MAPPING_SNAPSHOT_REGISTRY[cons.consumerId];
+                          return (
+                            <tr key={cons.consumerId} style={{ borderBottom: "1px solid #e2e8f0", verticalAlign: "top" }}>
+                              <td style={{ padding: "6px 8px", fontWeight: 600 }}>
+                                <div>{cons.label}</div>
+                                <code style={{ fontSize: "11px", color: "#64748b" }}>{cons.consumerId}</code>
+                              </td>
+                              <td style={{ padding: "6px 8px" }}>
+                                <div><code>{snapRec.mappingStatus}</code></div>
+                                <div style={{ color: "#475569", marginTop: "2px" }}>{snapRec.inspectionContextLabel}</div>
+                              </td>
+                              <td style={{ padding: "6px 8px", fontFamily: "monospace" }}>
+                                {snapRec.inspectedAt || "Not recorded"}
+                              </td>
+                              <td style={{ padding: "6px 8px", fontFamily: "monospace" }}>
+                                {snapRec.perProductOverridesStatus}
+                              </td>
+                              <td style={{ padding: "6px 8px", fontFamily: "monospace" }}>
+                                {snapRec.embeddedChannelSyncStatus}
+                              </td>
+                              <td style={{ padding: "6px 8px" }}>
+                                <span
+                                  style={{
+                                    ...pillBaseStyle,
+                                    backgroundColor: "#fef3c7",
+                                    color: "#92400e",
+                                    border: "1px solid #fcd34d"
+                                  }}
+                                >
+                                  UNKNOWN
+                                </span>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {/* Meta Historical 8-Field Rule Simulation Breakdown on Current Product */}
+                  {flowEvaluation.simulatedMappingOutputsByConsumer?.meta_facebook_instagram && (
+                    <div
+                      style={{
+                        padding: "10px 12px",
+                        borderRadius: "6px",
+                        backgroundColor: "#f8fafc",
+                        border: "1px solid #e2e8f0",
+                        fontSize: "12px"
+                      }}
+                    >
+                      <strong>
+                        Meta Bounded Historical 8-Field Native Mapping Editor — Local{" "}
+                        <code>SIMULATED_SOURCE_OUTPUT</code> on {activeProductHeadline}:
+                      </strong>
+                      <div
+                        style={{
+                          marginTop: "8px",
+                          display: "grid",
+                          gridTemplateColumns: "repeat(auto-fit, minmax(230px, 1fr))",
+                          gap: "8px"
+                        }}
+                      >
+                        {Object.entries(
+                          flowEvaluation.simulatedMappingOutputsByConsumer.meta_facebook_instagram
+                            .ruleSimulations || {}
+                        ).map(([channelField, sim]) => {
+                          const stageStyle = getEpistemicStagePillStyle(sim.epistemicStage);
+                          return (
+                            <div
+                              key={channelField}
+                              style={{
+                                padding: "8px",
+                                backgroundColor: "#ffffff",
+                                border: "1px solid #cbd5e1",
+                                borderRadius: "6px"
+                              }}
+                            >
+                              <div style={{ display: "flex", justifyContent: "space-between", gap: "6px" }}>
+                                <strong><code>{channelField}</code></strong>
+                                <span
+                                  style={{
+                                    ...pillBaseStyle,
+                                    backgroundColor: stageStyle.bg,
+                                    color: stageStyle.fg,
+                                    border: `1px solid ${stageStyle.border}`,
+                                    fontSize: "11px"
+                                  }}
+                                >
+                                  {sim.epistemicStage}
+                                </span>
+                              </div>
+                              <div style={{ color: "#475569", marginTop: "4px", wordBreak: "break-word" }}>
+                                {sim.epistemicStage === CHANNEL_FLOW_EPISTEMIC_STAGES.SIMULATED_SOURCE_OUTPUT
+                                  ? sim.simulatedText === ""
+                                    ? "(Empty string at source — channel default fallback unverified)"
+                                    : channelField === "description"
+                                      ? `HTML string (${sim.simulatedText.length} chars)`
+                                      : sim.simulatedText
+                                  : sim.note}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Local Template Dry-Run Simulator (SIMULATED_SOURCE_OUTPUT ONLY) */}
+                  <div
+                    style={{
+                      padding: "12px",
+                      borderRadius: "6px",
+                      backgroundColor: "#f0f9ff",
+                      border: "1px solid #bae6fd",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: "8px"
+                    }}
+                  >
+                    <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", gap: "8px" }}>
+                      <strong style={{ fontSize: "13px", color: "#0c4a6e" }}>
+                        Channel Mapping Template Dry-Run Simulator (<code>SIMULATED_SOURCE_OUTPUT</code> Only — Zero Writes)
+                      </strong>
+                      <span style={{ fontSize: "12px", color: "#0369a1" }}>
+                        Tests combined <code>{"{{ path }}"}</code> expressions against this product (flags dangling labels on loose stones vs. pendants).
+                      </span>
+                    </div>
+                    <textarea
+                      rows={2}
+                      value={dryRunExpressionInput}
+                      onChange={(e) => setDryRunExpressionInput(e.target.value)}
+                      aria-label="Channel mapping dry-run expression"
+                      style={{
+                        width: "100%",
+                        boxSizing: "border-box",
+                        padding: "8px",
+                        borderRadius: "6px",
+                        border: "1px solid #94a3b8",
+                        fontFamily: "monospace",
+                        fontSize: "12px"
+                      }}
+                    />
+                    {dryRunSim && (
+                      <div
+                        style={{
+                          padding: "8px 10px",
+                          backgroundColor: "#ffffff",
+                          border: "1px solid #cbd5e1",
+                          borderRadius: "6px",
+                          fontSize: "12px"
+                        }}
+                      >
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "center" }}>
+                          <strong>Result Stage:</strong>{" "}
+                          <code>{dryRunSim.epistemicStage}</code> | <strong>Status:</strong>{" "}
+                          <code>{dryRunSim.status}</code>
+                          {dryRunSim.danglingLiteralRisk && (
+                            <span
+                              style={{
+                                ...pillBaseStyle,
+                                backgroundColor: "#fee2e2",
+                                color: "#991b1b",
+                                border: "1px solid #fca5a5"
+                              }}
+                            >
+                              Dangling Literal Label Warning (Blank Source Field)
+                            </span>
+                          )}
+                        </div>
+                        <div style={{ marginTop: "4px", color: "#475569" }}>{dryRunSim.note}</div>
+                        {dryRunSim.simulatedText !== null && (
+                          <div
+                            style={{
+                              marginTop: "6px",
+                              padding: "6px 8px",
+                              backgroundColor: "#f8fafc",
+                              border: "1px solid #e2e8f0",
+                              borderRadius: "4px",
+                              fontFamily: "monospace",
+                              whiteSpace: "pre-wrap",
+                              wordBreak: "break-word",
+                              maxHeight: "120px",
+                              overflowY: "auto"
+                            }}
+                          >
+                            {dryRunSim.simulatedText.length > 600
+                              ? `${dryRunSim.simulatedText.slice(0, 600)}… (${dryRunSim.simulatedText.length} chars)`
+                              : dryRunSim.simulatedText}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Optional Validated Data-Only Mapping Snapshot JSON Importer */}
+                  <details style={{ fontSize: "12px" }}>
+                    <summary style={{ cursor: "pointer", fontWeight: 600, color: "#334155" }}>
+                      Record / Update Inspected Channel Mapping Snapshot JSON (Session Data Only — Validated Schema)
+                    </summary>
+                    <div style={{ marginTop: "8px", display: "flex", flexDirection: "column", gap: "8px" }}>
+                      <textarea
+                        rows={3}
+                        value={snapshotJsonInput}
+                        onChange={(e) => setSnapshotJsonInput(e.target.value)}
+                        placeholder='{"consumerId":"google_youtube","mappingStatus":"operator_inspected_snapshot","inspectedAt":"2026-12-03T14:00:00Z","perProductOverridesStatus":"unknown_not_inspected","embeddedChannelSyncStatus":"unknown_not_inspected","rules":{"title":"product.title","description":"product.description"}}'
+                        aria-label="Validated ChannelMappingSnapshot JSON input"
+                        style={{
+                          width: "100%",
+                          boxSizing: "border-box",
+                          padding: "8px",
+                          borderRadius: "6px",
+                          border: "1px solid #cbd5e1",
+                          fontFamily: "monospace",
+                          fontSize: "12px"
+                        }}
+                      />
+                      <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+                        <button
+                          type="button"
+                          onClick={handleApplySnapshotJson}
+                          style={{
+                            padding: "6px 12px",
+                            borderRadius: "6px",
+                            border: "1px solid #0f172a",
+                            backgroundColor: "#0f172a",
+                            color: "#ffffff",
+                            fontSize: "12px",
+                            fontWeight: 600,
+                            cursor: "pointer"
+                          }}
+                        >
+                          Validate &amp; Apply Snapshot JSON
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleResetSnapshots}
+                          style={{
+                            padding: "6px 12px",
+                            borderRadius: "6px",
+                            border: "1px solid #cbd5e1",
+                            backgroundColor: "#ffffff",
+                            color: "#334155",
+                            fontSize: "12px",
+                            fontWeight: 600,
+                            cursor: "pointer"
+                          }}
+                        >
+                          Reset to Default Bounded Registry
+                        </button>
+                      </div>
+                      {snapshotFeedback && (
+                        <div
+                          style={{
+                            padding: "8px 10px",
+                            borderRadius: "6px",
+                            backgroundColor:
+                              snapshotFeedback.tone === "error"
+                                ? "#fee2e2"
+                                : snapshotFeedback.tone === "success"
+                                  ? "#dcfce7"
+                                  : "#f1f5f9",
+                            color:
+                              snapshotFeedback.tone === "error"
+                                ? "#991b1b"
+                                : snapshotFeedback.tone === "success"
+                                  ? "#166534"
+                                  : "#334155"
+                          }}
+                        >
+                          {snapshotFeedback.text}
+                        </div>
+                      )}
+                    </div>
+                  </details>
+                </div>
+              </details>
+
+              {/* 4. Grouped Geological, Wearable/Hardware, Core Offer & Demographic Fact Accordions (Collapsed by Default) */}
+              <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+                <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: "8px" }}>
+                  <strong style={{ fontSize: "14px", color: "#0f172a" }}>
+                    Fact-by-Fact Source, Live Constraint, Description Prose &amp; Consumer Trace (Click a group to expand)
+                  </strong>
+                  <label style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "12px", color: "#334155", cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      checked={showFullConsumerMatrix}
+                      onChange={(e) => setShowFullConsumerMatrix(e.target.checked)}
+                    />
+                    <span>Show all 8 consumer columns inside expanded groups</span>
+                  </label>
+                </div>
+
+                {flowEvaluation.factGroups.map((grp) => {
+                  const groupFacts = flowEvaluation.factEvaluations.filter(
+                    (f) => f.groupId === grp.groupId
+                  );
+                  const isOpen = Boolean(openFactGroups[grp.groupId]);
+                  const groupSavedCount = groupFacts.filter(
+                    (f) =>
+                      f.sourceState === CHANNEL_FLOW_SOURCE_STATES.SAVED_VALUE_PRESENT ||
+                      f.sourceState === CHANNEL_FLOW_SOURCE_STATES.SAVED_WITH_QUALIFICATION ||
+                      f.sourceState === CHANNEL_FLOW_SOURCE_STATES.SAVED_REFERENCES_RETAINED ||
+                      f.sourceState === CHANNEL_FLOW_SOURCE_STATES.EXPLICIT_NONE_OR_NA
+                  ).length;
+                  const groupMissingCount = groupFacts.filter(
+                    (f) => f.sourceState === CHANNEL_FLOW_SOURCE_STATES.GENUINELY_MISSING_APPLICABLE
+                  ).length;
+
+                  return (
+                    <div
+                      key={grp.groupId}
+                      style={{
+                        border: "1px solid #cbd5e1",
+                        borderRadius: "8px",
+                        backgroundColor: "#ffffff"
+                      }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => toggleFactGroup(grp.groupId)}
+                        aria-expanded={isOpen}
+                        style={{
+                          width: "100%",
+                          padding: "10px 14px",
+                          backgroundColor: isOpen ? "#f1f5f9" : "#ffffff",
+                          border: "none",
+                          borderBottom: isOpen ? "1px solid #cbd5e1" : "none",
+                          borderRadius: isOpen ? "8px 8px 0 0" : "8px",
+                          display: "flex",
+                          flexWrap: "wrap",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          gap: "8px",
+                          cursor: "pointer",
+                          textAlign: "left"
+                        }}
+                      >
+                        <span style={{ fontWeight: 700, fontSize: "14px", color: "#0f172a" }}>
+                          {isOpen ? "▼ " : "▶ "}
+                          {grp.label}
+                        </span>
+                        <span style={{ display: "flex", gap: "8px", alignItems: "center", fontSize: "12px" }}>
+                          <span
+                            style={{
+                              ...pillBaseStyle,
+                              backgroundColor: "#dcfce7",
+                              color: "#166534",
+                              border: "1px solid #86efac"
+                            }}
+                          >
+                            {`Populated: ${groupSavedCount}/${groupFacts.length}`}
+                          </span>
+                          {groupMissingCount > 0 && (
+                            <span
+                              style={{
+                                ...pillBaseStyle,
+                                backgroundColor: "#fee2e2",
+                                color: "#991b1b",
+                                border: "1px solid #fca5a5"
+                              }}
+                            >
+                              {`Missing Applicable: ${groupMissingCount}`}
+                            </span>
+                          )}
+                        </span>
+                      </button>
+
+                      {isOpen && (
+                        <div style={{ overflowX: "auto", padding: "10px" }}>
+                          <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "12px" }}>
+                            <thead>
+                              <tr style={{ backgroundColor: "#f8fafc", borderBottom: "2px solid #cbd5e1", textAlign: "left" }}>
+                                <th style={{ padding: "6px 8px" }}>Destination &amp; Owner</th>
+                                <th style={{ padding: "6px 8px" }}>Saved Value &amp; Qualifications</th>
+                                <th style={{ padding: "6px 8px" }}>Source State</th>
+                                <th style={{ padding: "6px 8px" }}>Live Definition &amp; Category Constraint</th>
+                                <th style={{ padding: "6px 8px" }}>Title / Description Prose Match</th>
+                                <th style={{ padding: "6px 8px" }}>Meta (Bounded 8-Field)</th>
+                                <th style={{ padding: "6px 8px" }}>Google &amp; YouTube</th>
+                                {showFullConsumerMatrix &&
+                                  CHANNEL_FLOW_CONSUMERS.filter(
+                                    (c) =>
+                                      c.consumerId !== "meta_facebook_instagram" &&
+                                      c.consumerId !== "google_youtube"
+                                  ).map((c) => (
+                                    <th key={c.consumerId} style={{ padding: "6px 8px" }}>
+                                      {c.label}
+                                    </th>
+                                  ))}
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {groupFacts.map((fact) => {
+                                const srcPill = getSourceStatePillStyle(fact.sourceState);
+                                const defEv = fact.definitionEvaluation;
+                                const metaCell = fact.byConsumer?.meta_facebook_instagram;
+                                const googleCell = fact.byConsumer?.google_youtube;
+
+                                return (
+                                  <tr
+                                    key={fact.destinationKey}
+                                    style={{ borderBottom: "1px solid #e2e8f0", verticalAlign: "top" }}
+                                  >
+                                    <td style={{ padding: "6px 8px", minWidth: "180px" }}>
+                                      <div style={{ fontWeight: 600, color: "#0f172a" }}>{fact.label}</div>
+                                      <div style={{ fontFamily: "monospace", color: "#475569", fontSize: "11px" }}>
+                                        {fact.owner}:{fact.destinationKey}
+                                      </div>
+                                      {fact.temporalMeaning && (
+                                        <div style={{ fontSize: "11px", color: "#6b21a8", fontWeight: 600 }}>
+                                          {fact.temporalMeaning}
+                                        </div>
+                                      )}
+                                    </td>
+
+                                    <td style={{ padding: "6px 8px", minWidth: "200px", wordBreak: "break-word" }}>
+                                      <div style={{ fontFamily: "monospace", color: "#0f172a" }}>
+                                        {formatFlowValuePreview(fact)}
+                                      </div>
+                                      {fact.qualifications.length > 0 && (
+                                        <div style={{ color: "#854d0e", fontSize: "11px", marginTop: "3px" }}>
+                                          {fact.qualifications.join(" ")}
+                                        </div>
+                                      )}
+                                    </td>
+
+                                    <td style={{ padding: "6px 8px", minWidth: "170px" }}>
+                                      <span
+                                        style={{
+                                          ...pillBaseStyle,
+                                          backgroundColor: srcPill.bg,
+                                          color: srcPill.fg,
+                                          border: `1px solid ${srcPill.border}`,
+                                          fontSize: "11px"
+                                        }}
+                                      >
+                                        {srcPill.label}
+                                      </span>
+                                      <div style={{ color: "#475569", fontSize: "11px", marginTop: "3px" }}>
+                                        {fact.sourceStateNote}
+                                      </div>
+                                    </td>
+
+                                    <td style={{ padding: "6px 8px", minWidth: "190px" }}>
+                                      {!defEv.defsReadComplete ? (
+                                        <span style={{ color: "#92400e", fontWeight: 600 }}>
+                                          UNKNOWN (Defs Unread)
+                                        </span>
+                                      ) : defEv.definitionScope === "native_field" ? (
+                                        <span style={{ color: "#475569" }}>Native Shopify Field</span>
+                                      ) : (
+                                        <>
+                                          <div>
+                                            <strong>Status:</strong> <code>{defEv.constraintStatus}</code>
+                                          </div>
+                                          {defEv.isCategoryEligible !== null && (
+                                            <div
+                                              style={{
+                                                color: defEv.isCategoryEligible ? "#166534" : "#991b1b",
+                                                fontWeight: 600
+                                              }}
+                                            >
+                                              {defEv.isCategoryEligible
+                                                ? "Category-Eligible (Live Def)"
+                                                : "Category-Ineligible (Live Def)"}
+                                            </div>
+                                          )}
+                                          {fact.savedReferenceGids.length > 0 &&
+                                            defEv.isCategoryEligible === false && (
+                                              <div style={{ color: "#1e40af", fontWeight: 600, marginTop: "2px" }}>
+                                                Saved Reference(s) Retained Separately
+                                              </div>
+                                            )}
+                                          {defEv.reason && (
+                                            <div style={{ color: "#64748b", fontSize: "11px", marginTop: "2px" }}>
+                                              {defEv.reason}
+                                            </div>
+                                          )}
+                                        </>
+                                      )}
+                                    </td>
+
+                                    <td style={{ padding: "6px 8px", minWidth: "190px", wordBreak: "break-word" }}>
+                                      {!fact.textCoverage ? (
+                                        <span style={{ color: "#94a3b8" }}>N/A</span>
+                                      ) : (
+                                        <>
+                                          <div>
+                                            <code>{fact.textCoverage.status}</code>
+                                          </div>
+                                          {fact.textCoverage.snippet && (
+                                            <div
+                                              style={{
+                                                color: "#334155",
+                                                fontSize: "11px",
+                                                marginTop: "2px",
+                                                fontStyle: "italic"
+                                              }}
+                                            >
+                                              &ldquo;{fact.textCoverage.snippet}&rdquo;
+                                            </div>
+                                          )}
+                                        </>
+                                      )}
+                                    </td>
+
+                                    <td style={{ padding: "6px 8px", minWidth: "155px" }}>
+                                      {metaCell && (
+                                        <>
+                                          <span
+                                            style={{
+                                              ...pillBaseStyle,
+                                              backgroundColor: getEpistemicStagePillStyle(metaCell.epistemicStage).bg,
+                                              color: getEpistemicStagePillStyle(metaCell.epistemicStage).fg,
+                                              border: `1px solid ${getEpistemicStagePillStyle(metaCell.epistemicStage).border}`,
+                                              fontSize: "11px"
+                                            }}
+                                          >
+                                            {metaCell.epistemicStage}
+                                          </span>
+                                          <div style={{ fontSize: "11px", color: "#64748b", marginTop: "2px" }}>
+                                            Receipt: UNKNOWN
+                                          </div>
+                                        </>
+                                      )}
+                                    </td>
+
+                                    <td style={{ padding: "6px 8px", minWidth: "155px" }}>
+                                      {googleCell && (
+                                        <>
+                                          <span
+                                            style={{
+                                              ...pillBaseStyle,
+                                              backgroundColor: getEpistemicStagePillStyle(googleCell.epistemicStage).bg,
+                                              color: getEpistemicStagePillStyle(googleCell.epistemicStage).fg,
+                                              border: `1px solid ${getEpistemicStagePillStyle(googleCell.epistemicStage).border}`,
+                                              fontSize: "11px"
+                                            }}
+                                          >
+                                            {googleCell.epistemicStage}
+                                          </span>
+                                          <div style={{ fontSize: "11px", color: "#64748b", marginTop: "2px" }}>
+                                            Mapping/GMC: {googleCell.mappingState === "unknown_not_inspected" ? "UNKNOWN" : googleCell.mappingState}
+                                          </div>
+                                        </>
+                                      )}
+                                    </td>
+
+                                    {showFullConsumerMatrix &&
+                                      CHANNEL_FLOW_CONSUMERS.filter(
+                                        (c) =>
+                                          c.consumerId !== "meta_facebook_instagram" &&
+                                          c.consumerId !== "google_youtube"
+                                      ).map((c) => {
+                                        const cell = fact.byConsumer?.[c.consumerId];
+                                        const st = getEpistemicStagePillStyle(cell?.epistemicStage);
+                                        return (
+                                          <td key={c.consumerId} style={{ padding: "6px 8px", minWidth: "145px" }}>
+                                            {cell && (
+                                              <>
+                                                <span
+                                                  style={{
+                                                    ...pillBaseStyle,
+                                                    backgroundColor: st.bg,
+                                                    color: st.fg,
+                                                    border: `1px solid ${st.border}`,
+                                                    fontSize: "11px"
+                                                  }}
+                                                >
+                                                  {cell.epistemicStage}
+                                                </span>
+                                                <div style={{ fontSize: "11px", color: "#64748b", marginTop: "2px" }}>
+                                                  Downstream: UNKNOWN
+                                                </div>
+                                              </>
+                                            )}
+                                          </td>
+                                        );
+                                      })}
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </>
+          )}
+        </div>
+      )}
+    </section>
+  );
 }
 
 export default function BenchV2Route() {
@@ -809,19 +2213,19 @@ export default function BenchV2Route() {
   const currentKeepOriginalMap = keepOriginalByProduct[activeProductId] || {};
 
   /**
-   * Evaluates AI-derived `custom.chain_cord_length_in` support against the
-   * NEXT effective `proposedMapForProduct` and `keepOriginalMapForProduct`
-   * whenever `custom.chain_material` is manually edited, reset, or toggled in
-   * Keep Original.
+- Evaluates AI-derived `custom.chain_cord_length_in` support against the
+- NEXT effective `proposedMapForProduct` and `keepOriginalMapForProduct`
+- whenever `custom.chain_material` is manually edited, reset, or toggled in
+- Keep Original.
    *
-   * - Complete no-op if `custom.chain_cord_length_in` is absent, Manual-origin,
-   *   or has no recorded AI-basis-bound approval (`aiHardwareBasisSignature`).
-   * - Never deletes the `custom.chain_cord_length_in` proposal or any manual/saved
-   *   measurement: clears ONLY the stale AI-basis-bound approval record on
-   *   `custom.chain_cord_length_in` when support is removed or when
-   *   `effectiveHardwareSignature` changes (so a compatible hardware correction
-   *   leaves `"18"` reviewable and unapproved, while an incompatible hardware
-   *   change holds it via `evaluateBenchV2FieldRow` and Save preflight).
+- - Complete no-op if `custom.chain_cord_length_in` is absent, Manual-origin,
+-   or has no recorded AI-basis-bound approval (`aiHardwareBasisSignature`).
+- - Never deletes the `custom.chain_cord_length_in` proposal or any manual/saved
+-   measurement: clears ONLY the stale AI-basis-bound approval record on
+-   `custom.chain_cord_length_in` when support is removed or when
+-   `effectiveHardwareSignature` changes (so a compatible hardware correction
+-   leaves `"18"` reviewable and unapproved, while an incompatible hardware
+-   change holds it via `evaluateBenchV2FieldRow` and Save preflight).
    */
   const syncAiHardwareLengthApprovalForNextHardwareState = useCallback(
     (productId, nextProposedForProduct, nextKeepOriginalForProduct) => {
@@ -1122,10 +2526,78 @@ export default function BenchV2Route() {
   };
 
   /**
-   * Stages an unapproved Manual draft that removes a single Metaobject GID
-   * from a writable `shopify.*` (`list.metaobject_reference`) field's active
-   * selection (current draft when present, otherwise saved baseline).
-   * Requires a valid non-empty active list with > 1 entries.
+- Stages a verified inert `shopify.*` reference remedy from the Channel Flow
+- Inspector strictly through `stageManualProposalForDestination`, bound to
+- the current product, baseline revision, and fresh reference choices,
+- keeping it UNAPPROVED for explicit human review in its drawer.
+   */
+  const handleStageVerifiedFlowReferenceRemedy = (remedy, expectedRevisionKey) => {
+    if (!remedy || typeof remedy !== "object") return;
+    const latestSnap = currentBaselineRef.current;
+    const latestRevKey = computeChannelFlowBaselineRevisionKey(latestSnap);
+    if (
+      isAnyOperationBusyRef.current ||
+      isJsonImportBusy ||
+      isSwitchingSelectedProductRef.current ||
+      !isCurrentRefChoicesBoundAndFreshRef.current ||
+      !latestSnap ||
+      latestSnap.productId !== activeProductIdRef.current ||
+      remedy.productId !== activeProductIdRef.current ||
+      latestRevKey !== expectedRevisionKey
+    ) {
+      return;
+    }
+
+    const contract = getFieldContractByDestination(remedy.destinationKey);
+    if (
+      !contract ||
+      !contract.isWritableInBatch1 ||
+      contract.namespace !== "shopify" ||
+      contract.expectedType !== "list.metaobject_reference"
+    ) {
+      return;
+    }
+
+    // Re-verify against live baseline observation that existing saved GIDs are preserved verbatim
+    const obs = buildBaselineObservation(latestSnap, remedy.destinationKey);
+    if (!obs?.evidenceAvailable) return;
+    const storedCheck = inspectStoredReferenceListRawValue(obs.rawValue);
+    if (!storedCheck.valid) return;
+
+    let proposedArray = null;
+    try {
+      proposedArray = JSON.parse(remedy.proposedSerializedGidList);
+    } catch {
+      proposedArray = null;
+    }
+    if (!Array.isArray(proposedArray) || proposedArray.length === 0) return;
+    if (!proposedArray.every((g) => typeof g === "string" && isExactMetaobjectGid(g))) return;
+
+    const proposedSet = new Set(proposedArray);
+    const omitsAnyStored = storedCheck.gids.some((g) => !proposedSet.has(g));
+    if (omitsAnyStored) {
+      return;
+    }
+
+    stageManualProposalForDestination(
+      remedy.destinationKey,
+      JSON.stringify(proposedArray),
+      false
+    );
+
+    if (contract.drawerId) {
+      setOpenDrawersById((prev) => ({
+        ...prev,
+        [contract.drawerId]: true
+      }));
+    }
+  };
+
+  /**
+- Stages an unapproved Manual draft that removes a single Metaobject GID
+- from a writable `shopify.*` (`list.metaobject_reference`) field's active
+- selection (current draft when present, otherwise saved baseline).
+- Requires a valid non-empty active list with > 1 entries.
    */
   const handleRemoveReferenceChoiceGid = (row, gidToRemove) => {
     if (!row || !row.contract) return;
@@ -1217,25 +2689,25 @@ export default function BenchV2Route() {
   };
 
   /**
-   * Handles selecting a preset option from the dropdown.
-   * - For non-reference preset dropdowns: if no draft is currently staged and the
-   *   selected option matches the verified stored baseline value, does not stage
-   *   a redundant no-change draft and shows an info banner ("Already saved on product
-   *   (no change to approve)"); if an existing draft is returned to the stored baseline,
-   *   clears only that destination's draft and obsolete approval while preserving any
-   *   Keep Original decision.
-   * - For `shopify.*` (`list.metaobject_reference`):
-   *   * When a draft is active (`row.hasProposalKey`), requires the active draft
-   *     to be a valid non-empty canonical GID list (never silently falling back to
-   *     `storedCheck.gids` on invalid/empty drafts) and appends `selectedGids` to
-   *     the active draft list without re-seeding removed saved GIDs.
-   *   * When no draft is active, seeds from `storedCheck.gids` and appends `selectedGids`.
-   *   * When the resulting `nextSerialized` equals the stored baseline (`!stillOmitsStoredGid`
-   *     and identical GID sequence/raw JSON): if no draft is active, omits redundant
-   *     staging and displays an info notice; if a draft was active, clears that draft
-   *     and its now-obsolete approval while preserving any Keep Original record.
-   *   * Preserves `allowExplicitReferenceListReplacement` when the resulting list
-   *     still omits a saved baseline GID from an explicit operator removal.
+- Handles selecting a preset option from the dropdown.
+- - For non-reference preset dropdowns: if no draft is currently staged and the
+-   selected option matches the verified stored baseline value, does not stage
+-   a redundant no-change draft and shows an info banner ("Already saved on product
+-   (no change to approve)"); if an existing draft is returned to the stored baseline,
+-   clears only that destination's draft and obsolete approval while preserving any
+-   Keep Original decision.
+- - For `shopify.*` (`list.metaobject_reference`):
+-   * When a draft is active (`row.hasProposalKey`), requires the active draft
+-     to be a valid non-empty canonical GID list (never silently falling back to
+-     `storedCheck.gids` on invalid/empty drafts) and appends `selectedGids` to
+-     the active draft list without re-seeding removed saved GIDs.
+-   * When no draft is active, seeds from `storedCheck.gids` and appends `selectedGids`.
+-   * When the resulting `nextSerialized` equals the stored baseline (`!stillOmitsStoredGid`
+-     and identical GID sequence/raw JSON): if no draft is active, omits redundant
+-     staging and displays an info notice; if a draft was active, clears that draft
+-     and its now-obsolete approval while preserving any Keep Original record.
+-   * Preserves `allowExplicitReferenceListReplacement` when the resulting list
+-     still omits a saved baseline GID from an explicit operator removal.
    */
   const handleSelectPresetOption = (row, selectedOptionValue) => {
     const destKey = row.contract.destinationKey;
@@ -1695,6 +3167,11 @@ export default function BenchV2Route() {
     !pickerPageState?.pageInfo?.hasNextPage ||
     !pickerPageState?.pageInfo?.endCursor;
 
+  const currentFlowBaselineRevisionKey = React.useMemo(
+    () => computeChannelFlowBaselineRevisionKey(currentBaseline),
+    [currentBaseline]
+  );
+
   return (
     <div
       style={{
@@ -1779,6 +3256,22 @@ export default function BenchV2Route() {
           handleApplyPastedJsonDraftPacket={handleApplyPastedJsonDraftPacket}
           handleClearJsonImportPasteText={handleClearJsonImportPasteText}
           handleDismissJsonImportReport={handleDismissJsonImportReport}
+        />
+
+        <BenchV2ChannelFlowInspectorSection
+          activeProductId={activeProductId}
+          activeProductHeadline={activeProductHeadline}
+          currentBaseline={currentBaseline}
+          baselineRevisionKey={currentFlowBaselineRevisionKey}
+          isCurrentRefChoicesBoundAndFresh={isCurrentRefChoicesBoundAndFresh}
+          canRetryRefChoicesForCurrentProduct={canRetryRefChoicesForCurrentProduct}
+          isRefChoicesBusy={isRefChoicesBusy}
+          isAnyOperationBusy={isAnyOperationBusy || isJsonImportBusy}
+          isSwitchingSelectedProduct={isForegroundProductSwitchLoading}
+          currentProposedMap={currentProposedMap}
+          currentApprovalsMap={currentApprovalsMap}
+          onLoadReferenceChoices={handleLoadStandardizedReferenceChoices}
+          onStageVerifiedReferenceRemedy={handleStageVerifiedFlowReferenceRemedy}
         />
 
         <BenchV2DrawersView
