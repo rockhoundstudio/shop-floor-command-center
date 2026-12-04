@@ -1,0 +1,119 @@
+{%- comment -%}
+  Rockhound Studio — Multi Tools Preview Observer (Theme App Embed)
+  Design-mode-only UI and script loader. Emits nothing when request.design_mode is false.
+  No pairing codes or tokens are stored in theme schema settings.
+{%- endcomment -%}
+{%- if request.design_mode -%}
+  {%- assign mt_product_gid = nil -%}
+  {%- if product and product.id != blank -%}
+    {%- assign mt_product_gid = 'gid://shopify/Product/' | append: product.id -%}
+  {%- endif -%}
+  {%- assign mt_template_suffix = nil -%}
+  {%- if template.suffix != blank -%}
+    {%- assign mt_template_suffix = template.suffix -%}
+  {%- endif -%}
+
+  <div
+    id="multi-tools-preview-observer-root"
+    data-multi-tools-ui="true"
+    style="position:fixed;right:16px;bottom:16px;z-index:2147483000;font-family:system-ui,-apple-system,sans-serif;font-size:13px;line-height:1.4;color:#111827;"
+  >
+    <button
+      id="multi-tools-pill-toggle"
+      type="button"
+      data-multi-tools-ui="true"
+      aria-expanded="false"
+      aria-controls="multi-tools-pair-panel"
+      style="display:inline-flex;align-items:center;gap:6px;padding:8px 12px;border:1px solid #374151;border-radius:9999px;background:#111827;color:#ffffff;font-weight:600;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,0.2);"
+    >
+      Pair Multi Tools
+    </button>
+
+    <div
+      id="multi-tools-pair-panel"
+      data-multi-tools-ui="true"
+      hidden
+      role="region"
+      aria-label="Multi Tools Preview Pairing"
+      style="margin-top:8px;width:272px;padding:12px;border:1px solid #d1d5db;border-radius:10px;background:#ffffff;box-shadow:0 6px 20px rgba(0,0,0,0.18);"
+    >
+      <div data-multi-tools-ui="true" style="font-weight:700;margin-bottom:6px;">
+        Multi Tools Preview Observer
+      </div>
+      <div
+        id="multi-tools-status-text"
+        data-multi-tools-ui="true"
+        role="status"
+        aria-live="polite"
+        style="margin-bottom:8px;color:#374151;"
+      >
+        Unpaired. Enter a 3-minute code from Command Center.
+      </div>
+      <label
+        for="multi-tools-code-input"
+        data-multi-tools-ui="true"
+        style="display:block;font-weight:600;margin-bottom:4px;"
+      >
+        Pairing code
+      </label>
+      <input
+        id="multi-tools-code-input"
+        type="text"
+        inputmode="text"
+        autocomplete="off"
+        autocapitalize="characters"
+        spellcheck="false"
+        maxlength="12"
+        placeholder="ABC-123"
+        data-multi-tools-ui="true"
+        style="width:100%;box-sizing:border-box;padding:6px 8px;border:1px solid #9ca3af;border-radius:6px;margin-bottom:8px;font-family:monospace;font-size:14px;"
+      />
+      <div data-multi-tools-ui="true" style="display:flex;gap:8px;">
+        <button
+          id="multi-tools-pair-submit"
+          type="button"
+          data-multi-tools-ui="true"
+          style="flex:1;padding:6px 10px;border:none;border-radius:6px;background:#111827;color:#ffffff;font-weight:600;cursor:pointer;"
+        >
+          Pair
+        </button>
+        <button
+          id="multi-tools-stop-button"
+          type="button"
+          data-multi-tools-ui="true"
+          style="padding:6px 10px;border:1px solid #9ca3af;border-radius:6px;background:#f9fafb;color:#111827;font-weight:600;cursor:pointer;"
+        >
+          Stop
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <script
+    id="multi-tools-preview-context"
+    type="application/json"
+    data-multi-tools-ui="true"
+  >
+    {
+      "proxyPath": "/apps/rockhound-mt",
+      "themeId": {{ theme.id | json }},
+      "templateName": {{ template.name | json }},
+      "templateSuffix": {{ mt_template_suffix | json }},
+      "productId": {{ mt_product_gid | json }}
+    }
+  </script>
+
+  <script
+    src="{{ 'preview-observer.js' | asset_url }}"
+    defer
+    data-multi-tools-ui="true"
+  ></script>
+{%- endif -%}
+
+{% schema %}
+{
+  "name": "Preview Observer",
+  "target": "body",
+  "settings": []
+}
+{% endschema %}

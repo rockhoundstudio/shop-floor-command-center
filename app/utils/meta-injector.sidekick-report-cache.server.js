@@ -1,5 +1,5 @@
 // FILE: app/utils/meta-injector.sidekick-report-cache.server.js
-import { createHash } from "node:crypto";
+import { createHash, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import {
   MAX_CHUNK_UTF8_BYTES,
   MAX_RESPONSE_UTF8_BYTES,
@@ -25,10 +25,15 @@ import {
 
 export { ALLOWED_READ_SECTIONS, ALLOWED_READ_VIEWS };
 
+export const THEME_PREVIEW_OBSERVATION_MODE = "theme_preview_observation";
+export const PREVIEW_OBSERVATION_PROVENANCE =
+  "UNTRUSTED_CLIENT_DESIGN_MODE_DOM_OBSERVATION";
+
 const CACHE_GLOBAL_KEY = "__ROCKHOUND_META_INJECTOR_SIDEKICK_REPORT_CACHE_V1__";
-// Incremented to 4 so in-process module reloads (HMR) discard any pre-existing
-// raw-byte-sliced chunk arrays in globalThis RAM rather than mixing chunking rules.
-const CACHE_SCHEMA_VERSION = 4;
+// Incremented to 5 so in-process module reloads (HMR) initialize isolated
+// theme_preview_observation pairing/session registries cleanly alongside
+// existing manual and live_bench_state stores.
+const CACHE_SCHEMA_VERSION = 5;
 const GEMINI_GROUNDED_RESEARCH_MODE = "gemini_grounded_research";
 
 const TTL_MS = 30 * 60 * 1000;
@@ -45,6 +50,23 @@ const MAX_LIVE_SESSIONS_PER_SHOP = 8;
 const MAX_LIVE_SESSIONS_GLOBAL = 64;
 const MAX_TOTAL_BYTES = 20 * 1024 * 1024;
 
+// Isolated Multi Tools preview observation bounds
+const PREVIEW_PAIRING_TTL_MS = 3 * 60 * 1000;
+const PREVIEW_PAIRING_MAX_ATTEMPTS = 5;
+const PREVIEW_PAIRING_MAX_ACTIVE_PER_SHOP = 3;
+const PREVIEW_PAIRING_MAX_ACTIVE_GLOBAL = 64;
+const PREVIEW_PAIRING_EXCHANGE_WINDOW_MS = 60 * 1000;
+const PREVIEW_PAIRING_EXCHANGE_MAX_PER_WINDOW = 15;
+const PREVIEW_PAIRING_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+const PREVIEW_SESSION_IDLE_TTL_MS = 15 * 60 * 1000;
+const PREVIEW_SESSION_HARD_TTL_MS = 30 * 60 * 1000;
+const PREVIEW_OBSERVATION_STALE_SECONDS = 90;
+const PREVIEW_OBSERVE_MIN_INTERVAL_MS = 400;
+const MAX_PREVIEW_SESSIONS_PER_SHOP = 2;
+const MAX_PREVIEW_SESSIONS_GLOBAL = 32;
+const MAX_PREVIEW_OBSERVATION_UTF8_BYTES = 16 * 1024;
+
 const MAX_FULL_TEXT_CODE_UNITS = 1024 * 1024;
 const MAX_FULL_TEXT_UTF8_BYTES = 1024 * 1024;
 const MAX_UI_AUDIT_UTF8_BYTES = 32 * 1024;
@@ -55,6 +77,8 @@ const MAX_LIST_LIMIT = 5;
 
 const PRODUCT_GID_REGEX = /^gid:\/\/shopify\/Product\/\d+$/;
 const BENCH_SESSION_ID_REGEX = /^[A-Za-z0-9._:-]{6,120}$/;
+const PREVIEW_SESSION_ID_REGEX = /^obs_[a-f0-9]{24}$/;
+const THEME_ID_REGEX = /^\d{1,32}$/;
 
 const CREDENTIAL_PATTERNS = [
   /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/i,
@@ -79,6 +103,7 @@ const FORBIDDEN_AUDIT_KEY_REGEX =
 // `new Date(ms).toISOString()` on deduplicated grounded research TTL refreshes
 // (standard 24-char "YYYY-MM-DDTHH:mm:ss.sssZ" or 27-char extended-year ISO).
 const MAX_DATE_TO_ISO_STRING_BOUND = "+999999-12-31T23:59:59.999Z";
+const MAX_OBSERVATION_AGE_SECONDS_BOUND = 9999999;
 
 function getCacheState() {
   const existing = globalThis[CACHE_GLOBAL_KEY];
@@ -91,6 +116,11 @@ function getCacheState() {
     existing.shopIndex instanceof Map &&
     existing.liveSessionsByKey instanceof Map &&
     existing.shopLiveSessions instanceof Map &&
+    existing.previewPairingsByKey instanceof Map &&
+    existing.shopPreviewPairings instanceof Map &&
+    existing.previewExchangeWindowsByShop instanceof Map &&
+    existing.previewSessionsByKey instanceof Map &&
+    existing.shopPreviewSessions instanceof Map &&
     existing.shopStats instanceof Map &&
     typeof existing.totalBytes === "number"
   ) {
@@ -108,6 +138,11 @@ function getCacheState() {
     shopIndex: new Map(),
     liveSessionsByKey: new Map(),
     shopLiveSessions: new Map(),
+    previewPairingsByKey: new Map(),
+    shopPreviewPairings: new Map(),
+    previewExchangeWindowsByShop: new Map(),
+    previewSessionsByKey: new Map(),
+    shopPreviewSessions: new Map(),
     shopStats: new Map(),
   };
 
@@ -132,6 +167,9 @@ function getShopStats(state, shop) {
       liveSyncCount: 0,
       liveClearedCount: 0,
       liveExpiredCount: 0,
+      previewSyncCount: 0,
+      previewRevokedCount: 0,
+      previewExpiredCount: 0,
     };
     state.shopStats.set(shop, stats);
   }
@@ -400,8 +438,8 @@ function inspectAuditValue(value, depth = 0) {
 }
 
 /**
- * Validates and canonicalizes `uiAudit` without splitting chunks prematurely
- * before the record's actual read-envelope metadata is known.
+- Validates and canonicalizes `uiAudit` without splitting chunks prematurely
+- before the record's actual read-envelope metadata is known.
  */
 function normalizeUiAudit(uiAudit) {
   if (uiAudit === null || uiAudit === undefined) {
@@ -509,12 +547,21 @@ function normalizeUiAudit(uiAudit) {
   };
 }
 
+function computePreviewObservationAgeSeconds(record, nowMs) {
+  const refMs =
+    typeof record?.capturedAtMs === "number" && Number.isFinite(record.capturedAtMs)
+      ? record.capturedAtMs
+      : record?.storedAtMs || nowMs;
+  return Math.max(0, Math.floor((nowMs - refMs) / 1000));
+}
+
 /**
- * Computes precomputed `reportChunks` and `uiAuditChunks` (plus `not_measured`
- * `ui_audit` envelope fit and `op=list` single-record metadata fit) against the
- * COMPLETE actual JSON read/list response envelopes for this exact record,
- * incorporating defensible upper bounds on mutable read-pin/supersession fields
- * (for `live_bench_state`) and TTL refresh timestamps (for `gemini_grounded_research`).
+- Computes precomputed `reportChunks` and `uiAuditChunks` (plus `not_measured`
+- `ui_audit` envelope fit and `op=list` single-record metadata fit) against the
+- COMPLETE actual JSON read/list response envelopes for this exact record,
+- incorporating defensible upper bounds on mutable read-pin/supersession fields
+- (for `live_bench_state`), TTL refresh timestamps (for `gemini_grounded_research`),
+- and dynamic observation age/staleness fields (for `theme_preview_observation`).
  */
 function planVerifiedRecordChunksAndEnvelopes({
   reportId,
@@ -537,6 +584,7 @@ function planVerifiedRecordChunksAndEnvelopes({
   uiAuditCanonicalJson,
   uiAuditUtf8Bytes,
   isLiveBenchState,
+  isPreviewObservation = false,
   benchSessionId = null,
   benchRevision = null,
   selectionState = null,
@@ -544,17 +592,16 @@ function planVerifiedRecordChunksAndEnvelopes({
   baselineLoadedAt = null,
   baselineSource = null,
   workingState = null,
+  observationSessionId = null,
+  previewRevision = null,
+  boundThemeId = null,
+  provenance = null,
 }) {
   const isGroundedResearch = mode === GEMINI_GROUNDED_RESEARCH_MODE;
   const mutablePinBounds = isLiveBenchState
     ? getMutableLivePinEnvelopeBounds()
     : null;
 
-  // On deduplicated `gemini_grounded_research` republication, `storedAt` and
-  // `expiresAt` are refreshed via `new Date(nowMs).toISOString()` while keeping
-  // `reportChunks` immutable. Bound their ISO widths to MAX_DATE_TO_ISO_STRING_BOUND
-  // (27 chars >= standard 24-char ISO) so refreshed timestamps can never push
-  // a previously stored research chunk past 3500 bytes.
   const storedAtBound = isGroundedResearch
     ? storedAt && storedAt.length > MAX_DATE_TO_ISO_STRING_BOUND.length
       ? storedAt
@@ -582,6 +629,20 @@ function planVerifiedRecordChunksAndEnvelopes({
       }
     : {};
 
+  const previewReadBoundsSpread = isPreviewObservation
+    ? {
+        observationSessionId,
+        previewRevision,
+        boundThemeId,
+        provenance: provenance || PREVIEW_OBSERVATION_PROVENANCE,
+        isSavedThemeState: false,
+        observedAt: capturedAt,
+        serverReceivedAt: storedAt,
+        observationAgeSeconds: MAX_OBSERVATION_AGE_SECONDS_BOUND,
+        isStale: false,
+      }
+    : {};
+
   // 1. Plan `section="report", view="chunk"` chunks against complete read envelope
   const reportChunkPlan = buildEnvelopeBoundedTextChunks({
     text: fullText,
@@ -605,6 +666,7 @@ function planVerifiedRecordChunksAndEnvelopes({
       runIdentity,
       runTimestamp,
       ...liveReadBoundsSpread,
+      ...previewReadBoundsSpread,
       limitUsed,
       clipboardPartCount,
       activePartIndex,
@@ -666,6 +728,7 @@ function planVerifiedRecordChunksAndEnvelopes({
         runIdentity,
         runTimestamp,
         ...liveReadBoundsSpread,
+        ...previewReadBoundsSpread,
         chunkIndex: counters.chunkIndex,
         chunkCount: counters.chunkCount,
         chunkUtf8Bytes: counters.chunkUtf8Bytes,
@@ -718,6 +781,7 @@ function planVerifiedRecordChunksAndEnvelopes({
       runIdentity,
       runTimestamp,
       ...liveReadBoundsSpread,
+      ...previewReadBoundsSpread,
       chunkIndex: 0,
       chunkCount: 0,
       hasMoreChunks: false,
@@ -737,8 +801,7 @@ function planVerifiedRecordChunksAndEnvelopes({
   }
 
   // 3. Verify that both the POST `stored` acknowledgment response and a single-item
-  // `op=list` page (with worst-case pagination bounds) fit within 3500 UTF-8 bytes
-  // BEFORE mutating cache state, so no unlistable or unacknowledgeable record is stored.
+  // `op=list` page fit within 3500 UTF-8 bytes BEFORE mutating cache state.
   const candidateRecordForMeta = {
     reportId,
     productId,
@@ -749,8 +812,10 @@ function planVerifiedRecordChunksAndEnvelopes({
     runIdentity,
     runTimestamp,
     capturedAt,
+    capturedAtMs: Date.parse(capturedAt) || Date.now(),
     clientStateChangedAt,
     storedAt: storedAtBound,
+    storedAtMs: Date.now(),
     expiresAt: expiresAtBound,
     limitUsed,
     clipboardPartCount,
@@ -761,15 +826,23 @@ function planVerifiedRecordChunksAndEnvelopes({
     uiAuditUtf8Bytes,
     uiAuditChunks,
     isLiveBenchState,
+    isPreviewObservation,
     benchSessionId,
     benchRevision,
     selectionState,
     baselineLoadedAt,
     baselineSource,
     workingState,
+    observationSessionId,
+    previewRevision,
+    boundThemeId,
+    provenance: provenance || PREVIEW_OBSERVATION_PROVENANCE,
   };
 
-  const formattedMeta = formatRecordMetadata(candidateRecordForMeta);
+  const formattedMeta = formatRecordMetadata(
+    candidateRecordForMeta,
+    isPreviewObservation ? Date.now() + MAX_OBSERVATION_AGE_SECONDS_BOUND * 1000 : Date.now()
+  );
   const storeAckProbe = {
     ok: true,
     status: "stored",
@@ -783,7 +856,8 @@ function planVerifiedRecordChunksAndEnvelopes({
     pagination: {
       requestedLimit: MAX_LIST_LIMIT,
       returnedCount: 1,
-      totalMatching: MAX_REPORTS_GLOBAL + MAX_LIVE_SESSIONS_GLOBAL,
+      totalMatching:
+        MAX_REPORTS_GLOBAL + MAX_LIVE_SESSIONS_GLOBAL + MAX_PREVIEW_SESSIONS_GLOBAL,
       hasNextPage: false,
       nextAfterReportId: reportId,
     },
@@ -933,6 +1007,8 @@ function computeReportId({
   benchRevision = null,
   selectionState = null,
   baselineLoadedAt = null,
+  observationSessionId = null,
+  previewRevision = null,
 }) {
   const hash = createHash("sha256");
   const updateField = (tag, val) => {
@@ -959,6 +1035,9 @@ function computeReportId({
     updateField("benchRevision", benchRevision);
     updateField("selectionState", selectionState);
     updateField("baselineLoadedAt", baselineLoadedAt);
+  } else if (mode === THEME_PREVIEW_OBSERVATION_MODE) {
+    updateField("observationSessionId", observationSessionId);
+    updateField("previewRevision", previewRevision);
   }
 
   return `srep_${hash.digest("hex")}`;
@@ -966,6 +1045,30 @@ function computeReportId({
 
 function buildLiveSessionCompositeKey(shop, benchSessionId) {
   return `${shop}::${benchSessionId}`;
+}
+
+function buildPreviewSessionCompositeKey(shop, observationSessionId) {
+  return `${shop}::${observationSessionId}`;
+}
+
+function buildPreviewPairingCompositeKey(shop, codeHashHex) {
+  return `${shop}::${codeHashHex}`;
+}
+
+function sha256Hex(value) {
+  return createHash("sha256").update(String(value), "utf8").digest("hex");
+}
+
+function timingSafeHexEqual(hexA, hexB) {
+  if (typeof hexA !== "string" || typeof hexB !== "string") {
+    return false;
+  }
+  const bufA = Buffer.from(hexA, "utf8");
+  const bufB = Buffer.from(hexB, "utf8");
+  if (bufA.length !== bufB.length) {
+    return false;
+  }
+  return timingSafeEqual(bufA, bufB);
 }
 
 function removeRecordFromState(state, record, reason = "evicted") {
@@ -989,8 +1092,13 @@ function removeRecordFromState(state, record, reason = "evicted") {
   const stats = getShopStats(state, record.shop);
   if (reason === "expired") {
     stats.expiredCount += 1;
-  } else if (reason === "replaced_live" || reason === "cleared_live") {
-    // In-place live session update or explicit deselection; not an eviction
+  } else if (
+    reason === "replaced_live" ||
+    reason === "cleared_live" ||
+    reason === "replaced_preview" ||
+    reason === "revoked_preview"
+  ) {
+    // In-place session update or explicit revoke/deselection; not an eviction
   } else {
     stats.evictedCount += 1;
     state.totalEvictedCount += 1;
@@ -1036,7 +1144,97 @@ function removeLiveSessionSlot(state, sessionEntry, reason = "expired", nowMs = 
   }
 }
 
+function removePreviewPairingEntry(state, pairingEntry) {
+  if (!pairingEntry) {
+    return;
+  }
+  const compositeKey = buildPreviewPairingCompositeKey(
+    pairingEntry.shop,
+    pairingEntry.codeHashHex
+  );
+  state.previewPairingsByKey.delete(compositeKey);
+
+  const shopSet = state.shopPreviewPairings.get(pairingEntry.shop);
+  if (shopSet) {
+    shopSet.delete(compositeKey);
+    if (shopSet.size === 0) {
+      state.shopPreviewPairings.delete(pairingEntry.shop);
+    }
+  }
+}
+
+function removePreviewSessionSlot(state, sessionEntry, reason = "expired") {
+  if (!sessionEntry) {
+    return;
+  }
+  const compositeKey = buildPreviewSessionCompositeKey(
+    sessionEntry.shop,
+    sessionEntry.observationSessionId
+  );
+
+  if (sessionEntry.activeReportId) {
+    const activeRecord = state.recordsById.get(sessionEntry.activeReportId);
+    if (activeRecord) {
+      removeRecordFromState(
+        state,
+        activeRecord,
+        reason === "revoked" ? "revoked_preview" : reason
+      );
+    }
+  }
+
+  if (state.previewSessionsByKey.has(compositeKey)) {
+    state.previewSessionsByKey.delete(compositeKey);
+    state.totalBytes = Math.max(0, state.totalBytes - (sessionEntry.slotOverheadBytes || 0));
+  }
+
+  const shopSet = state.shopPreviewSessions.get(sessionEntry.shop);
+  if (shopSet) {
+    shopSet.delete(sessionEntry.observationSessionId);
+    if (shopSet.size === 0) {
+      state.shopPreviewSessions.delete(sessionEntry.shop);
+    }
+  }
+
+  const stats = getShopStats(state, sessionEntry.shop);
+  if (reason === "expired") {
+    stats.previewExpiredCount += 1;
+  } else if (reason === "revoked") {
+    stats.previewRevokedCount += 1;
+  }
+}
+
+function purgeExpiredPreviewRegistries(state, nowMs) {
+  for (const pairing of state.previewPairingsByKey.values()) {
+    if (
+      pairing.used ||
+      pairing.expiresAtMs <= nowMs ||
+      pairing.failedAttempts >= PREVIEW_PAIRING_MAX_ATTEMPTS
+    ) {
+      removePreviewPairingEntry(state, pairing);
+    }
+  }
+
+  for (const [shopKey, windowEntry] of state.previewExchangeWindowsByShop.entries()) {
+    if (!windowEntry || windowEntry.windowResetAtMs <= nowMs) {
+      state.previewExchangeWindowsByShop.delete(shopKey);
+    }
+  }
+
+  for (const sessionEntry of state.previewSessionsByKey.values()) {
+    const effectiveExpMs = Math.min(
+      sessionEntry.idleExpiresAtMs,
+      sessionEntry.hardExpiresAtMs
+    );
+    if (effectiveExpMs <= nowMs) {
+      removePreviewSessionSlot(state, sessionEntry, "expired");
+    }
+  }
+}
+
 function purgeExpiredRecords(state, nowMs) {
+  purgeExpiredPreviewRegistries(state, nowMs);
+
   for (const sessionEntry of state.liveSessionsByKey.values()) {
     if (sessionEntry.expiresAtMs <= nowMs) {
       removeLiveSessionSlot(state, sessionEntry, "expired", nowMs);
@@ -1060,6 +1258,17 @@ function purgeExpiredRecords(state, nowMs) {
         const sessionEntry = state.liveSessionsByKey.get(compositeKey);
         if (sessionEntry && sessionEntry.activeReportId === record.reportId) {
           removeLiveSessionSlot(state, sessionEntry, "expired", nowMs);
+          continue;
+        }
+      }
+      if (record.isPreviewObservation && record.observationSessionId) {
+        const compositeKey = buildPreviewSessionCompositeKey(
+          record.shop,
+          record.observationSessionId
+        );
+        const sessionEntry = state.previewSessionsByKey.get(compositeKey);
+        if (sessionEntry && sessionEntry.activeReportId === record.reportId) {
+          removePreviewSessionSlot(state, sessionEntry, "expired");
           continue;
         }
       }
@@ -1110,13 +1319,20 @@ function compareLiveSessionsNewestFirst(a, b) {
   return a.benchSessionId.localeCompare(b.benchSessionId);
 }
 
+function comparePreviewSessionsOldestFirst(a, b) {
+  if (a.updatedAtMs !== b.updatedAtMs) {
+    return a.updatedAtMs - b.updatedAtMs;
+  }
+  return a.observationSessionId.localeCompare(b.observationSessionId);
+}
+
 function enforceManualCapacityLimits(state, targetShop, incomingBytes, nowMs = Date.now()) {
   const shopSet = state.shopIndex.get(targetShop);
   if (shopSet) {
     const manualShopRecords = [];
     for (const id of shopSet) {
       const rec = state.recordsById.get(id);
-      if (rec && !rec.isLiveBenchState) {
+      if (rec && !rec.isLiveBenchState && !rec.isPreviewObservation) {
         manualShopRecords.push(rec);
       }
     }
@@ -1130,7 +1346,7 @@ function enforceManualCapacityLimits(state, targetShop, incomingBytes, nowMs = D
   }
 
   const allManualRecords = Array.from(state.recordsById.values()).filter(
-    (rec) => !rec.isLiveBenchState
+    (rec) => !rec.isLiveBenchState && !rec.isPreviewObservation
   );
   if (allManualRecords.length >= MAX_REPORTS_GLOBAL) {
     allManualRecords.sort(compareOldestFirst);
@@ -1142,7 +1358,7 @@ function enforceManualCapacityLimits(state, targetShop, incomingBytes, nowMs = D
 
   if (state.totalBytes + incomingBytes > MAX_TOTAL_BYTES) {
     const evictableManual = Array.from(state.recordsById.values())
-      .filter((rec) => !rec.isLiveBenchState)
+      .filter((rec) => !rec.isLiveBenchState && !rec.isPreviewObservation)
       .sort(compareOldestFirst);
     for (let i = 0; i < evictableManual.length; i += 1) {
       if (state.totalBytes + incomingBytes <= MAX_TOTAL_BYTES) {
@@ -1161,6 +1377,18 @@ function enforceManualCapacityLimits(state, targetShop, incomingBytes, nowMs = D
         break;
       }
       removeRecordFromState(state, detachedPinned[i], "evicted");
+    }
+  }
+
+  if (state.totalBytes + incomingBytes > MAX_TOTAL_BYTES) {
+    const evictablePreview = Array.from(state.previewSessionsByKey.values()).sort(
+      comparePreviewSessionsOldestFirst
+    );
+    for (let i = 0; i < evictablePreview.length; i += 1) {
+      if (state.totalBytes + incomingBytes <= MAX_TOTAL_BYTES) {
+        break;
+      }
+      removePreviewSessionSlot(state, evictablePreview[i], "evicted");
     }
   }
 
@@ -1244,7 +1472,7 @@ function enforceLiveSessionCapacityLimits(
 
   if (state.totalBytes + incomingBytes > MAX_TOTAL_BYTES) {
     const manualRecords = Array.from(state.recordsById.values())
-      .filter((rec) => !rec.isLiveBenchState)
+      .filter((rec) => !rec.isLiveBenchState && !rec.isPreviewObservation)
       .sort(compareOldestFirst);
     for (let i = 0; i < manualRecords.length; i += 1) {
       if (state.totalBytes + incomingBytes <= MAX_TOTAL_BYTES) {
@@ -1255,7 +1483,69 @@ function enforceLiveSessionCapacityLimits(
   }
 }
 
-function formatRecordMetadata(record) {
+function enforcePreviewSessionCapacityLimits(
+  state,
+  targetShop,
+  targetSessionId,
+  incomingBytes
+) {
+  const shopSet = state.shopPreviewSessions.get(targetShop);
+  if (
+    shopSet &&
+    !shopSet.has(targetSessionId) &&
+    shopSet.size >= MAX_PREVIEW_SESSIONS_PER_SHOP
+  ) {
+    const entries = [];
+    for (const sid of shopSet) {
+      const entry = state.previewSessionsByKey.get(
+        buildPreviewSessionCompositeKey(targetShop, sid)
+      );
+      if (entry) {
+        entries.push(entry);
+      }
+    }
+    entries.sort(comparePreviewSessionsOldestFirst);
+    const removeCount = entries.length - MAX_PREVIEW_SESSIONS_PER_SHOP + 1;
+    for (let i = 0; i < removeCount && i < entries.length; i += 1) {
+      removePreviewSessionSlot(state, entries[i], "evicted");
+    }
+  }
+
+  const targetCompositeKey = buildPreviewSessionCompositeKey(
+    targetShop,
+    targetSessionId
+  );
+  if (
+    !state.previewSessionsByKey.has(targetCompositeKey) &&
+    state.previewSessionsByKey.size >= MAX_PREVIEW_SESSIONS_GLOBAL
+  ) {
+    const allSessions = Array.from(state.previewSessionsByKey.values()).sort(
+      comparePreviewSessionsOldestFirst
+    );
+    const removeCount = allSessions.length - MAX_PREVIEW_SESSIONS_GLOBAL + 1;
+    for (let i = 0; i < removeCount && i < allSessions.length; i += 1) {
+      removePreviewSessionSlot(state, allSessions[i], "evicted");
+    }
+  }
+
+  // Only evict other preview sessions for memory budget; never evict manual reports
+  // or live bench sessions due to preview observation traffic.
+  if (state.totalBytes + incomingBytes > MAX_TOTAL_BYTES) {
+    const otherPreview = Array.from(state.previewSessionsByKey.values())
+      .filter(
+        (s) => !(s.shop === targetShop && s.observationSessionId === targetSessionId)
+      )
+      .sort(comparePreviewSessionsOldestFirst);
+    for (let i = 0; i < otherPreview.length; i += 1) {
+      if (state.totalBytes + incomingBytes <= MAX_TOTAL_BYTES) {
+        break;
+      }
+      removePreviewSessionSlot(state, otherPreview[i], "evicted");
+    }
+  }
+}
+
+function formatRecordMetadata(record, nowMs = Date.now()) {
   const base = {
     reportId: record.reportId,
     productId: record.productId,
@@ -1291,6 +1581,17 @@ function formatRecordMetadata(record) {
       record.selectionState === "unselected_preview"
         ? "Snapshot reflects read-only unselected blank template preview at clientStateChangedAt (no product selected or loaded; productId is null). Server receipt time (serverReceivedAt) does not prove a Shopify GraphQL read or saved baseline."
         : "Snapshot reflects browser working state at clientStateChangedAt over last-loaded baseline (baselineLoadedAt). Server receipt time (serverReceivedAt) does not prove a fresh Shopify GraphQL read or currently active screen.";
+  } else if (record.isPreviewObservation) {
+    const ageSeconds = computePreviewObservationAgeSeconds(record, nowMs);
+    base.observationSessionId = record.observationSessionId;
+    base.previewRevision = record.previewRevision;
+    base.boundThemeId = record.boundThemeId;
+    base.provenance = record.provenance || PREVIEW_OBSERVATION_PROVENANCE;
+    base.isSavedThemeState = false;
+    base.observedAt = record.capturedAt;
+    base.serverReceivedAt = record.storedAt;
+    base.observationAgeSeconds = ageSeconds;
+    base.isStale = ageSeconds > PREVIEW_OBSERVATION_STALE_SECONDS;
   }
 
   return base;
@@ -1449,10 +1750,6 @@ function validateAndExtractLiveBenchMetadata(packet, rawLiveState) {
     baselineLoadedAt = parsedBaseline.raw;
   }
 
-  // Parse and cross-validate truthful edit time (clientStateChangedAt) separately
-  // from snapshot capture time (packet.capturedAt), preserving explicit backward
-  // compatibility for selectionState="none" messages (which omit packet) and
-  // callers supplying only one of the two timestamps.
   const hasExplicitCandidateChangedAt =
     candidateMeta !== null &&
     candidateMeta.clientStateChangedAt !== undefined &&
@@ -1568,7 +1865,6 @@ function validateAndExtractLiveBenchMetadata(packet, rawLiveState) {
     };
   }
 
-  // Chronological consistency: actual edit time cannot be later than snapshot capture time
   if (parsedClientTime.ms > parsedCapturedTime.ms) {
     return {
       ok: false,
@@ -1618,9 +1914,6 @@ function storeLiveBenchStateInternal({
     parsedFullTextObj,
   } = liveMeta;
 
-  // Snapshot capture freshness & future-skew checks apply to capturedTime
-  // (when the snapshot or selection-clear was captured/sent), while clientTime
-  // preserves the truthful historical edit timestamp without artificial TTL rejection.
   const captureAgeMs = nowMs - capturedTime.ms;
   if (captureAgeMs > TTL_MS) {
     return finalizeResponse({
@@ -1652,9 +1945,6 @@ function storeLiveBenchStateInternal({
   const compositeKey = buildLiveSessionCompositeKey(shop, benchSessionId);
   const existingSession = state.liveSessionsByKey.get(compositeKey);
 
-  // Monotonic high-water revision guard across product switches, previews, and deselections.
-  // Idempotent deduplication returns the actual existing record/session expiry without
-  // claiming a renewed TTL window.
   if (existingSession && benchRevision <= existingSession.highestRevision) {
     if (
       benchRevision === existingSession.highestRevision &&
@@ -1689,7 +1979,7 @@ function storeLiveBenchStateInternal({
           ok: true,
           status: "stored",
           deduplicated: true,
-          report: formatRecordMetadata(existingRec),
+          report: formatRecordMetadata(existingRec, nowMs),
           liveSession: formatLiveSessionSlotSummary(existingSession),
         });
       }
@@ -1708,7 +1998,6 @@ function storeLiveBenchStateInternal({
     });
   }
 
-  // Handle explicit selection clear / deselection tombstone
   if (selectionState === "none") {
     const packetProdId =
       isPlainObject(packet) && packet.productId !== undefined && packet.productId !== null
@@ -1815,7 +2104,6 @@ function storeLiveBenchStateInternal({
     return finalizeResponse(clearAckProbe);
   }
 
-  // selectionState === "selected" or selectionState === "unselected_preview"
   const isUnselectedPreview = selectionState === "unselected_preview";
 
   if (!isPlainObject(packet)) {
@@ -2086,8 +2374,6 @@ function storeLiveBenchStateInternal({
       ? "unavailable_not_loaded"
       : "unsaved_browser_bench";
 
-  // Plan and verify escaped-UTF-8-bounded chunks & complete envelope sizes BEFORE
-  // detaching, removing, or evicting any existing cache state!
   const chunkPlan = planVerifiedRecordChunksAndEnvelopes({
     reportId,
     productId,
@@ -2153,8 +2439,6 @@ function storeLiveBenchStateInternal({
     });
   }
 
-  // Replace or detach previous active live record for this exact (shop, benchSessionId) slot
-  // so repeated field edits or syncs never accumulate unpinned reports or evict manual captures.
   const previousActiveProductId = existingSession?.activeProductId || null;
   if (existingSession && existingSession.activeReportId) {
     const oldRec = state.recordsById.get(existingSession.activeReportId);
@@ -2219,12 +2503,17 @@ function storeLiveBenchStateInternal({
     uiAuditChunks: chunkPlan.uiAuditChunks,
     estimatedBytes,
     isLiveBenchState: true,
+    isPreviewObservation: false,
     benchSessionId,
     benchRevision,
     selectionState,
     baselineLoadedAt,
     baselineSource: effectiveBaselineSource,
     workingState: effectiveWorkingState,
+    observationSessionId: null,
+    previewRevision: null,
+    boundThemeId: null,
+    provenance: null,
   });
 
   const updatedSession = Object.freeze({
@@ -2279,9 +2568,1015 @@ function storeLiveBenchStateInternal({
     ok: true,
     status: "stored",
     deduplicated: false,
-    report: formatRecordMetadata(newRecord),
+    report: formatRecordMetadata(newRecord, nowMs),
   });
 }
+
+// ==========================================================================
+// MULTI TOOLS — ISOLATED THEME PREVIEW PAIRING & OBSERVATION SESSION STORE
+// ==========================================================================
+
+function generateSecurePairingCode() {
+  const chars = [];
+  for (let i = 0; i < 6; i += 1) {
+    chars.push(PREVIEW_PAIRING_ALPHABET[randomInt(0, PREVIEW_PAIRING_ALPHABET.length)]);
+  }
+  return `${chars.slice(0, 3).join("")}-${chars.slice(3, 6).join("")}`;
+}
+
+function normalizePairingCode(rawCode) {
+  if (typeof rawCode !== "string") {
+    return null;
+  }
+  const stripped = rawCode.trim().toUpperCase().replace(/[\s-]+/g, "");
+  if (!/^[A-Z0-9]{6}$/.test(stripped)) {
+    return null;
+  }
+  return stripped;
+}
+
+function normalizeOptionalThemeId(rawThemeId) {
+  if (rawThemeId === null || rawThemeId === undefined || rawThemeId === "") {
+    return null;
+  }
+  const str = String(rawThemeId).trim();
+  const numeric = str.startsWith("gid://shopify/OnlineStoreTheme/")
+    ? str.split("/").pop()
+    : str;
+  if (!THEME_ID_REGEX.test(numeric)) {
+    return { invalid: true };
+  }
+  return numeric;
+}
+
+function sanitizeOptionalTargetScope(rawScope) {
+  if (rawScope === null || rawScope === undefined) {
+    return { ok: true, scope: Object.freeze({ templateSuffix: null, sectionId: null, blockId: null }) };
+  }
+  if (!isPlainObject(rawScope)) {
+    return { ok: false, message: "targetScope must be a plain object when provided." };
+  }
+  const templateCheck = sanitizeOptionalShortString(rawScope.templateSuffix, 120);
+  const sectionCheck = sanitizeOptionalShortString(rawScope.sectionId, 160);
+  const blockCheck = sanitizeOptionalShortString(rawScope.blockId, 200);
+  if (
+    (templateCheck && typeof templateCheck === "object" && templateCheck.rejected) ||
+    (sectionCheck && typeof sectionCheck === "object" && sectionCheck.rejected) ||
+    (blockCheck && typeof blockCheck === "object" && blockCheck.rejected)
+  ) {
+    return { ok: false, message: "targetScope contains recognizable credential material." };
+  }
+  return {
+    ok: true,
+    scope: Object.freeze({
+      templateSuffix: typeof templateCheck === "string" && templateCheck.trim() ? templateCheck.trim() : null,
+      sectionId: typeof sectionCheck === "string" && sectionCheck.trim() ? sectionCheck.trim() : null,
+      blockId: typeof blockCheck === "string" && blockCheck.trim() ? blockCheck.trim() : null,
+    }),
+  };
+}
+
+function validateClaimedTemplateSuffixAgainstScope(claimedTemplateSuffix, boundTemplateSuffix) {
+  if (!boundTemplateSuffix) {
+    return { ok: true };
+  }
+  if (typeof claimedTemplateSuffix !== "string") {
+    return {
+      ok: false,
+      code: "out_of_scope_target",
+      message:
+        "clientClaims.templateSuffix is required and must match the authorized targetScope.templateSuffix.",
+    };
+  }
+  const trimmed = claimedTemplateSuffix.trim();
+  if (!trimmed || trimmed.length > 120 || containsRecognizableCredentials(trimmed)) {
+    return {
+      ok: false,
+      code: "out_of_scope_target",
+      message:
+        "clientClaims.templateSuffix is missing or invalid for the authorized targetScope.templateSuffix.",
+    };
+  }
+  if (trimmed !== boundTemplateSuffix) {
+    return {
+      ok: false,
+      code: "out_of_scope_target",
+      message:
+        "clientClaims.templateSuffix does not match the authorized targetScope.templateSuffix.",
+    };
+  }
+  return { ok: true };
+}
+
+export function mintThemePreviewPairingCode(options = {}) {
+  if (!isPlainObject(options)) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "invalid_options",
+      message: "mintThemePreviewPairingCode requires an options object.",
+    });
+  }
+
+  const shopCheck = validateShop(options.shop);
+  if (!shopCheck.ok) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "invalid_shop",
+      message: shopCheck.message,
+    });
+  }
+  const shop = shopCheck.shop;
+
+  const themeIdRes = normalizeOptionalThemeId(options.targetThemeId);
+  if (themeIdRes && typeof themeIdRes === "object" && themeIdRes.invalid) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "invalid_theme_id",
+      message: "targetThemeId must be a numeric Shopify theme ID or OnlineStoreTheme GID.",
+    });
+  }
+  if (!themeIdRes) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "missing_theme_id",
+      message: "targetThemeId is required to bind a preview pairing code.",
+    });
+  }
+
+  const scopeCheck = sanitizeOptionalTargetScope(options.targetScope);
+  if (!scopeCheck.ok) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "invalid_target_scope",
+      message: scopeCheck.message,
+    });
+  }
+
+  const nowMs = Date.now();
+  const state = getCacheState();
+  purgeExpiredRecords(state, nowMs);
+
+  // Enforce per-shop active pairing cap (evict oldest for this shop)
+  const existingShopPairings = state.shopPreviewPairings.get(shop);
+  if (existingShopPairings && existingShopPairings.size >= PREVIEW_PAIRING_MAX_ACTIVE_PER_SHOP) {
+    const list = [];
+    for (const key of existingShopPairings) {
+      const entry = state.previewPairingsByKey.get(key);
+      if (entry) list.push(entry);
+    }
+    list.sort((a, b) => a.createdAtMs - b.createdAtMs);
+    const removeCount = list.length - PREVIEW_PAIRING_MAX_ACTIVE_PER_SHOP + 1;
+    for (let i = 0; i < removeCount && i < list.length; i += 1) {
+      removePreviewPairingEntry(state, list[i]);
+    }
+  }
+
+  // Enforce global active pairing cap
+  if (state.previewPairingsByKey.size >= PREVIEW_PAIRING_MAX_ACTIVE_GLOBAL) {
+    const all = Array.from(state.previewPairingsByKey.values()).sort(
+      (a, b) => a.createdAtMs - b.createdAtMs
+    );
+    const removeCount = all.length - PREVIEW_PAIRING_MAX_ACTIVE_GLOBAL + 1;
+    for (let i = 0; i < removeCount && i < all.length; i += 1) {
+      removePreviewPairingEntry(state, all[i]);
+    }
+  }
+
+  const displayCode = generateSecurePairingCode();
+  const normalizedCode = normalizePairingCode(displayCode);
+  const codeHashHex = sha256Hex(`${shop}::${normalizedCode}`);
+  const compositeKey = buildPreviewPairingCompositeKey(shop, codeHashHex);
+  const expiresAtMs = nowMs + PREVIEW_PAIRING_TTL_MS;
+
+  const entry = {
+    shop,
+    codeHashHex,
+    targetThemeId: themeIdRes,
+    targetScope: scopeCheck.scope,
+    createdAtMs: nowMs,
+    expiresAtMs,
+    failedAttempts: 0,
+    used: false,
+  };
+
+  state.previewPairingsByKey.set(compositeKey, entry);
+  let shopSet = state.shopPreviewPairings.get(shop);
+  if (!shopSet) {
+    shopSet = new Set();
+    state.shopPreviewPairings.set(shop, shopSet);
+  }
+  shopSet.add(compositeKey);
+
+  return finalizeResponse({
+    ok: true,
+    status: "minted",
+    pairingCode: displayCode,
+    targetThemeId: themeIdRes,
+    targetScope: scopeCheck.scope,
+    expiresAt: new Date(expiresAtMs).toISOString(),
+    ttlSeconds: Math.floor(PREVIEW_PAIRING_TTL_MS / 1000),
+  });
+}
+
+export function exchangeThemePreviewPairingCode(options = {}) {
+  if (!isPlainObject(options)) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "invalid_options",
+      message: "exchangeThemePreviewPairingCode requires an options object.",
+    });
+  }
+
+  const shopCheck = validateShop(options.shop);
+  if (!shopCheck.ok) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "invalid_shop",
+      message: shopCheck.message,
+    });
+  }
+  const shop = shopCheck.shop;
+
+  const nowMs = Date.now();
+  const state = getCacheState();
+  purgeExpiredRecords(state, nowMs);
+
+  // Shop-level exchange rate limit
+  let rateWindow = state.previewExchangeWindowsByShop.get(shop);
+  if (!rateWindow || rateWindow.windowResetAtMs <= nowMs) {
+    rateWindow = {
+      count: 0,
+      windowResetAtMs: nowMs + PREVIEW_PAIRING_EXCHANGE_WINDOW_MS,
+    };
+    state.previewExchangeWindowsByShop.set(shop, rateWindow);
+  }
+  rateWindow.count += 1;
+  if (rateWindow.count > PREVIEW_PAIRING_EXCHANGE_MAX_PER_WINDOW) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "pairing_rate_limited",
+      message: "Too many pairing attempts for this shop; wait before retrying.",
+    });
+  }
+
+  const normalizedCode = normalizePairingCode(options.pairingCode);
+  if (!normalizedCode) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "invalid_pairing_code",
+      message: "Pairing code must be a 6-character alphanumeric code.",
+    });
+  }
+
+  const candidateHashHex = sha256Hex(`${shop}::${normalizedCode}`);
+  const shopSet = state.shopPreviewPairings.get(shop);
+  let matchedEntry = null;
+
+  if (shopSet && shopSet.size > 0) {
+    for (const key of shopSet) {
+      const entry = state.previewPairingsByKey.get(key);
+      if (!entry || entry.used || entry.expiresAtMs <= nowMs) {
+        continue;
+      }
+      if (timingSafeHexEqual(entry.codeHashHex, candidateHashHex)) {
+        matchedEntry = entry;
+      } else {
+        entry.failedAttempts += 1;
+        if (entry.failedAttempts >= PREVIEW_PAIRING_MAX_ATTEMPTS) {
+          removePreviewPairingEntry(state, entry);
+        }
+      }
+    }
+  }
+
+  if (!matchedEntry) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "pairing_code_invalid_or_expired",
+      message: "Pairing code is invalid, expired, already used, or locked out.",
+    });
+  }
+
+  // Validate optional client themeId and bound templateSuffix claims against server-authorized scope
+  const clientClaims = isPlainObject(options.clientClaims) ? options.clientClaims : {};
+  const claimedThemeRes = normalizeOptionalThemeId(clientClaims.themeId);
+  if (claimedThemeRes && typeof claimedThemeRes === "object" && claimedThemeRes.invalid) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "invalid_theme_id",
+      message: "clientClaims.themeId must be numeric when provided.",
+    });
+  }
+  if (claimedThemeRes && claimedThemeRes !== matchedEntry.targetThemeId) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "out_of_scope_target",
+      message: "Preview themeId does not match the merchant-authorized target theme.",
+    });
+  }
+
+  const templateSuffixScopeCheck = validateClaimedTemplateSuffixAgainstScope(
+    clientClaims.templateSuffix,
+    matchedEntry.targetScope.templateSuffix
+  );
+  if (!templateSuffixScopeCheck.ok) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: templateSuffixScopeCheck.code,
+      message: templateSuffixScopeCheck.message,
+    });
+  }
+
+  // Atomic one-time consumption BEFORE minting observation session
+  matchedEntry.used = true;
+  removePreviewPairingEntry(state, matchedEntry);
+
+  const observationSessionId = `obs_${randomBytes(12).toString("hex")}`;
+  const obsToken = randomBytes(32).toString("base64url");
+  const obsTokenHashHex = sha256Hex(`${shop}::${observationSessionId}::${obsToken}`);
+  const idleExpiresAtMs = nowMs + PREVIEW_SESSION_IDLE_TTL_MS;
+  const hardExpiresAtMs = nowMs + PREVIEW_SESSION_HARD_TTL_MS;
+  const effectiveExpiresAtMs = Math.min(idleExpiresAtMs, hardExpiresAtMs);
+  const slotOverheadBytes = 512 + utf8ByteLength(shop) + utf8ByteLength(observationSessionId);
+
+  enforcePreviewSessionCapacityLimits(state, shop, observationSessionId, slotOverheadBytes);
+
+  const sessionEntry = {
+    shop,
+    observationSessionId,
+    obsTokenHashHex,
+    targetThemeId: matchedEntry.targetThemeId,
+    targetScope: matchedEntry.targetScope,
+    highestRevision: 0,
+    activeReportId: null,
+    createdAtMs: nowMs,
+    updatedAtMs: nowMs,
+    lastObserveAtMs: 0,
+    idleExpiresAtMs,
+    hardExpiresAtMs,
+    slotOverheadBytes,
+  };
+
+  const compositeKey = buildPreviewSessionCompositeKey(shop, observationSessionId);
+  state.previewSessionsByKey.set(compositeKey, sessionEntry);
+  state.totalBytes += slotOverheadBytes;
+
+  let shopSessions = state.shopPreviewSessions.get(shop);
+  if (!shopSessions) {
+    shopSessions = new Set();
+    state.shopPreviewSessions.set(shop, shopSessions);
+  }
+  shopSessions.add(observationSessionId);
+
+  return finalizeResponse({
+    ok: true,
+    status: "paired",
+    observationSessionId,
+    obsToken,
+    targetThemeId: sessionEntry.targetThemeId,
+    targetScope: sessionEntry.targetScope,
+    expiresAt: new Date(effectiveExpiresAtMs).toISOString(),
+    hardExpiresAt: new Date(hardExpiresAtMs).toISOString(),
+  });
+}
+
+export function storeThemePreviewObservation(options = {}) {
+  if (!isPlainObject(options)) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "invalid_options",
+      message: "storeThemePreviewObservation requires an options object.",
+    });
+  }
+
+  const shopCheck = validateShop(options.shop);
+  if (!shopCheck.ok) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "invalid_shop",
+      message: shopCheck.message,
+    });
+  }
+  const shop = shopCheck.shop;
+
+  const nowMs = Date.now();
+  const state = getCacheState();
+  purgeExpiredRecords(state, nowMs);
+
+  // 1. Validate authentication token fields BEFORE scanning observation payload
+  const rawSessionId =
+    typeof options.observationSessionId === "string"
+      ? options.observationSessionId.trim()
+      : "";
+  const rawObsToken =
+    typeof options.obsToken === "string" ? options.obsToken.trim() : "";
+
+  if (!PREVIEW_SESSION_ID_REGEX.test(rawSessionId) || rawObsToken.length < 32 || rawObsToken.length > 128) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "invalid_observation_credentials",
+      message: "Valid observationSessionId and obsToken are required.",
+    });
+  }
+
+  const compositeKey = buildPreviewSessionCompositeKey(shop, rawSessionId);
+  const sessionEntry = state.previewSessionsByKey.get(compositeKey);
+  if (!sessionEntry || sessionEntry.shop !== shop) {
+    return finalizeResponse({
+      ok: false,
+      status: "not_found",
+      code: "session_not_found",
+      message:
+        "Observation session was not found in this worker process (expired, revoked, or lost on worker restart); fresh pairing is required.",
+    });
+  }
+
+  const candidateTokenHashHex = sha256Hex(`${shop}::${rawSessionId}::${rawObsToken}`);
+  if (!timingSafeHexEqual(sessionEntry.obsTokenHashHex, candidateTokenHashHex)) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "invalid_observation_token",
+      message: "Observation token verification failed.",
+    });
+  }
+
+  // 2. Per-session rate limit
+  if (
+    sessionEntry.lastObserveAtMs > 0 &&
+    nowMs - sessionEntry.lastObserveAtMs < PREVIEW_OBSERVE_MIN_INTERVAL_MS
+  ) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "observation_rate_limited",
+      message: "Observation updates are arriving faster than the allowed 400ms interval.",
+    });
+  }
+
+  // 3. Monotonic revision validation
+  const previewRevision = options.previewRevision;
+  if (
+    typeof previewRevision !== "number" ||
+    !Number.isSafeInteger(previewRevision) ||
+    previewRevision < 1
+  ) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "invalid_preview_revision",
+      message: "previewRevision must be a positive safe integer (>= 1).",
+    });
+  }
+  if (previewRevision <= sessionEntry.highestRevision) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "stale_preview_revision",
+      observationSessionId: rawSessionId,
+      previewRevision,
+      highestRevision: sessionEntry.highestRevision,
+      message: `Rejected stale or duplicate previewRevision ${previewRevision} (current high-water revision is ${sessionEntry.highestRevision}). Fresh pairing is required if credentials were duplicated across tabs.`,
+    });
+  }
+
+  // 4. Timestamp validation
+  const parsedObservedAt = parseStrictIsoTimestamp(options.observedAt);
+  if (!parsedObservedAt) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "invalid_observed_at",
+      message: "observedAt must be a valid ISO-8601 timestamp string.",
+    });
+  }
+  if (nowMs - parsedObservedAt.ms > PREVIEW_SESSION_HARD_TTL_MS) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "observation_expired",
+      message: "observedAt is older than the maximum 30-minute observation window.",
+    });
+  }
+  if (parsedObservedAt.ms - nowMs > MAX_FUTURE_SKEW_MS) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "observation_in_future",
+      message: "observedAt cannot be more than 2 minutes in the future.",
+    });
+  }
+
+  // 5. Validate clientClaims & allowlistedDom (strictly separated from obsToken)
+  if (!isPlainObject(options.clientClaims)) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "invalid_client_claims",
+      message: "clientClaims must be a plain JSON object.",
+    });
+  }
+  if (!isPlainObject(options.allowlistedDom)) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "invalid_allowlisted_dom",
+      message: "allowlistedDom must be a plain JSON object.",
+    });
+  }
+
+  const triggerEventCheck = sanitizeOptionalShortString(
+    options.triggerEvent ?? "unknown",
+    80
+  );
+  if (triggerEventCheck && typeof triggerEventCheck === "object" && triggerEventCheck.rejected) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "credential_material_rejected",
+      message: "triggerEvent contains recognizable credential material.",
+    });
+  }
+  const triggerEvent =
+    typeof triggerEventCheck === "string" && triggerEventCheck.trim()
+      ? triggerEventCheck.trim()
+      : "unknown";
+
+  const claimsCheck = inspectAuditValue(options.clientClaims, 0);
+  if (!claimsCheck.ok) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "credential_material_rejected",
+      message: `clientClaims rejected: ${claimsCheck.reason}`,
+    });
+  }
+  const domCheck = inspectAuditValue(options.allowlistedDom, 0);
+  if (!domCheck.ok) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "credential_material_rejected",
+      message: `allowlistedDom rejected: ${domCheck.reason}`,
+    });
+  }
+
+  // Enforce server-authorized target scope against client claims
+  const claimedThemeRes = normalizeOptionalThemeId(options.clientClaims.themeId);
+  if (claimedThemeRes && typeof claimedThemeRes === "object" && claimedThemeRes.invalid) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "invalid_theme_id",
+      message: "clientClaims.themeId must be numeric when provided.",
+    });
+  }
+  if (claimedThemeRes && claimedThemeRes !== sessionEntry.targetThemeId) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "out_of_scope_target",
+      message: "clientClaims.themeId does not match the authorized targetThemeId.",
+    });
+  }
+
+  const templateSuffixScopeCheck = validateClaimedTemplateSuffixAgainstScope(
+    options.clientClaims.templateSuffix,
+    sessionEntry.targetScope.templateSuffix
+  );
+  if (!templateSuffixScopeCheck.ok) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: templateSuffixScopeCheck.code,
+      message: templateSuffixScopeCheck.message,
+    });
+  }
+
+  if (
+    sessionEntry.targetScope.sectionId &&
+    typeof options.clientClaims.sectionId === "string" &&
+    options.clientClaims.sectionId.trim() &&
+    options.clientClaims.sectionId.trim() !== sessionEntry.targetScope.sectionId
+  ) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "out_of_scope_target",
+      message: "clientClaims.sectionId does not match the authorized targetScope.sectionId.",
+    });
+  }
+  if (
+    sessionEntry.targetScope.blockId &&
+    typeof options.clientClaims.blockId === "string" &&
+    options.clientClaims.blockId.trim() &&
+    options.clientClaims.blockId.trim() !== sessionEntry.targetScope.blockId
+  ) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "out_of_scope_target",
+      message: "clientClaims.blockId does not match the authorized targetScope.blockId.",
+    });
+  }
+
+  // Explicit productId-null support for non-product templates
+  let productId = null;
+  if (
+    options.clientClaims.productId !== null &&
+    options.clientClaims.productId !== undefined &&
+    options.clientClaims.productId !== ""
+  ) {
+    const rawPid = String(options.clientClaims.productId).trim();
+    if (!PRODUCT_GID_REGEX.test(rawPid)) {
+      return finalizeResponse({
+        ok: false,
+        status: "invalid_request",
+        code: "invalid_product_id",
+        message: "clientClaims.productId must be null or match gid://shopify/Product/<digits>.",
+      });
+    }
+    productId = rawPid;
+  }
+
+  const storedAtIso = new Date(nowMs).toISOString();
+  const nextIdleExpiresAtMs = Math.min(
+    nowMs + PREVIEW_SESSION_IDLE_TTL_MS,
+    sessionEntry.hardExpiresAtMs
+  );
+  const expiresAtIso = new Date(nextIdleExpiresAtMs).toISOString();
+
+  const reportPayloadObj = {
+    schemaVersion: 1,
+    reportKind: THEME_PREVIEW_OBSERVATION_MODE,
+    provenance: PREVIEW_OBSERVATION_PROVENANCE,
+    isSavedThemeState: false,
+    authorizesWritesOrProviders: false,
+    observedAt: parsedObservedAt.raw,
+    serverReceivedAt: storedAtIso,
+    staleThresholdSeconds: PREVIEW_OBSERVATION_STALE_SECONDS,
+    stalenessNote:
+      "Observation age > 90s indicates time since last received preview snapshot, not proof the editor is broken.",
+    multiTabNote:
+      "Revision collisions reject stale posts but do not prove separate browser-tab identity.",
+    serverVerified: {
+      shop,
+      observationSessionId: rawSessionId,
+      boundThemeId: sessionEntry.targetThemeId,
+      targetScope: sessionEntry.targetScope,
+      previewRevision,
+      serverReceivedAt: storedAtIso,
+    },
+    triggerEvent,
+    clientClaims: canonicalizeJsonValue(options.clientClaims),
+    allowlistedDom: canonicalizeJsonValue(options.allowlistedDom),
+  };
+
+  const fullText = JSON.stringify(reportPayloadObj);
+  const reportUtf8Bytes = utf8ByteLength(fullText);
+  if (reportUtf8Bytes > MAX_PREVIEW_OBSERVATION_UTF8_BYTES) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "full_text_too_large",
+      message: `Preview observation payload (${reportUtf8Bytes} UTF-8 bytes) exceeds maximum ${MAX_PREVIEW_OBSERVATION_UTF8_BYTES} UTF-8 bytes.`,
+    });
+  }
+
+  if (containsRecognizableCredentials(fullText)) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "credential_material_rejected",
+      message: "Observation payload contains recognizable credential material.",
+    });
+  }
+
+  const sectionKey =
+    typeof options.clientClaims.sectionId === "string" && options.clientClaims.sectionId.trim()
+      ? options.clientClaims.sectionId.trim().slice(0, 120)
+      : THEME_PREVIEW_OBSERVATION_MODE;
+  const sectionLabel = `PREVIEW OBS THEME ${sessionEntry.targetThemeId} | rev ${previewRevision}`;
+  const runIdentity = `obs:${rawSessionId}|theme:${sessionEntry.targetThemeId}|rev:${previewRevision}`;
+
+  const reportId = computeReportId({
+    shop,
+    productId,
+    mode: THEME_PREVIEW_OBSERVATION_MODE,
+    sectionKey,
+    sectionLabel,
+    productTitle: null,
+    runIdentity,
+    runTimestamp: parsedObservedAt.raw,
+    capturedAt: parsedObservedAt.raw,
+    limitUsed: null,
+    fullText,
+    uiAuditState: "not_measured",
+    uiAuditCanonicalJson: null,
+    observationSessionId: rawSessionId,
+    previewRevision,
+  });
+
+  const chunkPlan = planVerifiedRecordChunksAndEnvelopes({
+    reportId,
+    productId,
+    productTitle: null,
+    mode: THEME_PREVIEW_OBSERVATION_MODE,
+    sectionKey,
+    sectionLabel,
+    runIdentity,
+    runTimestamp: parsedObservedAt.raw,
+    capturedAt: parsedObservedAt.raw,
+    storedAt: storedAtIso,
+    expiresAt: expiresAtIso,
+    limitUsed: null,
+    clipboardPartCount: 0,
+    activePartIndex: null,
+    fullText,
+    reportUtf8Bytes,
+    uiAuditState: "not_measured",
+    uiAuditCanonicalJson: null,
+    uiAuditUtf8Bytes: 0,
+    isLiveBenchState: false,
+    isPreviewObservation: true,
+    observationSessionId: rawSessionId,
+    previewRevision,
+    boundThemeId: sessionEntry.targetThemeId,
+    provenance: PREVIEW_OBSERVATION_PROVENANCE,
+  });
+
+  if (!chunkPlan.ok) {
+    return finalizeResponse({
+      ok: false,
+      status: chunkPlan.status,
+      code: chunkPlan.code,
+      message: chunkPlan.message,
+    });
+  }
+
+  const estimatedBytes = reportUtf8Bytes * 2 + 640 + utf8ByteLength(shop);
+  if (estimatedBytes > MAX_TOTAL_BYTES) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "report_exceeds_cache_budget",
+      message: "Preview observation exceeds total cache memory budget.",
+    });
+  }
+
+  // Atomic commit: replace previous active report for this session in-place
+  if (sessionEntry.activeReportId) {
+    const oldRec = state.recordsById.get(sessionEntry.activeReportId);
+    if (oldRec) {
+      removeRecordFromState(state, oldRec, "replaced_preview");
+    }
+  }
+
+  enforcePreviewSessionCapacityLimits(state, shop, rawSessionId, estimatedBytes);
+  if (state.totalBytes + estimatedBytes > MAX_TOTAL_BYTES) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "report_exceeds_cache_budget",
+      message: "Preview observation exceeds total cache memory budget.",
+    });
+  }
+
+  const newRecord = Object.freeze({
+    reportId,
+    shop,
+    productId,
+    productTitle: null,
+    mode: THEME_PREVIEW_OBSERVATION_MODE,
+    sectionKey,
+    sectionLabel,
+    runIdentity,
+    runTimestamp: parsedObservedAt.raw,
+    capturedAt: parsedObservedAt.raw,
+    capturedAtMs: parsedObservedAt.ms,
+    clientStateChangedAt: null,
+    clientStateChangedAtMs: null,
+    storedAt: storedAtIso,
+    storedAtMs: nowMs,
+    expiresAt: expiresAtIso,
+    expiresAtMs: nextIdleExpiresAtMs,
+    limitUsed: null,
+    clipboardPartCount: 0,
+    activePartIndex: null,
+    partsMeta: Object.freeze([]),
+    fullText,
+    reportUtf8Bytes,
+    reportChunks: chunkPlan.reportChunks,
+    uiAuditState: "not_measured",
+    uiAuditCanonicalJson: null,
+    uiAuditUtf8Bytes: 0,
+    uiAuditChunks: chunkPlan.uiAuditChunks,
+    estimatedBytes,
+    isLiveBenchState: false,
+    isPreviewObservation: true,
+    benchSessionId: null,
+    benchRevision: null,
+    selectionState: null,
+    baselineLoadedAt: null,
+    baselineSource: null,
+    workingState: null,
+    observationSessionId: rawSessionId,
+    previewRevision,
+    boundThemeId: sessionEntry.targetThemeId,
+    provenance: PREVIEW_OBSERVATION_PROVENANCE,
+  });
+
+  sessionEntry.highestRevision = previewRevision;
+  sessionEntry.activeReportId = reportId;
+  sessionEntry.updatedAtMs = nowMs;
+  sessionEntry.lastObserveAtMs = nowMs;
+  sessionEntry.idleExpiresAtMs = nextIdleExpiresAtMs;
+
+  state.recordsById.set(reportId, newRecord);
+  state.recordMetaById.set(reportId, createInitialRecordMeta());
+  state.totalBytes += estimatedBytes;
+  state.totalStoredCount += 1;
+
+  let shopSet = state.shopIndex.get(shop);
+  if (!shopSet) {
+    shopSet = new Set();
+    state.shopIndex.set(shop, shopSet);
+  }
+  shopSet.add(reportId);
+
+  const shopStats = getShopStats(state, shop);
+  shopStats.storedCount += 1;
+  shopStats.previewSyncCount += 1;
+  shopStats.lastCapturedAtMs = parsedObservedAt.ms;
+
+  return finalizeResponse({
+    ok: true,
+    status: "stored",
+    deduplicated: false,
+    report: formatRecordMetadata(newRecord, nowMs),
+  });
+}
+
+export function revokeThemePreviewObservationSession(options = {}) {
+  if (!isPlainObject(options)) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "invalid_options",
+      message: "revokeThemePreviewObservationSession requires an options object.",
+    });
+  }
+
+  const shopCheck = validateShop(options.shop);
+  if (!shopCheck.ok) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "invalid_shop",
+      message: shopCheck.message,
+    });
+  }
+  const shop = shopCheck.shop;
+
+  const nowMs = Date.now();
+  const state = getCacheState();
+  purgeExpiredRecords(state, nowMs);
+
+  let revokedSessionCount = 0;
+  let revokedPairingCount = 0;
+
+  if (typeof options.observationSessionId === "string" && options.observationSessionId.trim()) {
+    const sid = options.observationSessionId.trim();
+    const entry = state.previewSessionsByKey.get(buildPreviewSessionCompositeKey(shop, sid));
+    if (entry && entry.shop === shop) {
+      removePreviewSessionSlot(state, entry, "revoked");
+      revokedSessionCount += 1;
+    }
+  } else {
+    const shopSessions = state.shopPreviewSessions.get(shop);
+    if (shopSessions) {
+      for (const sid of Array.from(shopSessions)) {
+        const entry = state.previewSessionsByKey.get(buildPreviewSessionCompositeKey(shop, sid));
+        if (entry && entry.shop === shop) {
+          removePreviewSessionSlot(state, entry, "revoked");
+          revokedSessionCount += 1;
+        }
+      }
+    }
+    const shopPairings = state.shopPreviewPairings.get(shop);
+    if (shopPairings) {
+      for (const key of Array.from(shopPairings)) {
+        const pEntry = state.previewPairingsByKey.get(key);
+        if (pEntry && pEntry.shop === shop) {
+          removePreviewPairingEntry(state, pEntry);
+          revokedPairingCount += 1;
+        }
+      }
+    }
+  }
+
+  return finalizeResponse({
+    ok: true,
+    status: "revoked",
+    revokedSessionCount,
+    revokedPairingCount,
+  });
+}
+
+export function getThemePreviewObservationStatus(options = {}) {
+  if (!isPlainObject(options)) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "invalid_options",
+      message: "getThemePreviewObservationStatus requires an options object.",
+    });
+  }
+
+  const shopCheck = validateShop(options.shop);
+  if (!shopCheck.ok) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "invalid_shop",
+      message: shopCheck.message,
+    });
+  }
+  const shop = shopCheck.shop;
+
+  const nowMs = Date.now();
+  const state = getCacheState();
+  purgeExpiredRecords(state, nowMs);
+
+  const activePairings = [];
+  const shopPairings = state.shopPreviewPairings.get(shop);
+  if (shopPairings) {
+    for (const key of shopPairings) {
+      const p = state.previewPairingsByKey.get(key);
+      if (p && !p.used && p.expiresAtMs > nowMs) {
+        activePairings.push({
+          targetThemeId: p.targetThemeId,
+          targetScope: p.targetScope,
+          expiresAt: new Date(p.expiresAtMs).toISOString(),
+          failedAttempts: p.failedAttempts,
+        });
+      }
+    }
+  }
+
+  const activeSessions = [];
+  const shopSessions = state.shopPreviewSessions.get(shop);
+  if (shopSessions) {
+    for (const sid of shopSessions) {
+      const s = state.previewSessionsByKey.get(buildPreviewSessionCompositeKey(shop, sid));
+      if (s) {
+        const rec = s.activeReportId ? state.recordsById.get(s.activeReportId) : null;
+        const ageSeconds = rec ? computePreviewObservationAgeSeconds(rec, nowMs) : null;
+        activeSessions.push({
+          observationSessionId: s.observationSessionId,
+          targetThemeId: s.targetThemeId,
+          targetScope: s.targetScope,
+          highestRevision: s.highestRevision,
+          activeReportId: s.activeReportId,
+          observationAgeSeconds: ageSeconds,
+          isStale:
+            ageSeconds !== null ? ageSeconds > PREVIEW_OBSERVATION_STALE_SECONDS : null,
+          expiresAt: new Date(Math.min(s.idleExpiresAtMs, s.hardExpiresAtMs)).toISOString(),
+          hardExpiresAt: new Date(s.hardExpiresAtMs).toISOString(),
+        });
+      }
+    }
+  }
+
+  return finalizeResponse({
+    ok: true,
+    status: "ok",
+    activePairingCount: activePairings.length,
+    activePairings,
+    activeSessionCount: activeSessions.length,
+    activeSessions,
+  });
+}
+
+// ==========================================================================
+// EXISTING TELEMETRY STORE / LIST / READ EXPORTS (PRESERVED & INTEGRATED)
+// ==========================================================================
 
 export function storeTelemetryReport(options = {}) {
   if (!options || typeof options !== "object" || Array.isArray(options)) {
@@ -2313,6 +3608,17 @@ export function storeTelemetryReport(options = {}) {
     isPlainObject(packet) && typeof packet.mode === "string"
       ? packet.mode.trim()
       : "";
+
+  if (packetMode === THEME_PREVIEW_OBSERVATION_MODE) {
+    return finalizeResponse({
+      ok: false,
+      status: "invalid_request",
+      code: "use_preview_observation_store",
+      message:
+        "theme_preview_observation records must be stored via storeThemePreviewObservation with verified session credentials.",
+    });
+  }
+
   const isLiveBenchCall =
     packetMode === LIVE_BENCH_MODE ||
     (isPlainObject(liveState) &&
@@ -2546,7 +3852,7 @@ export function storeTelemetryReport(options = {}) {
         ok: true,
         status: "stored",
         deduplicated: true,
-        report: formatRecordMetadata(refreshedRecord),
+        report: formatRecordMetadata(refreshedRecord, nowMs),
       });
     }
 
@@ -2554,7 +3860,7 @@ export function storeTelemetryReport(options = {}) {
       ok: true,
       status: "stored",
       deduplicated: true,
-      report: formatRecordMetadata(existingRecord),
+      report: formatRecordMetadata(existingRecord, nowMs),
     });
   }
 
@@ -2564,8 +3870,6 @@ export function storeTelemetryReport(options = {}) {
     : parsedCapturedAt.ms + TTL_MS;
   const expiresAt = new Date(expiresAtMs).toISOString();
 
-  // Plan and verify escaped-UTF-8-bounded chunks & complete envelope sizes BEFORE
-  // evicting or mutating existing cache entries!
   const chunkPlan = planVerifiedRecordChunksAndEnvelopes({
     reportId,
     productId,
@@ -2663,12 +3967,17 @@ export function storeTelemetryReport(options = {}) {
     uiAuditChunks: chunkPlan.uiAuditChunks,
     estimatedBytes,
     isLiveBenchState: false,
+    isPreviewObservation: false,
     benchSessionId: null,
     benchRevision: null,
     selectionState: null,
     baselineLoadedAt: null,
     baselineSource: null,
     workingState: null,
+    observationSessionId: null,
+    previewRevision: null,
+    boundThemeId: null,
+    provenance: null,
   });
 
   state.recordsById.set(reportId, newRecord);
@@ -2691,7 +4000,7 @@ export function storeTelemetryReport(options = {}) {
     ok: true,
     status: "stored",
     deduplicated: false,
-    report: formatRecordMetadata(newRecord),
+    report: formatRecordMetadata(newRecord, nowMs),
   });
 }
 
@@ -2804,11 +4113,9 @@ export function listTelemetryReports(options = {}) {
       if (!rec || rec.shop !== shop) {
         continue;
       }
-      // Never list detached/historical superseded snapshots as active reports
       if (isRecordSuperseded(state, rec)) {
         continue;
       }
-      // Product-filtered lists must never match or substitute a product-free preview (productId === null)
       if (normalizedProductId && rec.productId !== normalizedProductId) {
         continue;
       }
@@ -2846,7 +4153,10 @@ export function listTelemetryReports(options = {}) {
       shopStats.evictedCount > 0 ||
       shopStats.liveSyncCount > 0 ||
       shopStats.liveClearedCount > 0 ||
-      shopStats.liveExpiredCount > 0;
+      shopStats.liveExpiredCount > 0 ||
+      shopStats.previewSyncCount > 0 ||
+      shopStats.previewRevokedCount > 0 ||
+      shopStats.previewExpiredCount > 0;
 
     const allSessionsDeselected =
       liveSessions.length > 0 &&
@@ -2859,7 +4169,7 @@ export function listTelemetryReports(options = {}) {
       ? "no_matching_active_reports_in_memory"
       : "cache_empty_or_process_restarted";
     let unavailableMessage =
-      "No matching captured Meta Injector reports or live bench states are currently held in this process memory cache. Cache is volatile and does not persist across restarts or separate workers.";
+      "No matching captured Meta Injector reports, preview observations, or live bench states are currently held in this process memory cache. Cache is volatile and does not persist across restarts or separate workers.";
 
     if (allSessionsDeselected && (!normalizedMode || normalizedMode === LIVE_BENCH_MODE)) {
       unavailableReason = "bench_selection_cleared";
@@ -2916,7 +4226,7 @@ export function listTelemetryReports(options = {}) {
 
   const selectedItems = [];
   for (let i = 0; i < candidateSlice.length; i += 1) {
-    const formatted = formatRecordMetadata(candidateSlice[i]);
+    const formatted = formatRecordMetadata(candidateSlice[i], nowMs);
     const nextItems = [...selectedItems, formatted];
     const hasMore = startIndex + nextItems.length < matchingRecords.length;
     const nextCursor = hasMore
@@ -2945,7 +4255,7 @@ export function listTelemetryReports(options = {}) {
   }
 
   if (candidateSlice.length > 0 && selectedItems.length === 0) {
-    const singleFormatted = formatRecordMetadata(candidateSlice[0]);
+    const singleFormatted = formatRecordMetadata(candidateSlice[0], nowMs);
     const hasMoreSingle = startIndex + 1 < matchingRecords.length;
     const fallbackEnvelope = {
       ok: true,
@@ -3186,7 +4496,10 @@ export function readTelemetryReport(options = {}) {
       shopStats.evictedCount > 0 ||
       shopStats.liveSyncCount > 0 ||
       shopStats.liveClearedCount > 0 ||
-      shopStats.liveExpiredCount > 0;
+      shopStats.liveExpiredCount > 0 ||
+      shopStats.previewSyncCount > 0 ||
+      shopStats.previewRevokedCount > 0 ||
+      shopStats.previewExpiredCount > 0;
 
     const notFoundPayload = {
       ok: false,
@@ -3198,7 +4511,7 @@ export function readTelemetryReport(options = {}) {
       section,
       ...(view !== "chunk" ? { view } : {}),
       message:
-        "The requested reportId was not found for this shop. It may have been superseded by a newer live bench revision, cleared on product switch/deselection, expired after 30 minutes, or lost due to a server restart or separate worker process.",
+        "The requested reportId was not found for this shop. It may have been superseded by a newer live bench or preview revision, cleared/revoked, expired, or lost due to a server restart or separate worker process.",
       ...(liveSessions.length > 0 ? { liveSessions } : {}),
     };
 
@@ -3229,6 +4542,24 @@ export function readTelemetryReport(options = {}) {
     };
   };
 
+  const buildPreviewReadMetadata = () => {
+    if (!record.isPreviewObservation) {
+      return {};
+    }
+    const ageSeconds = computePreviewObservationAgeSeconds(record, nowMs);
+    return {
+      observationSessionId: record.observationSessionId,
+      previewRevision: record.previewRevision,
+      boundThemeId: record.boundThemeId,
+      provenance: record.provenance || PREVIEW_OBSERVATION_PROVENANCE,
+      isSavedThemeState: false,
+      observedAt: record.capturedAt,
+      serverReceivedAt: record.storedAt,
+      observationAgeSeconds: ageSeconds,
+      isStale: ageSeconds > PREVIEW_OBSERVATION_STALE_SECONDS,
+    };
+  };
+
   const handleVerifiedOrganizedChunkRead = (verifiedChunkIndex) => {
     const updatedMeta = activateOrRenewLiveReadPin(
       state,
@@ -3253,6 +4584,7 @@ export function readTelemetryReport(options = {}) {
     if (record.uiAuditState !== "measured" || !record.uiAuditCanonicalJson) {
       const existingMeta = state.recordMetaById.get(record.reportId) || null;
       const liveMetaFields = buildLiveReadMetadata(existingMeta);
+      const previewMetaFields = buildPreviewReadMetadata();
       return finalizeResponse({
         ok: true,
         status: "not_measured",
@@ -3267,6 +4599,7 @@ export function readTelemetryReport(options = {}) {
         runIdentity: record.runIdentity,
         runTimestamp: record.runTimestamp,
         ...liveMetaFields,
+        ...previewMetaFields,
         chunkIndex: 0,
         chunkCount: 0,
         hasMoreChunks: false,
@@ -3290,7 +4623,6 @@ export function readTelemetryReport(options = {}) {
       });
     }
 
-    // Valid ui_audit chunk bounds confirmed: renew an already active pin without starting a new pin
     const updatedMeta = activateOrRenewLiveReadPin(
       state,
       record,
@@ -3299,6 +4631,7 @@ export function readTelemetryReport(options = {}) {
       nowMs
     );
     const liveMetaFields = buildLiveReadMetadata(updatedMeta);
+    const previewMetaFields = buildPreviewReadMetadata();
 
     const chunkText = chunks[chunkIndex];
     const hasMoreChunks = chunkIndex + 1 < chunks.length;
@@ -3318,6 +4651,7 @@ export function readTelemetryReport(options = {}) {
       runIdentity: record.runIdentity,
       runTimestamp: record.runTimestamp,
       ...liveMetaFields,
+      ...previewMetaFields,
       chunkIndex,
       chunkCount: chunks.length,
       chunkUtf8Bytes: utf8ByteLength(chunkText),
@@ -3328,7 +4662,6 @@ export function readTelemetryReport(options = {}) {
     });
   }
 
-  // Handle organized views on verified schemaVersion=1 live_bench_state reports
   if (view !== "chunk") {
     const parsedCheck = parseVerifiedLiveBenchSnapshot(record);
     if (!parsedCheck.ok) {
@@ -3457,7 +4790,6 @@ export function readTelemetryReport(options = {}) {
     }
   }
 
-  // Default legacy chunk read (section === "report", view === "chunk")
   const chunks = record.reportChunks;
   if (chunkIndex >= chunks.length) {
     return finalizeResponse({
@@ -3472,7 +4804,6 @@ export function readTelemetryReport(options = {}) {
     });
   }
 
-  // Valid report chunk bounds confirmed: start pin on chunkIndex=0 or renew active pin
   const updatedMeta = activateOrRenewLiveReadPin(
     state,
     record,
@@ -3481,6 +4812,7 @@ export function readTelemetryReport(options = {}) {
     nowMs
   );
   const liveMetaFields = buildLiveReadMetadata(updatedMeta);
+  const previewMetaFields = buildPreviewReadMetadata();
 
   const chunkText = chunks[chunkIndex];
   const hasMoreChunks = chunkIndex + 1 < chunks.length;
@@ -3502,6 +4834,7 @@ export function readTelemetryReport(options = {}) {
     runIdentity: record.runIdentity,
     runTimestamp: record.runTimestamp,
     ...liveMetaFields,
+    ...previewMetaFields,
     limitUsed: record.limitUsed,
     clipboardPartCount: record.clipboardPartCount,
     activePartIndex: record.activePartIndex,

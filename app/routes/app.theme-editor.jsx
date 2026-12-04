@@ -1,11 +1,24 @@
+// FILE: app/routes/app.theme-editor.jsx
 import { useState, useEffect, useCallback, useRef } from "react";
-import { useLoaderData, useActionData, useSubmit, useNavigation, useNavigate } from "react-router";
+import {
+  useLoaderData,
+  useActionData,
+  useSubmit,
+  useNavigation,
+  useNavigate,
+  useFetcher,
+} from "react-router";
 import {
   Page, Layout, Card, BlockStack, InlineStack, Text, List, Button, TextField,
   Tabs, Badge, Box, Divider, Banner, Scrollable, Modal, Select, FormLayout, ButtonGroup
 } from "@shopify/polaris";
 import { authenticate } from "../shopify.server";
-import { storeTelemetryReport } from "../utils/meta-injector.sidekick-report-cache.server.js";
+import {
+  storeTelemetryReport,
+  mintThemePreviewPairingCode,
+  getThemePreviewObservationStatus,
+  revokeThemePreviewObservationSession,
+} from "../utils/meta-injector.sidekick-report-cache.server.js";
 
 const PINNED_FILES = [
   "config/settings_schema.json",
@@ -23,12 +36,29 @@ const MEDIA_READ_LIMIT = 25;
 const VARIANT_READ_LIMIT = 25;
 const METAFIELD_READ_LIMIT = 100;
 
+const PREVIEW_NON_REVALIDATING_INTENTS = new Set([
+  "mintPreviewPairing",
+  "getPreviewObservationStatus",
+  "revokePreviewObservation",
+]);
+
 const SHARED_GROUP_ASSET_KEYS = [
   "sections/header-group.json",
   "sections/footer-group.json",
   "sections/overlay-group.json",
   "sections/aside-group.json",
 ];
+
+// Prevent Multi Tools pairing/status/revoke fetcher actions from re-running
+// the route loader and disturbing unsaved editor state, while preserving
+// default revalidation for unrelated theme save/file actions.
+export function shouldRevalidate({ formData, defaultShouldRevalidate }) {
+  const intent = formData?.get("intent");
+  if (typeof intent === "string" && PREVIEW_NON_REVALIDATING_INTENTS.has(intent)) {
+    return false;
+  }
+  return defaultShouldRevalidate;
+}
 
 // ── SHARED BROWSER-SAFE PURE SCHEMA EXTRACTOR ────────────────────────────────
 const parseLiquidSchemaBlock = (content) => {
@@ -916,6 +946,7 @@ const buildCompactThemeStructuralIndexAudit = ({
 export const loader = async ({ request }) => {
   const { admin, session } = await authenticate.admin(request);
   const { shop, accessToken } = session;
+  const initialPreviewStatus = getThemePreviewObservationStatus({ shop });
   
   try {
     const [theme, productListResult] = await Promise.all([
@@ -946,6 +977,7 @@ export const loader = async ({ request }) => {
       files: data.assets || [],
       products: productListResult.items,
       hasMoreProducts: productListResult.hasMoreProducts,
+      initialPreviewStatus: initialPreviewStatus?.ok ? initialPreviewStatus : null,
     });
   } catch (error) {
     console.error("Failed to load theme assets:", error);
@@ -955,6 +987,7 @@ export const loader = async ({ request }) => {
       files: [],
       products: [],
       hasMoreProducts: false,
+      initialPreviewStatus: initialPreviewStatus?.ok ? initialPreviewStatus : null,
       error: `Failed to load theme files: ${error.message}`,
     });
   }
@@ -967,7 +1000,130 @@ export const action = async ({ request }) => {
   const formData = await request.formData();
   const intent = formData.get("intent");
   const assetKey = formData.get("assetKey");
-  const timestamp = Date.now(); 
+  const timestamp = Date.now();
+
+  if (intent === "getPreviewObservationStatus") {
+    const statusRes = getThemePreviewObservationStatus({ shop });
+    return Response.json(
+      {
+        intent,
+        ok: Boolean(statusRes?.ok),
+        status: statusRes?.status || "error",
+        code: statusRes?.code || null,
+        message: statusRes?.message || null,
+        previewStatus: statusRes?.ok ? statusRes : null,
+        timestamp,
+      },
+      {
+        status: statusRes?.ok ? 200 : 400,
+        headers: { "Cache-Control": "private, no-store" },
+      }
+    );
+  }
+
+  if (intent === "revokePreviewObservation") {
+    const rawSessionId = formData.get("observationSessionId");
+    const observationSessionId =
+      typeof rawSessionId === "string" && rawSessionId.trim()
+        ? rawSessionId.trim().slice(0, 64)
+        : undefined;
+    const revokeRes = revokeThemePreviewObservationSession({
+      shop,
+      ...(observationSessionId ? { observationSessionId } : {}),
+    });
+    const statusRes = getThemePreviewObservationStatus({ shop });
+    return Response.json(
+      {
+        intent,
+        ok: Boolean(revokeRes?.ok),
+        status: revokeRes?.status || "error",
+        code: revokeRes?.code || null,
+        message: revokeRes?.message || null,
+        revokedSessionCount: revokeRes?.revokedSessionCount ?? 0,
+        revokedPairingCount: revokeRes?.revokedPairingCount ?? 0,
+        previewStatus: statusRes?.ok ? statusRes : null,
+        timestamp,
+      },
+      {
+        status: revokeRes?.ok ? 200 : 400,
+        headers: { "Cache-Control": "private, no-store" },
+      }
+    );
+  }
+
+  if (intent === "mintPreviewPairing") {
+    try {
+      const activeMainTheme = await getActiveTheme(admin);
+      const rawTemplateSuffix = formData.get("templateSuffix");
+      const rawSectionId = formData.get("sectionId");
+      const rawBlockId = formData.get("blockId");
+
+      const templateSuffix =
+        typeof rawTemplateSuffix === "string" && rawTemplateSuffix.trim()
+          ? rawTemplateSuffix.trim().slice(0, 120)
+          : null;
+      const sectionId =
+        typeof rawSectionId === "string" && rawSectionId.trim()
+          ? rawSectionId.trim().slice(0, 160)
+          : null;
+      const blockId =
+        typeof rawBlockId === "string" && rawBlockId.trim()
+          ? rawBlockId.trim().slice(0, 200)
+          : null;
+
+      const mintRes = mintThemePreviewPairingCode({
+        shop,
+        targetThemeId: activeMainTheme.id,
+        targetScope: {
+          templateSuffix,
+          sectionId,
+          blockId,
+        },
+      });
+      const statusRes = getThemePreviewObservationStatus({ shop });
+
+      return Response.json(
+        {
+          intent,
+          ok: Boolean(mintRes?.ok),
+          status: mintRes?.status || "error",
+          code: mintRes?.code || null,
+          message: mintRes?.message || null,
+          pairing: mintRes?.ok
+            ? {
+                pairingCode: mintRes.pairingCode,
+                targetThemeId: mintRes.targetThemeId,
+                targetScope: mintRes.targetScope,
+                expiresAt: mintRes.expiresAt,
+                ttlSeconds: mintRes.ttlSeconds,
+              }
+            : null,
+          previewStatus: statusRes?.ok ? statusRes : null,
+          timestamp,
+        },
+        {
+          status: mintRes?.ok ? 200 : 400,
+          headers: { "Cache-Control": "private, no-store" },
+        }
+      );
+    } catch (err) {
+      return Response.json(
+        {
+          intent,
+          ok: false,
+          status: "error",
+          code: "mint_preview_pairing_failed",
+          message: err?.message || "Failed to mint preview pairing code.",
+          pairing: null,
+          timestamp,
+        },
+        {
+          status: 500,
+          headers: { "Cache-Control": "private, no-store" },
+        }
+      );
+    }
+  }
 
   try {
     const theme = await getActiveTheme(admin);
@@ -1109,7 +1265,6 @@ export const action = async ({ request }) => {
         }
       }
 
-      // Discover all referenced section files and explicitly track any omitted due to MAX_SECTION_SCHEMA_READS
       const allDiscoveredSectionKeys = [];
       const addDiscoveredSection = (secKey) => {
         if (
@@ -1509,7 +1664,6 @@ export const action = async ({ request }) => {
         });
       }
 
-      // Converted to native admin.graphql calls
       const collectionsRes = await admin.graphql(`query { collections(first: 50, query: "published_status:published") { edges { node { handle } } } }`);
       const collectionsData = await collectionsRes.json();
       const collections = collectionsData.data.collections.edges.map(e => e.node.handle);
@@ -1631,12 +1785,20 @@ export const action = async ({ request }) => {
 // ── REACT COMPONENT ──────────────────────────────────────────────────────────
 export default function ThemeEditorTab() {
   const loaderData = useLoaderData() || {};
-  const { theme, files = [], products = [], hasMoreProducts = false, error: loaderError } = loaderData;
+  const {
+    theme,
+    files = [],
+    products = [],
+    hasMoreProducts = false,
+    initialPreviewStatus = null,
+    error: loaderError,
+  } = loaderData;
   
   const actionData = useActionData();
   const submit = useSubmit();
   const navigation = useNavigation();
   const navigate = useNavigate();
+  const previewFetcher = useFetcher();
 
   const [localFiles, setLocalFiles] = useState([]);
   const [searchQuery, setSearchQuery] = useState("");
@@ -1654,6 +1816,15 @@ export default function ThemeEditorTab() {
   const [customProductGidInput, setCustomProductGidInput] = useState("");
   const [lastReadbackMeta, setLastReadbackMeta] = useState(null);
 
+  // Isolated Multi Tools preview-observation state (never resets editor draft)
+  const [previewStatus, setPreviewStatus] = useState(initialPreviewStatus);
+  const [mintedPairing, setMintedPairing] = useState(null);
+  const [previewError, setPreviewError] = useState(null);
+  const [previewNotice, setPreviewNotice] = useState(null);
+  const [scopeTemplateSuffix, setScopeTemplateSuffix] = useState("");
+  const [scopeSectionId, setScopeSectionId] = useState("");
+  const [scopeBlockId, setScopeBlockId] = useState("");
+
   const [isNewModalOpen, setIsNewModalOpen] = useState(false);
   const [isRenameModalOpen, setIsRenameModalOpen] = useState(false);
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
@@ -1665,6 +1836,7 @@ export default function ThemeEditorTab() {
   const [duplicateInput, setDuplicateInput] = useState("");
 
   const lastProcessedActionRef = useRef(null);
+  const lastProcessedPreviewRef = useRef(null);
 
   const isNavigating = navigation.state !== "idle";
   const hasChanges = currentContent !== originalContent;
@@ -1674,6 +1846,12 @@ export default function ThemeEditorTab() {
   const isPopulating = isNavigating && navigation.formData?.get("intent") === "populateMosaic";
   const isPublishingReadback =
     isNavigating && navigation.formData?.get("intent") === "publishThemeReadback";
+
+  const previewBusyIntent =
+    previewFetcher.state !== "idle" ? previewFetcher.formData?.get("intent") : null;
+  const isMintingPreview = previewBusyIntent === "mintPreviewPairing";
+  const isRefreshingPreview = previewBusyIntent === "getPreviewObservationStatus";
+  const isRevokingPreview = previewBusyIntent === "revokePreviewObservation";
 
   useEffect(() => {
     if (files.length > 0) {
@@ -1689,6 +1867,63 @@ export default function ThemeEditorTab() {
       }
     }
   }, [products, selectedProductGid]);
+
+  // Clear displayed pairing code automatically once its 3-minute TTL expires
+  useEffect(() => {
+    if (!mintedPairing?.expiresAt) return undefined;
+    const expiresAtMs = Date.parse(mintedPairing.expiresAt);
+    if (!Number.isFinite(expiresAtMs)) return undefined;
+    const remainingMs = expiresAtMs - Date.now();
+    if (remainingMs <= 0) {
+      setMintedPairing(null);
+      setPreviewNotice("Displayed pairing code expired and was cleared.");
+      return undefined;
+    }
+    const timerId = setTimeout(() => {
+      setMintedPairing(null);
+      setPreviewNotice("Displayed pairing code expired and was cleared.");
+    }, remainingMs);
+    return () => clearTimeout(timerId);
+  }, [mintedPairing]);
+
+  useEffect(() => {
+    const data = previewFetcher.data;
+    if (!data || data.timestamp === lastProcessedPreviewRef.current) return;
+    lastProcessedPreviewRef.current = data.timestamp;
+
+    if (data.previewStatus) {
+      setPreviewStatus(data.previewStatus);
+    }
+
+    if (data.intent === "mintPreviewPairing") {
+      if (data.ok && data.pairing) {
+        setMintedPairing(data.pairing);
+        setPreviewError(null);
+        setPreviewNotice(
+          "Single-use pairing code minted for active MAIN theme. Enter it into the design-mode preview pill before expiry."
+        );
+      } else {
+        setPreviewError(data.message || "Failed to mint preview pairing code.");
+      }
+    } else if (data.intent === "getPreviewObservationStatus") {
+      if (data.ok) {
+        setPreviewError(null);
+        setPreviewNotice("Refreshed in-memory observation status (read-only).");
+      } else {
+        setPreviewError(data.message || "Failed to refresh preview observation status.");
+      }
+    } else if (data.intent === "revokePreviewObservation") {
+      setMintedPairing(null);
+      if (data.ok) {
+        setPreviewError(null);
+        setPreviewNotice(
+          `Ended observation: revoked ${data.revokedSessionCount ?? 0} session(s) and ${data.revokedPairingCount ?? 0} pending code(s).`
+        );
+      } else {
+        setPreviewError(data.message || "Failed to end preview observation.");
+      }
+    }
+  }, [previewFetcher.data]);
 
   useEffect(() => {
     if (actionData) {
@@ -1756,6 +1991,29 @@ export default function ThemeEditorTab() {
     }
     return selectedProductGid;
   })();
+
+  const handleMintPreviewPairing = useCallback(() => {
+    const payload = { intent: "mintPreviewPairing" };
+    if (scopeTemplateSuffix.trim()) {
+      payload.templateSuffix = scopeTemplateSuffix.trim();
+    }
+    if (scopeSectionId.trim()) {
+      payload.sectionId = scopeSectionId.trim();
+    }
+    if (scopeBlockId.trim()) {
+      payload.blockId = scopeBlockId.trim();
+    }
+    previewFetcher.submit(payload, { method: "post" });
+  }, [previewFetcher, scopeTemplateSuffix, scopeSectionId, scopeBlockId]);
+
+  const handleRefreshPreviewStatus = useCallback(() => {
+    previewFetcher.submit({ intent: "getPreviewObservationStatus" }, { method: "post" });
+  }, [previewFetcher]);
+
+  const handleRevokePreviewObservation = useCallback(() => {
+    setMintedPairing(null);
+    previewFetcher.submit({ intent: "revokePreviewObservation" }, { method: "post" });
+  }, [previewFetcher]);
 
   const handleSelectFile = useCallback((key) => {
     setSelectedFile(key);
@@ -1871,6 +2129,14 @@ export default function ThemeEditorTab() {
       </Box>
     );
   };
+
+  const activePreviewSessions = Array.isArray(previewStatus?.activeSessions)
+    ? previewStatus.activeSessions
+    : [];
+  const activePairingCount =
+    typeof previewStatus?.activePairingCount === "number"
+      ? previewStatus.activePairingCount
+      : 0;
 
   return (
     <Page
@@ -1989,6 +2255,150 @@ export default function ThemeEditorTab() {
           </Modal.Section>
         </Modal>
       )}
+
+      {/* MULTI TOOLS: PREVIEW OBSERVATION PAIRING PANEL */}
+      <Box paddingBlockEnd="400">
+        <Card>
+          <BlockStack gap="300">
+            <InlineStack align="space-between" blockAlign="center" wrap={true} gap="200">
+              <BlockStack gap="100">
+                <InlineStack gap="200" blockAlign="center" wrap={true}>
+                  <Text variant="headingMd" as="h2">Multi Tools: Preview Observation Pairing</Text>
+                  <Badge tone="info">Read-Only Observation</Badge>
+                  {theme && <Badge>Active MAIN Theme {theme.id}</Badge>}
+                </InlineStack>
+                <Text as="p" tone="subdued">
+                  Mints a short-lived single-use pairing code bound to the active MAIN theme so the design-mode preview pill can send allowlisted DOM observations to this worker&apos;s in-memory cache. Observations are untrusted preview reads, never saved theme state or write authorization. Proxy config/scopes, deployed SDK verification, and enabling the preview embed are separate release steps; status here reflects this worker&apos;s RAM registry only.
+                </Text>
+              </BlockStack>
+              <InlineStack gap="200" wrap={true}>
+                <div style={{ display: "inline-flex", minHeight: "48px", alignItems: "stretch" }}>
+                  <Button
+                    variant="primary"
+                    size="large"
+                    loading={isMintingPreview}
+                    disabled={!theme}
+                    onClick={handleMintPreviewPairing}
+                    accessibilityLabel="Mint a 3-minute preview pairing code"
+                  >
+                    Pair Preview (3 min)
+                  </Button>
+                </div>
+                <div style={{ display: "inline-flex", minHeight: "48px", alignItems: "stretch" }}>
+                  <Button
+                    size="large"
+                    loading={isRefreshingPreview}
+                    onClick={handleRefreshPreviewStatus}
+                    accessibilityLabel="Refresh preview observation status"
+                  >
+                    Refresh Status
+                  </Button>
+                </div>
+                <div style={{ display: "inline-flex", minHeight: "48px", alignItems: "stretch" }}>
+                  <Button
+                    tone="critical"
+                    size="large"
+                    loading={isRevokingPreview}
+                    onClick={handleRevokePreviewObservation}
+                    accessibilityLabel="End all preview observation sessions and clear pairing code"
+                  >
+                    End Observation
+                  </Button>
+                </div>
+              </InlineStack>
+            </InlineStack>
+
+            <InlineStack gap="300" wrap={true}>
+              <Box minWidth="200px" width="30%">
+                <TextField
+                  label="Optional Target Template Suffix"
+                  placeholder="e.g. mounted-stone"
+                  value={scopeTemplateSuffix}
+                  onChange={setScopeTemplateSuffix}
+                  autoComplete="off"
+                />
+              </Box>
+              <Box minWidth="240px" width="32%">
+                <TextField
+                  label="Optional Target Section ID"
+                  placeholder="e.g. template--...__main"
+                  value={scopeSectionId}
+                  onChange={setScopeSectionId}
+                  autoComplete="off"
+                />
+              </Box>
+              <Box minWidth="240px" width="32%">
+                <TextField
+                  label="Optional Target Block ID"
+                  placeholder="e.g. template--...__line_item_property_..."
+                  value={scopeBlockId}
+                  onChange={setScopeBlockId}
+                  autoComplete="off"
+                />
+              </Box>
+            </InlineStack>
+
+            {previewError && <Banner tone="critical">{previewError}</Banner>}
+            {previewNotice && !previewError && <Banner tone="info">{previewNotice}</Banner>}
+
+            {mintedPairing && (
+              <Box padding="300" background="bg-surface-secondary" borderRadius="200">
+                <BlockStack gap="100">
+                  <InlineStack gap="200" blockAlign="center" wrap={true}>
+                    <Badge tone="success">Pairing Code Active</Badge>
+                    <Text as="span" variant="headingLg" fontWeight="bold">
+                      {mintedPairing.pairingCode}
+                    </Text>
+                    <Badge tone="info">Theme {mintedPairing.targetThemeId}</Badge>
+                  </InlineStack>
+                  <Text as="p" variant="bodySm" tone="subdued">
+                    Type this single-use code into the design-mode preview pill in Shopify&apos;s Theme Editor. Expires at {mintedPairing.expiresAt} ({mintedPairing.ttlSeconds}s). Not copied to clipboard, saved to theme settings, or logged.
+                  </Text>
+                </BlockStack>
+              </Box>
+            )}
+
+            <Box padding="300" background="bg-surface-secondary" borderRadius="200">
+              <BlockStack gap="200">
+                <InlineStack gap="200" blockAlign="center" wrap={true}>
+                  <Text as="span" fontWeight="bold">In-Memory Observation Status:</Text>
+                  <Badge tone={activePreviewSessions.length > 0 ? "info" : undefined}>
+                    {activePreviewSessions.length} Active Session(s)
+                  </Badge>
+                  <Badge>{activePairingCount} Pending Code(s)</Badge>
+                </InlineStack>
+                {activePreviewSessions.length === 0 ? (
+                  <Text as="p" variant="bodySm" tone="subdued">
+                    No active paired preview sessions in this worker process (none paired, expired, revoked, or worker restarted).
+                  </Text>
+                ) : (
+                  <BlockStack gap="100">
+                    {activePreviewSessions.map((sess) => (
+                      <InlineStack key={sess.observationSessionId} gap="200" wrap={true} blockAlign="center">
+                        <Text as="span" variant="bodySm" fontWeight="bold">
+                          {sess.observationSessionId}
+                        </Text>
+                        <Badge>Theme {sess.targetThemeId}</Badge>
+                        <Badge>Rev {sess.highestRevision}</Badge>
+                        {sess.observationAgeSeconds === null ? (
+                          <Badge>No Snapshot Yet</Badge>
+                        ) : sess.isStale ? (
+                          <Badge tone="warning">Stale ({sess.observationAgeSeconds}s old)</Badge>
+                        ) : (
+                          <Badge tone="success">Recent ({sess.observationAgeSeconds}s old)</Badge>
+                        )}
+                        <Text as="span" variant="bodySm" tone="subdued">
+                          Expires {sess.expiresAt}
+                        </Text>
+                      </InlineStack>
+                    ))}
+                  </BlockStack>
+                )}
+              </BlockStack>
+            </Box>
+          </BlockStack>
+        </Card>
+      </Box>
 
       {/* SIDEKICK STRUCTURED THEME READBACK PANEL */}
       <Box paddingBlockEnd="400">

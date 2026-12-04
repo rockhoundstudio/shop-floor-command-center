@@ -28,12 +28,18 @@ api_version = "2026-07"
   uri = "/webhooks"
 
 [access_scopes]
-scopes = "read_content,read_files,read_metaobject_definitions,read_metaobjects,read_online_store_navigation,read_products,read_themes,write_content,write_files,write_metaobject_definitions,write_metaobjects,write_online_store_navigation,write_products,write_themes,write_inventory"
+scopes = "read_content,read_files,read_metaobject_definitions,read_metaobjects,read_online_store_navigation,read_products,read_themes,write_app_proxy,write_content,write_files,write_metaobject_definitions,write_metaobjects,write_online_store_navigation,write_products,write_themes,write_inventory"
 
 [auth]
 redirect_urls = [
-  "https://shop-floor-command-center.onrender.com/auth/callback"
+  "https://shop-floor-command-center.onrender.com/auth/callback",
+  "https://shop-floor-command-center.onrender.com/auth/shopify/callback"
 ]
 
+[app_proxy]
+url = "/api/multi-tools-preview-proxy"
+prefix = "apps"
+subpath = "rockhound-mt"
+
 [sidekick]
-extensions_summary = "Search and read captured Meta Injector test reports by product, including report chunks, field holds, and UI measurements where recorded. Read-only; no report generation or product changes."
+extensions_summary = "List and read captured temporary Command Center reports when available, including product/Bench snapshots, theme-editor readback, and grounded research reports. Read-only; does not run scans, generate reports, or modify store data."
