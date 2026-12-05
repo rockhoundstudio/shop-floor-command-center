@@ -18,13 +18,16 @@ import {
 import {
   BENCH_V2_CONNECTED_STANDARDIZED_DESTINATIONS,
   BENCH_V2_OPTIONS_BY_KEY,
-  getFieldContractByDestination
+  getFieldContractByDestination,
+  isClonePolicyHeldExceptionContextActive,
+  resolveEffectiveFieldContract
 } from "./bench-v2.registry.jsx";
 
 const EXACT_PRODUCT_GID_REGEX = /^gid:\/\/shopify\/Product\/\d+$/;
 const EXACT_PRODUCT_VARIANT_GID_REGEX = /^gid:\/\/shopify\/ProductVariant\/\d+$/;
 const EXACT_METAOBJECT_DEF_GID_REGEX = /^gid:\/\/shopify\/MetaobjectDefinition\/\d+$/;
 const EXACT_MEDIA_IMAGE_GID_REGEX = /^gid:\/\/shopify\/MediaImage\/\d+$/;
+const CANONICAL_DECIMAL_WEIGHT_REGEX = /^(?:0|[1-9]\d*)(?:\.\d+)?$/;
 const MULTILINE_SCOPED_DESTINATION_ERROR_REGEX = /^\[([^\]]+)\]\s*([\s\S]+)$/;
 
 export function isExactProductGid(value) {
@@ -44,8 +47,326 @@ export function isExactMediaImageGid(value) {
 }
 
 /**
- * Inspects and normalizes a stored `list.metaobject_reference` raw value.
- * Never treats malformed or non-GID values as empty.
+-Resolves an observation context normalized to the snapshot's verified `productId`
+-(when `context` omits `productId`, inherits `snapshotProductId` only if exact; if
+-`context.productId` is explicitly supplied and mismatches `snapshotProductId`,
+-preserves the mismatch so `isClonePolicyHeldExceptionContextActive` fails closed).
+ */
+function buildEffectiveObservationContext(snapshotProductId, rawContext = null) {
+  if (rawContext === null || rawContext === undefined || typeof rawContext !== "object" || Array.isArray(rawContext)) {
+    return null;
+  }
+  const hasExplicitProductId =
+    Object.prototype.hasOwnProperty.call(rawContext, "productId") &&
+    rawContext.productId !== undefined &&
+    rawContext.productId !== null;
+
+  return {
+    ...rawContext,
+    productId: hasExplicitProductId ? rawContext.productId : snapshotProductId
+  };
+}
+
+/**
+- Deterministic canonical OUNCES decimal serializer for `native_shipping_weight`
+- (`INVENTORYITEM` `measurement.weight`).
+- - Never converts or guesses across non-OUNCES units (`GRAMS`, `KILOGRAMS`, `POUNDS`, etc.).
+- - Rejects NaN, non-finite, negative, exponent-formatted, or malformed weight objects.
+ */
+export function serializeVerifiedInventoryShippingWeightOunces(weightObj) {
+  if (!weightObj || typeof weightObj !== "object" || Array.isArray(weightObj)) {
+    return {
+      valid: false,
+      code: "missing_or_malformed_weight_object",
+      unit: null,
+      canonicalOuncesString: null,
+      error: "Inventory shipping weight baseline object is missing or malformed."
+    };
+  }
+
+  const rawUnit = typeof weightObj.unit === "string" ? weightObj.unit.trim() : "";
+  if (rawUnit !== "OUNCES") {
+    return {
+      valid: false,
+      code: "unsupported_shipping_weight_unit",
+      unit: rawUnit || null,
+      canonicalOuncesString: null,
+      error: rawUnit
+        ? `Inventory shipping weight unit is "${rawUnit}"; only exact "OUNCES" is supported (unit conversion is forbidden).`
+        : "Inventory shipping weight unit is missing; exact 'OUNCES' is required."
+    };
+  }
+
+  const rawNum = weightObj.value;
+  if (typeof rawNum !== "number" || !Number.isFinite(rawNum) || rawNum < 0) {
+    return {
+      valid: false,
+      code: "invalid_shipping_weight_value",
+      unit: rawUnit,
+      canonicalOuncesString: null,
+      error: `Inventory shipping weight value (${String(rawNum)}) must be a finite non-negative number.`
+    };
+  }
+
+  const normalizedNum = Object.is(rawNum, -0) ? 0 : rawNum;
+  const serialized = String(normalizedNum);
+  if (!CANONICAL_DECIMAL_WEIGHT_REGEX.test(serialized)) {
+    return {
+      valid: false,
+      code: "non_canonical_shipping_weight_decimal",
+      unit: rawUnit,
+      canonicalOuncesString: null,
+      error: `Inventory shipping weight value (${serialized}) is not representable as a canonical non-exponent decimal string.`
+    };
+  }
+
+  return {
+    valid: true,
+    code: "valid_ounces_decimal",
+    unit: "OUNCES",
+    numericValue: normalizedNum,
+    canonicalOuncesString: serialized,
+    error: null
+  };
+}
+
+/**
+- Deterministic canonical JSON serializer for `native_image_alt` (`MEDIAIMAGE` collection)
+- derived strictly from complete `nativeTargets.media.edges` baseline evidence.
+ *
+- Distinguishes:
+- 1. Incomplete / unverified / paginated-unfinished / non-MediaImage / duplicate media reads
+-    -> `complete: false` (caller MUST treat as unavailable, never as an empty `[]` collection).
+- 2. Verified 0-photo collection (`edges.length === 0` with complete media read)
+-    -> `complete: true, isEmptyCollection: true, mediaCount: 0, serializedJson: "[]"`.
+- 3. Verified >=1 `MediaImage` nodes (including empty `""` vs populated `alt` strings per photo)
+-    -> `complete: true, isEmptyCollection: false, serializedJson: JSON.stringify([{ imageId, altText }, ...])`.
+ */
+export function inspectAndSerializeBaselineMediaAltCollection(baselineSnapshot) {
+  if (!baselineSnapshot || typeof baselineSnapshot !== "object") {
+    return {
+      complete: false,
+      code: "baseline_not_loaded",
+      isEmptyCollection: false,
+      mediaCount: null,
+      allAltsBlank: null,
+      entries: Object.freeze([]),
+      mediaImageGids: Object.freeze([]),
+      serializedJson: null,
+      error: "Baseline snapshot is not loaded."
+    };
+  }
+
+  const nt = baselineSnapshot.nativeTargets;
+  if (!nt || typeof nt !== "object" || Array.isArray(nt)) {
+    return {
+      complete: false,
+      code: "native_targets_unavailable",
+      isEmptyCollection: false,
+      mediaCount: null,
+      allAltsBlank: null,
+      entries: Object.freeze([]),
+      mediaImageGids: Object.freeze([]),
+      serializedJson: null,
+      error: "Native product targets are not loaded."
+    };
+  }
+
+  const unverifiedNative = Array.isArray(nt.unverifiedFields) ? nt.unverifiedFields : [];
+  if (baselineSnapshot.mediaReadComplete === false) {
+    return {
+      complete: false,
+      code: "media_read_incomplete",
+      isEmptyCollection: false,
+      mediaCount: null,
+      allAltsBlank: null,
+      entries: Object.freeze([]),
+      mediaImageGids: Object.freeze([]),
+      serializedJson: null,
+      error: "Product media pagination or read did not complete (`mediaReadComplete === false`)."
+    };
+  }
+
+  if (unverifiedNative.includes("media") || Boolean(nt.loadError)) {
+    return {
+      complete: false,
+      code: "media_unverified_or_load_error",
+      isEmptyCollection: false,
+      mediaCount: null,
+      allAltsBlank: null,
+      entries: Object.freeze([]),
+      mediaImageGids: Object.freeze([]),
+      serializedJson: null,
+      error: nt.loadError
+        ? String(nt.loadError)
+        : "Product media baseline is marked unverified; reload product data before inspecting or editing photo alt text."
+    };
+  }
+
+  const mediaConn = nt.media;
+  if (!mediaConn || typeof mediaConn !== "object" || !Array.isArray(mediaConn.edges)) {
+    return {
+      complete: false,
+      code: "media_edges_missing",
+      isEmptyCollection: false,
+      mediaCount: null,
+      allAltsBlank: null,
+      entries: Object.freeze([]),
+      mediaImageGids: Object.freeze([]),
+      serializedJson: null,
+      error: "Product media edges array is missing from nativeTargets; refusing to fabricate an empty media collection."
+    };
+  }
+
+  if (
+    mediaConn.pageInfo &&
+    typeof mediaConn.pageInfo === "object" &&
+    mediaConn.pageInfo.hasNextPage === true
+  ) {
+    return {
+      complete: false,
+      code: "media_pagination_incomplete",
+      isEmptyCollection: false,
+      mediaCount: null,
+      allAltsBlank: null,
+      entries: Object.freeze([]),
+      mediaImageGids: Object.freeze([]),
+      serializedJson: null,
+      error: "Product media connection has additional unpaginated pages (`hasNextPage: true`)."
+    };
+  }
+
+  // Require explicit completion confirmation (`mediaReadComplete === true` or `nt.isComplete === true`,
+  // or explicit `pageInfo.hasNextPage === false`) so partial ad-hoc snapshots never masquerade as complete.
+  const hasExplicitMediaCompletion =
+    baselineSnapshot.mediaReadComplete === true ||
+    nt.isComplete === true ||
+    mediaConn.pageInfo?.hasNextPage === false;
+
+  if (!hasExplicitMediaCompletion) {
+    return {
+      complete: false,
+      code: "media_completeness_unconfirmed",
+      isEmptyCollection: false,
+      mediaCount: null,
+      allAltsBlank: null,
+      entries: Object.freeze([]),
+      mediaImageGids: Object.freeze([]),
+      serializedJson: null,
+      error: "Product media read completeness is not confirmed on baseline snapshot."
+    };
+  }
+
+  const rawEdges = mediaConn.edges;
+  if (rawEdges.length === 0) {
+    return {
+      complete: true,
+      code: "verified_zero_media_images",
+      isEmptyCollection: true,
+      mediaCount: 0,
+      allAltsBlank: true,
+      entries: Object.freeze([]),
+      mediaImageGids: Object.freeze([]),
+      serializedJson: "[]",
+      error: null
+    };
+  }
+
+  const entries = [];
+  const mediaImageGids = [];
+  const seenMediaGids = new Set();
+  let allAltsBlank = true;
+
+  for (let i = 0; i < rawEdges.length; i += 1) {
+    const node = rawEdges[i]?.node;
+    if (!node || typeof node !== "object") {
+      return {
+        complete: false,
+        code: "malformed_media_edge_node",
+        isEmptyCollection: false,
+        mediaCount: null,
+        allAltsBlank: null,
+        entries: Object.freeze([]),
+        mediaImageGids: Object.freeze([]),
+        serializedJson: null,
+        error: `Product media edge at index ${i} is missing a valid node (non-MediaImage or partial media node).`
+      };
+    }
+
+    const rawId = typeof node.id === "string" ? node.id.trim() : "";
+    if (!isExactMediaImageGid(rawId)) {
+      return {
+        complete: false,
+        code: "non_media_image_or_missing_gid",
+        isEmptyCollection: false,
+        mediaCount: null,
+        allAltsBlank: null,
+        entries: Object.freeze([]),
+        mediaImageGids: Object.freeze([]),
+        serializedJson: null,
+        error: `Product media node at index ${i} ("${rawId || "missing id"}") is not a verified gid://shopify/MediaImage/<digits> node.`
+      };
+    }
+
+    if (seenMediaGids.has(rawId)) {
+      return {
+        complete: false,
+        code: "duplicate_media_image_gid",
+        isEmptyCollection: false,
+        mediaCount: null,
+        allAltsBlank: null,
+        entries: Object.freeze([]),
+        mediaImageGids: Object.freeze([]),
+        serializedJson: null,
+        error: `Duplicate MediaImage GID "${rawId}" encountered in product media baseline.`
+      };
+    }
+
+    if (!Object.prototype.hasOwnProperty.call(node, "alt") || (typeof node.alt !== "string" && node.alt !== null)) {
+      return {
+        complete: false,
+        code: "unverified_media_alt_property",
+        isEmptyCollection: false,
+        mediaCount: null,
+        allAltsBlank: null,
+        entries: Object.freeze([]),
+        mediaImageGids: Object.freeze([]),
+        serializedJson: null,
+        error: `MediaImage "${rawId}" is missing a verified alt property on baseline snapshot.`
+      };
+    }
+
+    const exactAltText = node.alt === null ? "" : node.alt;
+    if (exactAltText !== "") {
+      allAltsBlank = false;
+    }
+
+    seenMediaGids.add(rawId);
+    mediaImageGids.push(rawId);
+    entries.push(
+      Object.freeze({
+        imageId: rawId,
+        altText: exactAltText
+      })
+    );
+  }
+
+  return {
+    complete: true,
+    code: "verified_media_alt_collection",
+    isEmptyCollection: false,
+    mediaCount: entries.length,
+    allAltsBlank,
+    entries: Object.freeze(entries),
+    mediaImageGids: Object.freeze(mediaImageGids),
+    serializedJson: JSON.stringify(entries),
+    error: null
+  };
+}
+
+/**
+- Inspects and normalizes a stored `list.metaobject_reference` raw value.
+- Never treats malformed or non-GID values as empty.
  */
 export function inspectStoredReferenceListRawValue(rawVal) {
   if (rawVal === undefined || rawVal === null) {
@@ -99,15 +420,15 @@ export function inspectStoredReferenceListRawValue(rawVal) {
 }
 
 /**
- * Extracts verified reference entry evidence for a `shopify.*` destination from
- * `baselineSnapshot` (`verifiedReferenceEntriesByDestination[destinationKey]` or
- * `standardizedReferenceResolutions.resolutions[destinationKey]`).
+- Extracts verified reference entry evidence for a `shopify.*` destination from
+- `baselineSnapshot` (`verifiedReferenceEntriesByDestination[destinationKey]` or
+- `standardizedReferenceResolutions.resolutions[destinationKey]`).
  *
- * Returns a uniform evidence descriptor:
- * - `evidenceLoaded`: true when a read-only resolution payload for the active product is present
- * - `isComplete`: true when enumeration and category/definition checks completed without error
- * - `restrictedMetaobjectDefinitionId`: verified MetaobjectDefinition GID
- * - `entriesByGid`: Map of verified Metaobject GID -> `{ id, label, definitionId, definitionType, taxonomyRef }` where `definitionId === restrictedMetaobjectDefinitionId`
+- Returns a uniform evidence descriptor:
+- - `evidenceLoaded`: true when a read-only resolution payload for the active product is present
+- - `isComplete`: true when enumeration and category/definition checks completed without error
+- - `restrictedMetaobjectDefinitionId`: verified MetaobjectDefinition GID
+- - `entriesByGid`: Map of verified Metaobject GID -> `{ id, label, definitionId, definitionType, taxonomyRef }` where `definitionId === restrictedMetaobjectDefinitionId`
  */
 export function inspectVerifiedReferenceEvidenceForDestination(
   baselineSnapshot,
@@ -928,7 +1249,8 @@ function makeUnavailableObservation({
   metafieldsCompleteState = "unknown",
   defsCompleteState = "unknown",
   destinationDefError = null,
-  signature
+  signature,
+  extraFields = null
 }) {
   return Object.freeze({
     destinationKey,
@@ -948,13 +1270,18 @@ function makeUnavailableObservation({
     metafieldsCompleteState,
     defsCompleteState,
     destinationDefError,
-    signature
+    signature,
+    ...(extraFields && typeof extraFields === "object" ? extraFields : {})
   });
 }
 
-export function buildBaselineObservation(baselineSnapshot, destinationKey) {
-  const contract = getFieldContractByDestination(destinationKey);
-  if (!contract) {
+export function buildBaselineObservation(
+  baselineSnapshot,
+  destinationKey,
+  observationContext = null
+) {
+  const baseContract = getFieldContractByDestination(destinationKey);
+  if (!baseContract) {
     return makeUnavailableObservation({
       destinationKey: String(destinationKey || ""),
       presence: "unknown_contract",
@@ -964,22 +1291,33 @@ export function buildBaselineObservation(baselineSnapshot, destinationKey) {
 
   if (!baselineSnapshot || typeof baselineSnapshot !== "object") {
     return makeUnavailableObservation({
-      destinationKey: contract.destinationKey,
-      owner: contract.owner,
+      destinationKey: baseContract.destinationKey,
+      owner: baseContract.owner,
       presence: "baseline_not_loaded",
-      signature: `unavailable:not_loaded:${contract.owner}::${contract.destinationKey}`
+      signature: `unavailable:not_loaded:${baseContract.owner}::${baseContract.destinationKey}`
     });
   }
 
   const productGid = baselineSnapshot.productId;
   if (!isExactProductGid(productGid)) {
     return makeUnavailableObservation({
-      destinationKey: contract.destinationKey,
-      owner: contract.owner,
+      destinationKey: baseContract.destinationKey,
+      owner: baseContract.owner,
       presence: "invalid_product_gid",
-      signature: `unavailable:invalid_gid:${contract.owner}::${contract.destinationKey}`
+      signature: `unavailable:invalid_gid:${baseContract.owner}::${baseContract.destinationKey}`
     });
   }
+
+  const effectiveObsContext = buildEffectiveObservationContext(
+    productGid,
+    observationContext
+  );
+  const isClonePolicyExceptionActive =
+    isClonePolicyHeldExceptionContextActive(effectiveObsContext);
+  const contract = isClonePolicyExceptionActive
+    ? resolveEffectiveFieldContract(baseContract.destinationKey, effectiveObsContext) ||
+      baseContract
+    : baseContract;
 
   const completeness = inspectSnapshotCompleteness(baselineSnapshot, contract.destinationKey);
 
@@ -1175,6 +1513,256 @@ export function buildBaselineObservation(baselineSnapshot, destinationKey) {
       });
     }
 
+    // Clone-only deterministic string observation for INVENTORYITEM native_shipping_weight
+    // (preserves exact legacy object observation on all ordinary products and default callers).
+    if (
+      contract.owner === "INVENTORYITEM" &&
+      contract.destinationKey === "native_shipping_weight" &&
+      contract.isClonePolicyExceptionActive === true &&
+      isClonePolicyExceptionActive
+    ) {
+      const varCompleteness = inspectVariantSnapshotCompleteness(
+        baselineSnapshot,
+        contract.destinationKey
+      );
+
+      const makeShippingUnavailable = (presence, sigTag, varId = null, extraErr = null) =>
+        makeUnavailableObservation({
+          destinationKey: contract.destinationKey,
+          owner: contract.owner,
+          variantId: varId,
+          variantTargetStatus: varCompleteness.variantTargetStatus,
+          presence,
+          storedType: "native",
+          liveDefType: "native",
+          metafieldsCompleteState: completeness.metafieldsCompleteState,
+          defsCompleteState: completeness.defsCompleteState,
+          destinationDefError:
+            extraErr ||
+            (nt?.loadError ? String(nt.loadError) : completeness.destinationDefError),
+          signature: varId
+            ? `unavailable:${sigTag}:${productGid}::INVENTORYITEM::${varId}::${contract.destinationKey}`
+            : `unavailable:${sigTag}:${productGid}::INVENTORYITEM::${contract.destinationKey}`
+        });
+
+      if (!nt || typeof nt !== "object") {
+        return makeShippingUnavailable("native_baseline_unavailable", "native");
+      }
+      if (varCompleteness.variantTargetStatus === "variants_read_incomplete") {
+        return makeShippingUnavailable("unknown_incomplete_read", "variants_incomplete_read");
+      }
+      if (varCompleteness.variantTargetStatus === "zero_variants") {
+        return makeShippingUnavailable("zero_variants_hold", "zero_variants");
+      }
+      if (varCompleteness.variantTargetStatus === "multiple_variants_ambiguous") {
+        return makeShippingUnavailable("multiple_variants_hold", "multiple_variants");
+      }
+      if (
+        varCompleteness.variantTargetStatus !== "single_variant_verified" ||
+        !isExactProductVariantGid(varCompleteness.variantId)
+      ) {
+        return makeShippingUnavailable("invalid_variant_gid", "invalid_variant_gid");
+      }
+
+      const verifiedVariantId = varCompleteness.variantId;
+      const unverifiedNative = Array.isArray(nt.unverifiedFields) ? nt.unverifiedFields : [];
+      const variantEdges = Array.isArray(nt.variants?.edges) ? nt.variants.edges : [];
+      const singleVariantEdgeNode =
+        variantEdges.length === 1 && variantEdges[0]?.node?.id === verifiedVariantId
+          ? variantEdges[0].node
+          : null;
+
+      const isShippingReadIncomplete =
+        nt.isComplete !== true ||
+        Boolean(nt.loadError) ||
+        unverifiedNative.includes("variants") ||
+        unverifiedNative.includes("shippingWeight");
+
+      if (isShippingReadIncomplete) {
+        return makeShippingUnavailable(
+          "unknown_incomplete_read",
+          "shipping_incomplete_read",
+          verifiedVariantId
+        );
+      }
+
+      const rawWeightCandidate =
+        nt.shippingWeight !== undefined
+          ? nt.shippingWeight
+          : singleVariantEdgeNode?.inventoryItem?.measurement?.weight;
+
+      if (rawWeightCandidate === undefined || rawWeightCandidate === null) {
+        if (!singleVariantEdgeNode?.inventoryItem && nt.shippingWeight === undefined) {
+          return makeShippingUnavailable(
+            "unknown_incomplete_read",
+            "inventory_item_unverified",
+            verifiedVariantId,
+            `Single-variant inventoryItem measurement baseline was not loaded on "${contract.destinationKey}"; reload product data before editing.`
+          );
+        }
+        const emptyPresence = rawWeightCandidate === null ? "null" : "absent";
+        return Object.freeze({
+          destinationKey: contract.destinationKey,
+          owner: contract.owner,
+          variantId: verifiedVariantId,
+          variantTargetStatus: varCompleteness.variantTargetStatus,
+          evidenceAvailable: true,
+          positiveEvidenceObserved: false,
+          presence: emptyPresence,
+          rawValue: rawWeightCandidate,
+          shippingWeightUnit: null,
+          rawShippingWeightObject: null,
+          storedType: "native",
+          liveDefType: "native",
+          restrictedMetaobjectDefinitionId: null,
+          productCategoryCompleteState: completeness.productCategoryCompleteState,
+          productCategoryId: completeness.productCategoryId,
+          categoryEligibility: null,
+          metafieldsCompleteState: completeness.metafieldsCompleteState,
+          defsCompleteState: completeness.defsCompleteState,
+          destinationDefError: completeness.destinationDefError,
+          signature: `${productGid}::INVENTORYITEM::${verifiedVariantId}::${contract.destinationKey}::${emptyPresence}::OUNCES::`
+        });
+      }
+
+      const serializedWeight =
+        serializeVerifiedInventoryShippingWeightOunces(rawWeightCandidate);
+      if (!serializedWeight.valid) {
+        return makeShippingUnavailable(
+          serializedWeight.code === "unsupported_shipping_weight_unit"
+            ? "unsupported_shipping_weight_unit"
+            : "invalid_shipping_weight_baseline",
+          serializedWeight.code,
+          verifiedVariantId,
+          serializedWeight.error
+        );
+      }
+
+      return Object.freeze({
+        destinationKey: contract.destinationKey,
+        owner: contract.owner,
+        variantId: verifiedVariantId,
+        variantTargetStatus: varCompleteness.variantTargetStatus,
+        evidenceAvailable: true,
+        positiveEvidenceObserved: true,
+        presence: "present",
+        rawValue: serializedWeight.canonicalOuncesString,
+        shippingWeightUnit: "OUNCES",
+        rawShippingWeightObject: Object.freeze({
+          value: serializedWeight.numericValue,
+          unit: "OUNCES"
+        }),
+        storedType: "native",
+        liveDefType: "native",
+        restrictedMetaobjectDefinitionId: null,
+        productCategoryCompleteState: completeness.productCategoryCompleteState,
+        productCategoryId: completeness.productCategoryId,
+        categoryEligibility: null,
+        metafieldsCompleteState: completeness.metafieldsCompleteState,
+        defsCompleteState: completeness.defsCompleteState,
+        destinationDefError: completeness.destinationDefError,
+        signature: `${productGid}::INVENTORYITEM::${verifiedVariantId}::${contract.destinationKey}::present::OUNCES::${serializedWeight.canonicalOuncesString}`
+      });
+    }
+
+    // Clone-only deterministic canonical JSON array observation for MEDIAIMAGE native_image_alt
+    // (preserves exact legacy unavailable descriptor behavior on all ordinary products and default callers,
+    // and never fabricates empty collections when media reads are missing or partial).
+    if (
+      contract.owner === "MEDIAIMAGE" &&
+      contract.destinationKey === "native_image_alt" &&
+      contract.isClonePolicyExceptionActive === true &&
+      isClonePolicyExceptionActive
+    ) {
+      const mediaCollection =
+        inspectAndSerializeBaselineMediaAltCollection(baselineSnapshot);
+
+      if (!mediaCollection.complete) {
+        const incompletePresence =
+          mediaCollection.code === "native_targets_unavailable" ||
+          mediaCollection.code === "baseline_not_loaded"
+            ? "native_baseline_unavailable"
+            : "unknown_incomplete_read";
+        return makeUnavailableObservation({
+          destinationKey: contract.destinationKey,
+          owner: contract.owner,
+          presence: incompletePresence,
+          storedType: "native",
+          liveDefType: "native",
+          metafieldsCompleteState: completeness.metafieldsCompleteState,
+          defsCompleteState: completeness.defsCompleteState,
+          destinationDefError: mediaCollection.error || completeness.destinationDefError,
+          signature: `unavailable:media_incomplete:${productGid}::MEDIAIMAGE::${contract.destinationKey}::${mediaCollection.code}`,
+          extraFields: {
+            mediaReadCompleteState: "incomplete",
+            mediaCount: null,
+            isEmptyMediaCollection: false,
+            mediaImageGids: Object.freeze([]),
+            mediaAltEntries: Object.freeze([])
+          }
+        });
+      }
+
+      // Distinguish verified 0-photo empty collection (`presence: "absent"`, `rawValue: undefined`)
+      // from >=1 verified MediaImage nodes (`presence: "present"`, `rawValue: '[{"imageId":...,"altText":...}]'`,
+      // where individual blank alts remain exact `""` inside `altText`).
+      if (mediaCollection.isEmptyCollection) {
+        return Object.freeze({
+          destinationKey: contract.destinationKey,
+          owner: contract.owner,
+          variantId: null,
+          variantTargetStatus: null,
+          evidenceAvailable: true,
+          positiveEvidenceObserved: false,
+          presence: "absent",
+          rawValue: undefined,
+          mediaReadCompleteState: "complete",
+          mediaCount: 0,
+          isEmptyMediaCollection: true,
+          allMediaAltsBlank: true,
+          mediaImageGids: mediaCollection.mediaImageGids,
+          mediaAltEntries: mediaCollection.entries,
+          storedType: "native",
+          liveDefType: "native",
+          restrictedMetaobjectDefinitionId: null,
+          productCategoryCompleteState: completeness.productCategoryCompleteState,
+          productCategoryId: completeness.productCategoryId,
+          categoryEligibility: null,
+          metafieldsCompleteState: completeness.metafieldsCompleteState,
+          defsCompleteState: completeness.defsCompleteState,
+          destinationDefError: completeness.destinationDefError,
+          signature: `${productGid}::MEDIAIMAGE::${contract.destinationKey}::absent::count=0::[]`
+        });
+      }
+
+      return Object.freeze({
+        destinationKey: contract.destinationKey,
+        owner: contract.owner,
+        variantId: null,
+        variantTargetStatus: null,
+        evidenceAvailable: true,
+        positiveEvidenceObserved: true,
+        presence: "present",
+        rawValue: mediaCollection.serializedJson,
+        mediaReadCompleteState: "complete",
+        mediaCount: mediaCollection.mediaCount,
+        isEmptyMediaCollection: false,
+        allMediaAltsBlank: mediaCollection.allAltsBlank,
+        mediaImageGids: mediaCollection.mediaImageGids,
+        mediaAltEntries: mediaCollection.entries,
+        storedType: "native",
+        liveDefType: "native",
+        restrictedMetaobjectDefinitionId: null,
+        productCategoryCompleteState: completeness.productCategoryCompleteState,
+        productCategoryId: completeness.productCategoryId,
+        categoryEligibility: null,
+        metafieldsCompleteState: completeness.metafieldsCompleteState,
+        defsCompleteState: completeness.defsCompleteState,
+        destinationDefError: completeness.destinationDefError,
+        signature: `${productGid}::MEDIAIMAGE::${contract.destinationKey}::present::count=${mediaCollection.mediaCount}::${mediaCollection.serializedJson}`
+      });
+    }
+
     if (!nt || typeof nt !== "object") {
       return makeUnavailableObservation({
         destinationKey: contract.destinationKey,
@@ -1349,10 +1937,18 @@ export function evaluateDestinationTypeAndCompleteness({
     contract.owner === "PRODUCTVARIANT" &&
     contract.namespace === "native" &&
     contract.destinationKey === "native_price";
+  const isNativeShippingWeight =
+    contract.owner === "INVENTORYITEM" &&
+    contract.namespace === "native" &&
+    contract.destinationKey === "native_shipping_weight";
+  const isNativeImageAltCollection =
+    contract.owner === "MEDIAIMAGE" &&
+    contract.namespace === "native" &&
+    contract.destinationKey === "native_image_alt";
   const isShopifyReference = contract.owner === "PRODUCT" && contract.namespace === "shopify";
 
   if (!baselineObs.evidenceAvailable) {
-    if (isVariantMetafieldOwner || isNativeVariantPrice) {
+    if (isVariantMetafieldOwner || isNativeVariantPrice || isNativeShippingWeight) {
       if (baselineObs.presence === "multiple_variants_hold") {
         return {
           ready: false,
@@ -1360,7 +1956,7 @@ export function evaluateDestinationTypeAndCompleteness({
           verifiedActualType: null,
           observedShopifyType: null,
           typeEvidenceSource: null,
-          reason: `Product has multiple variants; "${contract.destinationKey}" is held read-only to prevent ambiguous variant targeting.`
+          reason: `Product has multiple variants; "${contract.destinationKey}" is held read-only to prevent ambiguous variant/inventory targeting.`
         };
       }
       if (baselineObs.presence === "zero_variants_hold") {
@@ -1370,7 +1966,7 @@ export function evaluateDestinationTypeAndCompleteness({
           verifiedActualType: null,
           observedShopifyType: null,
           typeEvidenceSource: null,
-          reason: `Product has zero variants; "${contract.destinationKey}" cannot target a ProductVariant.`
+          reason: `Product has zero variants; "${contract.destinationKey}" cannot target a variant or inventory item.`
         };
       }
       if (baselineObs.presence === "invalid_variant_gid") {
@@ -1383,16 +1979,47 @@ export function evaluateDestinationTypeAndCompleteness({
           reason: `Exact Shopify ProductVariant GID is required before authorizing writes on "${contract.destinationKey}".`
         };
       }
-      if (baselineObs.presence === "unknown_incomplete_read") {
+      if (isNativeShippingWeight && baselineObs.presence === "unsupported_shipping_weight_unit") {
         return {
           ready: false,
-          code: isNativeVariantPrice ? "incomplete_native_price_read" : "incomplete_variant_metafield_read",
+          code: "unsupported_shipping_weight_unit",
           verifiedActualType: null,
           observedShopifyType: null,
           typeEvidenceSource: null,
-          reason: isNativeVariantPrice
-            ? `Single-variant price baseline or variant enumeration is incomplete for "${contract.destinationKey}"; reload product data before editing.`
-            : `Variant metafield or variant enumeration completeness is "${baselineObs.metafieldsCompleteState}" for "${contract.destinationKey}"; cannot infer absence or authorize writes until variantMetafieldsReadComplete === true.`
+          reason:
+            baselineObs.destinationDefError ||
+            `Inventory shipping weight unit on "${contract.destinationKey}" is not "OUNCES"; unit conversion is forbidden.`
+        };
+      }
+      if (isNativeShippingWeight && baselineObs.presence === "invalid_shipping_weight_baseline") {
+        return {
+          ready: false,
+          code: "invalid_shipping_weight_baseline",
+          verifiedActualType: null,
+          observedShopifyType: null,
+          typeEvidenceSource: null,
+          reason:
+            baselineObs.destinationDefError ||
+            `Inventory shipping weight baseline on "${contract.destinationKey}" could not be verified as a canonical OUNCES decimal.`
+        };
+      }
+      if (baselineObs.presence === "unknown_incomplete_read") {
+        return {
+          ready: false,
+          code: isNativeShippingWeight
+            ? "incomplete_native_shipping_weight_read"
+            : isNativeVariantPrice
+              ? "incomplete_native_price_read"
+              : "incomplete_variant_metafield_read",
+          verifiedActualType: null,
+          observedShopifyType: null,
+          typeEvidenceSource: null,
+          reason: isNativeShippingWeight
+            ? baselineObs.destinationDefError ||
+              `Single-variant inventory shipping weight baseline is incomplete for "${contract.destinationKey}"; reload product data before editing.`
+            : isNativeVariantPrice
+              ? `Single-variant price baseline or variant enumeration is incomplete for "${contract.destinationKey}"; reload product data before editing.`
+              : `Variant metafield or variant enumeration completeness is "${baselineObs.metafieldsCompleteState}" for "${contract.destinationKey}"; cannot infer absence or authorize writes until variantMetafieldsReadComplete === true.`
         };
       }
       return {
@@ -1402,6 +2029,22 @@ export function evaluateDestinationTypeAndCompleteness({
         observedShopifyType: null,
         typeEvidenceSource: null,
         reason: `Loaded single-variant baseline evidence is required for "${contract.destinationKey}" (current state: ${baselineObs.presence}).`
+      };
+    }
+
+    if (isNativeImageAltCollection) {
+      return {
+        ready: false,
+        code:
+          baselineObs.presence === "unknown_incomplete_read"
+            ? "incomplete_media_alt_collection_read"
+            : "missing_media_baseline_evidence",
+        verifiedActualType: null,
+        observedShopifyType: null,
+        typeEvidenceSource: null,
+        reason:
+          baselineObs.destinationDefError ||
+          `Complete per-photo MediaImage baseline evidence is required for "${contract.destinationKey}" (current state: ${baselineObs.presence}).`
       };
     }
 
@@ -1418,7 +2061,7 @@ export function evaluateDestinationTypeAndCompleteness({
     };
   }
 
-  if (isVariantMetafieldOwner || isNativeVariantPrice) {
+  if (isVariantMetafieldOwner || isNativeVariantPrice || isNativeShippingWeight) {
     if (
       baselineObs.variantTargetStatus !== "single_variant_verified" ||
       !isExactProductVariantGid(baselineObs.variantId)
@@ -1447,6 +2090,82 @@ export function evaluateDestinationTypeAndCompleteness({
         observedShopifyType: null,
         typeEvidenceSource: null,
         reason: `Complete single-variant price baseline string is required before authorizing writes on "${contract.destinationKey}".`
+      };
+    }
+  }
+
+  if (isNativeShippingWeight) {
+    if (contract.isClonePolicyExceptionActive !== true) {
+      return {
+        ready: false,
+        code: "task_restricted_shipping_weight_hold",
+        verifiedActualType: null,
+        observedShopifyType: null,
+        typeEvidenceSource: null,
+        reason: `Destination "${contract.destinationKey}" is task-restricted read-only unless the Stage Test clone policy exception is explicitly active.`
+      };
+    }
+    if (
+      baselineObs.presence === "present" &&
+      (typeof baselineObs.rawValue !== "string" ||
+        !CANONICAL_DECIMAL_WEIGHT_REGEX.test(baselineObs.rawValue) ||
+        baselineObs.shippingWeightUnit !== "OUNCES")
+    ) {
+      return {
+        ready: false,
+        code: "invalid_shipping_weight_baseline",
+        verifiedActualType: null,
+        observedShopifyType: null,
+        typeEvidenceSource: null,
+        reason: `Single-variant shipping weight baseline on "${contract.destinationKey}" is not a verified canonical OUNCES decimal string.`
+      };
+    }
+  }
+
+  if (isNativeImageAltCollection) {
+    if (contract.isClonePolicyExceptionActive !== true) {
+      return {
+        ready: false,
+        code: "future_batch_media_alt_descriptor_hold",
+        verifiedActualType: null,
+        observedShopifyType: null,
+        typeEvidenceSource: null,
+        reason: `Destination "${contract.destinationKey}" is a read-only media alt descriptor unless the Stage Test clone policy exception is explicitly active.`
+      };
+    }
+    if (baselineObs.mediaReadCompleteState !== "complete") {
+      return {
+        ready: false,
+        code: "incomplete_media_alt_collection_read",
+        verifiedActualType: null,
+        observedShopifyType: null,
+        typeEvidenceSource: null,
+        reason: `Complete MediaImage collection baseline is required before authorizing writes on "${contract.destinationKey}".`
+      };
+    }
+    if (baselineObs.isEmptyMediaCollection === true || baselineObs.mediaCount === 0) {
+      return {
+        ready: false,
+        code: "empty_media_image_collection",
+        verifiedActualType: null,
+        observedShopifyType: "native",
+        typeEvidenceSource: null,
+        reason: `Product has 0 verified MediaImage nodes; "${contract.destinationKey}" cannot stage or write per-photo alt text.`
+      };
+    }
+    if (
+      baselineObs.presence !== "present" ||
+      typeof baselineObs.rawValue !== "string" ||
+      !Array.isArray(baselineObs.mediaImageGids) ||
+      baselineObs.mediaImageGids.length === 0
+    ) {
+      return {
+        ready: false,
+        code: "missing_media_baseline_evidence",
+        verifiedActualType: null,
+        observedShopifyType: null,
+        typeEvidenceSource: null,
+        reason: `Verified per-photo MediaImage GID list is missing for "${contract.destinationKey}".`
       };
     }
   }
@@ -1604,6 +2323,8 @@ export function evaluateDestinationTypeAndCompleteness({
   const reviewedExactContractType =
     !isVariantMetafieldOwner &&
     !isNativeVariantPrice &&
+    !isNativeShippingWeight &&
+    !isNativeImageAltCollection &&
     contract.owner === "PRODUCT" &&
     contract.namespace === "custom" &&
     contract.isWritableInBatch1 === true &&

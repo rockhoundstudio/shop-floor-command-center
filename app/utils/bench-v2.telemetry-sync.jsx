@@ -14,6 +14,12 @@ import React, { useState, useEffect, useRef, useCallback } from "react";
 import {
   BENCH_V2_CONTRACT_VERSION,
   BENCH_V2_CONNECTED_STANDARDIZED_DESTINATIONS,
+  BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID,
+  BENCH_V2_CLONE_POLICY_EXCEPTION_FLAG_FIELD,
+  BENCH_V2_CLONE_TEST_UNLOCKABLE_POLICY_DESTINATIONS,
+  buildContractPolicyContext,
+  resolveEffectiveFieldContract,
+  isDestinationWritableForContext,
   isManualMeasurementDestination,
   isManualOnlyNoAiDestination,
   isExactProductGid
@@ -169,6 +175,7 @@ export function resolveFieldRegistryAndApplicabilityMeta(contract) {
 
   const isParkedExcluded =
     !isProtectedAppData &&
+    contract.isClonePolicyExceptionActive !== true &&
     (registryRole === "EXCLUDED_INPUT" ||
       contract.batchStage === "PARKED_EXCLUDED_READ_ONLY" ||
       contract.writeCapability === "PARKED_EXCLUDED_NO_WRITE");
@@ -199,6 +206,39 @@ function buildClickCaptureIso(earliestAllowedIso) {
   const effectiveMs =
     Number.isFinite(earliestMs) && earliestMs > nowMs ? earliestMs : nowMs;
   return new Date(effectiveMs).toISOString();
+}
+
+function resolveTelemetryClonePolicyContext({
+  activeProductId,
+  rawPolicyContext = null,
+  rawAllowClonePolicyHeldFields = undefined
+}) {
+  if (
+    rawAllowClonePolicyHeldFields !== undefined &&
+    typeof rawAllowClonePolicyHeldFields !== "boolean"
+  ) {
+    return null;
+  }
+  if (rawPolicyContext !== null && rawPolicyContext !== undefined) {
+    if (typeof rawPolicyContext !== "object" || Array.isArray(rawPolicyContext)) {
+      return null;
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(
+        rawPolicyContext,
+        BENCH_V2_CLONE_POLICY_EXCEPTION_FLAG_FIELD
+      ) &&
+      rawPolicyContext[BENCH_V2_CLONE_POLICY_EXCEPTION_FLAG_FIELD] !== undefined &&
+      typeof rawPolicyContext[BENCH_V2_CLONE_POLICY_EXCEPTION_FLAG_FIELD] !== "boolean"
+    ) {
+      return null;
+    }
+  }
+  return buildContractPolicyContext(
+    activeProductId,
+    rawPolicyContext,
+    rawAllowClonePolicyHeldFields
+  );
 }
 
 export function useBenchV2LiveTelemetryPublisher({
@@ -235,7 +275,10 @@ export function useBenchV2LiveTelemetryPublisher({
   selectionError,
   loadError,
   clientPrevalidationBanner,
-  plainDrawerTitles
+  plainDrawerTitles,
+  // Optional clone-policy context props (safe backward-compatible defaults)
+  policyContext = null,
+  allowClonePolicyHeldFields = undefined
 }) {
   const isMountedRef = useRef(true);
   const benchSessionIdRef = useRef(benchSessionId);
@@ -531,6 +574,12 @@ export function useBenchV2LiveTelemetryPublisher({
       return;
     }
 
+    const effectivePolicyContext = resolveTelemetryClonePolicyContext({
+      activeProductId,
+      rawPolicyContext: policyContext,
+      rawAllowClonePolicyHeldFields: allowClonePolicyHeldFields
+    });
+
     const hasMatchedBaseline = Boolean(
       currentBaseline && currentBaseline.productId === activeProductId
     );
@@ -579,7 +628,7 @@ export function useBenchV2LiveTelemetryPublisher({
       for (let rIdx = 0; rIdx < drawer.evaluatedRows.length; rIdx += 1) {
         const row = drawer.evaluatedRows[rIdx];
         const {
-          contract,
+          contract: rawContract,
           baselineObservation: obs,
           typeAndCompleteness,
           referenceEvidence,
@@ -591,7 +640,7 @@ export function useBenchV2LiveTelemetryPublisher({
           proposalOrigin,
           heldAiAlternative,
           scanProposalMeta,
-          actionableScanMeta,
+          actionableScanMeta: rawActionableScanMetaFromRow,
           validation,
           isApproved,
           isKeepOriginal,
@@ -606,7 +655,25 @@ export function useBenchV2LiveTelemetryPublisher({
           isConfirmedCategoryIneligible
         } = row;
 
-        const destKey = contract.destinationKey;
+        const destKey = rawContract.destinationKey;
+        const contract =
+          resolveEffectiveFieldContract(destKey, effectivePolicyContext) ||
+          rawContract;
+        const isWritableInCtx = isDestinationWritableForContext(
+          contract,
+          effectivePolicyContext
+        );
+        const isClonePolicyExceptionRow = Boolean(
+          effectivePolicyContext &&
+            contract.isClonePolicyExceptionActive === true &&
+            isWritableInCtx &&
+            BENCH_V2_CLONE_TEST_UNLOCKABLE_POLICY_DESTINATIONS.has(destKey)
+        );
+        const isNativeShippingWeightRow =
+          contract.owner === "INVENTORYITEM" && destKey === "native_shipping_weight";
+        const isNativeImageAltCollectionRow =
+          contract.owner === "MEDIAIMAGE" && destKey === "native_image_alt";
+
         drawerFieldKeys.push(destKey);
 
         const regMeta = resolveFieldRegistryAndApplicabilityMeta(contract);
@@ -633,7 +700,9 @@ export function useBenchV2LiveTelemetryPublisher({
           activeSaveReportForCurrentProduct?.submittedDestinations?.includes(destKey)
         );
         const verifiedInLastRepair = Boolean(
-          activeSaveReportForCurrentProduct?.verifiedDestinations?.includes(destKey)
+          !hasSaveErrorOrConflict &&
+            activeSaveReportForCurrentProduct?.writesExecuted !== false &&
+            activeSaveReportForCurrentProduct?.verifiedDestinations?.includes(destKey)
         );
         const blockedInLastRepair =
           activeSaveReportForCurrentProduct?.blockedFields?.[destKey] || null;
@@ -652,8 +721,8 @@ export function useBenchV2LiveTelemetryPublisher({
               });
 
         const resolvedActionableScanMeta =
-          actionableScanMeta !== undefined
-            ? actionableScanMeta
+          rawActionableScanMetaFromRow !== undefined && !effectivePolicyContext
+            ? rawActionableScanMetaFromRow
             : evaluateActionableScanProposalMeta({
                 contract,
                 baselineObservation: obs,
@@ -667,7 +736,8 @@ export function useBenchV2LiveTelemetryPublisher({
                 heldAiAlternative,
                 isApproved,
                 isKeepOriginal,
-                hasSaveErrorOrConflict
+                hasSaveErrorOrConflict,
+                policyContext: effectivePolicyContext
               });
 
         const hasActionableUnresolvedScanCandidate = Boolean(
@@ -687,10 +757,10 @@ export function useBenchV2LiveTelemetryPublisher({
             obs.metafieldsCompleteState !== "complete" ||
             obs.defsCompleteState !== "complete" ||
             Boolean(obs.destinationDefError) ||
-            (contract.isWritableInBatch1 && typeAndCompleteness?.ready !== true)
+            (isWritableInCtx && typeAndCompleteness?.ready !== true)
         );
 
-        const hasContractOrOwnerHold = Boolean(!contract.isWritableInBatch1);
+        const hasContractOrOwnerHold = Boolean(!isWritableInCtx);
 
         let mappedFieldStatus = "Unchanged";
         if (!obs.evidenceAvailable) {
@@ -701,6 +771,11 @@ export function useBenchV2LiveTelemetryPublisher({
             obs.presence === "zero_variants_hold"
           ) {
             mappedFieldStatus = "Held (Variant Target)";
+          } else if (
+            obs.presence === "unsupported_shipping_weight_unit" ||
+            obs.presence === "invalid_shipping_weight_baseline"
+          ) {
+            mappedFieldStatus = "Blocked (Shipping Weight Baseline)";
           } else {
             mappedFieldStatus = "Baseline Not Loaded";
           }
@@ -721,7 +796,10 @@ export function useBenchV2LiveTelemetryPublisher({
         ) {
           mappedFieldStatus = "Approved, blocked";
         } else if (isExplicitlyApprovedValid && !hasActionableUnresolvedScanCandidate) {
-          mappedFieldStatus = "Approved, not saved";
+          mappedFieldStatus =
+            isNativeImageAltCollectionRow && isClonePolicyExceptionRow
+              ? "Approved (preflight only — media write blocked)"
+              : "Approved, not saved";
         } else if (hasProposalKey && (!validation?.valid || !fidelityCheck.faithful)) {
           mappedFieldStatus =
             validation?.code === "exceeds_max_length"
@@ -793,6 +871,21 @@ export function useBenchV2LiveTelemetryPublisher({
             reasonsList.push(resolvedActionableScanMeta.reason);
           }
         }
+        if (isClonePolicyExceptionRow) {
+          if (isNativeShippingWeightRow) {
+            const shipGapNote =
+              "Clone policy exception active on 15455045550331 (OUNCES baseline/validation/preflight), but single-variant native_shipping_weight write execution lacks a supported writer adapter.";
+            if (!reasonsList.includes(shipGapNote)) {
+              reasonsList.push(shipGapNote);
+            }
+          } else if (isNativeImageAltCollectionRow) {
+            const mediaGapNote =
+              "Clone policy exception active on 15455045550331 (collection draft/preflight only), but actual native_image_alt writes remain fail-closed because 5 MediaImage IDs are shared with Canyon Red and 4 other IDs have unverified server media isolation.";
+            if (!reasonsList.includes(mediaGapNote)) {
+              reasonsList.push(mediaGapNote);
+            }
+          }
+        }
 
         const saveConflictEntry =
           activeSaveReportForCurrentProduct?.conflicts?.[destKey] ||
@@ -826,6 +919,15 @@ export function useBenchV2LiveTelemetryPublisher({
           ...(obs.variantId ? { variantId: obs.variantId } : {}),
           ...(obs.variantTargetStatus
             ? { variantTargetStatus: obs.variantTargetStatus }
+            : {}),
+          ...(obs.shippingWeightUnit
+            ? { shippingWeightUnit: obs.shippingWeightUnit }
+            : {}),
+          ...(typeof obs.mediaCount === "number"
+            ? { mediaCount: obs.mediaCount }
+            : {}),
+          ...(Array.isArray(obs.mediaImageGids)
+            ? { mediaImageGids: obs.mediaImageGids }
             : {}),
           ...(obs.storedType ? { storedType: obs.storedType } : {}),
           ...(obs.liveDefType ? { liveDefType: obs.liveDefType } : {}),
@@ -905,7 +1007,7 @@ export function useBenchV2LiveTelemetryPublisher({
           contract.owner === "PRODUCTVARIANT" && contract.namespace !== "native";
         const isVariantHold =
           isVariantOwner &&
-          (!contract.isWritableInBatch1 || !obs.evidenceAvailable);
+          (!isWritableInCtx || !obs.evidenceAvailable);
         const isExplicitStorageHold =
           contract.writeCapability === "UNVERIFIED_CONTRACT_HOLD";
         const isChannelFlagHold =
@@ -934,6 +1036,22 @@ export function useBenchV2LiveTelemetryPublisher({
             : {}),
           ...(typeAndCompleteness?.verifiedActualType
             ? { verifiedActualType: typeAndCompleteness.verifiedActualType }
+            : {}),
+          ...(isClonePolicyExceptionRow
+            ? {
+                isClonePolicyExceptionActive: true,
+                clonePolicyExceptionProductId:
+                  BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID,
+                ...(isNativeShippingWeightRow
+                  ? { writerExecutionGap: "unsupported_single_variant_shipping_writer" }
+                  : {}),
+                ...(isNativeImageAltCollectionRow
+                  ? {
+                      mediaIsolationStatus: "unverified_server_isolation_write_held",
+                      actualMediaWritePermitted: false
+                    }
+                  : {})
+              }
             : {}),
           ...(isShopifyReference
             ? {
@@ -964,7 +1082,7 @@ export function useBenchV2LiveTelemetryPublisher({
           ...(hasContractOrOwnerHold ? { hasContractOrOwnerHold: true } : {}),
           ...(isExplicitStorageHold ? { hasExplicitStorageHold: true } : {}),
           ...(isVariantHold ? { isVariantMetafieldHold: true } : {}),
-          ...(!contract.isWritableInBatch1 ? { isPendingReadOnly: true } : {}),
+          ...(!isWritableInCtx ? { isPendingReadOnly: true } : {}),
           ...(isChannelFlagHold ? { isChannelFlagReadOnly: true } : {}),
           ...(reasonsList.length > 0 ? { reasons: reasonsList } : {})
         };
@@ -1018,6 +1136,7 @@ export function useBenchV2LiveTelemetryPublisher({
           Array.isArray(currentBaseline?.nativeTargets?.media?.edges)
         ) {
           const mediaComplete =
+            currentBaseline.mediaReadComplete !== false &&
             currentBaseline.nativeTargets?.isComplete === true &&
             !currentBaseline.nativeTargets?.loadError &&
             !(
@@ -1075,7 +1194,9 @@ export function useBenchV2LiveTelemetryPublisher({
               },
               statusAndHolds: {
                 fieldStatus: !mediaComplete ? "Incomplete Read" : "Unchanged",
-                connectionStatus: "Read-Only Descriptor (FUTURE_BATCH_3_DESCRIPTOR)",
+                connectionStatus: isClonePolicyExceptionRow
+                  ? "Clone Policy Exception — Per-Photo Write Held (Media Isolation Unverified)"
+                  : "Read-Only Descriptor (FUTURE_BATCH_3_DESCRIPTOR)",
                 applicability: "all_products",
                 writeCapability: contract.writeCapability,
                 batchStage: contract.batchStage,
@@ -1084,8 +1205,11 @@ export function useBenchV2LiveTelemetryPublisher({
                 ...(!mediaComplete ? { hasTechnicalBlock: true } : {}),
                 hasContractOrOwnerHold: true,
                 isPendingReadOnly: true,
+                actualMediaWritePermitted: false,
                 reasons: [
-                  "Per-image media alt writes are scheduled for Future Batch 3; read-only in Batch 1."
+                  isClonePolicyExceptionRow
+                    ? "Per-image media alt writes remain fail-closed until server-side clone/source media isolation is verified."
+                    : "Per-image media alt writes are scheduled for Future Batch 3; read-only in Batch 1."
                 ]
               }
             };
@@ -1269,6 +1393,26 @@ export function useBenchV2LiveTelemetryPublisher({
         : []
     };
 
+    const clonePolicyContextSnapshot = effectivePolicyContext
+      ? {
+          active: true,
+          productId: BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID,
+          allowClonePolicyHeldFields: true,
+          unlockedPolicyDestinations: Array.from(
+            BENCH_V2_CLONE_TEST_UNLOCKABLE_POLICY_DESTINATIONS
+          ),
+          actualMediaWritePermitted: false,
+          shippingWriterGap: "unsupported_single_variant_shipping_writer"
+        }
+      : {
+          active: false,
+          productId: null,
+          allowClonePolicyHeldFields: false,
+          unlockedPolicyDestinations: [],
+          actualMediaWritePermitted: false,
+          shippingWriterGap: null
+        };
+
     const snapshotBodyWithoutRevision = {
       schemaVersion: 1,
       stateKind: TELEMETRY_LIVE_BENCH_MODE,
@@ -1279,6 +1423,7 @@ export function useBenchV2LiveTelemetryPublisher({
       baselineState,
       baselineEventKind,
       productQueueStatus: null,
+      clonePolicyContext: clonePolicyContextSnapshot,
       dataAuthorityNote:
         "rawStoredBaseline reflects the last Shopify Admin GraphQL baseline read at baselineLoadedAt (not a fresh live Shopify query on snapshot read). workingState reflects unsaved browser drafts, exact approvals, and Keep Original decisions at clientStateChangedAt.",
       runIdentity: orderedEvents.runIdentity,
@@ -1384,6 +1529,7 @@ export function useBenchV2LiveTelemetryPublisher({
       benchSessionId: benchSessionIdRef.current,
       selectionState: "selected",
       productId: activeProductId,
+      clonePolicyContext: clonePolicyContextSnapshot,
       baselineLoadedAt,
       snapshotBodyWithoutRevision
     };
@@ -1447,6 +1593,8 @@ export function useBenchV2LiveTelemetryPublisher({
     loadError,
     clientPrevalidationBanner,
     plainDrawerTitles,
+    policyContext,
+    allowClonePolicyHeldFields,
     bumpSyncVersion
   ]);
 

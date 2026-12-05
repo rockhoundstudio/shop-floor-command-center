@@ -51,13 +51,28 @@ import {
   isManualMeasurementDestination,
   isManualOnlyNoAiDestination,
   BENCH_V2_DRAWER_GROUPS,
-  getFieldContractByDestination
+  getFieldContractByDestination,
+  BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID,
+  BENCH_V2_CLONE_POLICY_EXCEPTION_FLAG_FIELD,
+  BENCH_V2_PROTECTED_ONLY_DRAWER_IDS,
+  BENCH_V2_CLONE_TEST_UNLOCKABLE_POLICY_DESTINATION_LIST,
+  BENCH_V2_CLONE_TEST_UNLOCKABLE_POLICY_DESTINATIONS,
+  BENCH_V2_CLONE_POLICY_HELD_CUSTOM_TYPE_CONTRACTS,
+  isProtectedOnlyDrawerId,
+  isClonePolicyHeldUnlockableDestination,
+  isClonePolicyHeldExceptionContextActive,
+  isDrawerLockedInContext,
+  resolveEffectiveFieldContract,
+  isDestinationWritableForContext,
+  getEffectiveDrawerGroups
 } from "./bench-v2.registry.jsx";
 import {
   isExactProductGid,
   isExactProductVariantGid,
   isExactMetaobjectDefinitionGid,
   isExactMediaImageGid,
+  serializeVerifiedInventoryShippingWeightOunces,
+  inspectAndSerializeBaselineMediaAltCollection,
   inspectStoredReferenceListRawValue,
   inspectVerifiedReferenceEvidenceForDestination,
   formatBenchV2ValueDisplay,
@@ -110,10 +125,25 @@ export {
   isManualOnlyNoAiDestination,
   BENCH_V2_DRAWER_GROUPS,
   getFieldContractByDestination,
+  BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID,
+  BENCH_V2_CLONE_POLICY_EXCEPTION_FLAG_FIELD,
+  BENCH_V2_PROTECTED_ONLY_DRAWER_IDS,
+  BENCH_V2_CLONE_TEST_UNLOCKABLE_POLICY_DESTINATION_LIST,
+  BENCH_V2_CLONE_TEST_UNLOCKABLE_POLICY_DESTINATIONS,
+  BENCH_V2_CLONE_POLICY_HELD_CUSTOM_TYPE_CONTRACTS,
+  isProtectedOnlyDrawerId,
+  isClonePolicyHeldUnlockableDestination,
+  isClonePolicyHeldExceptionContextActive,
+  isDrawerLockedInContext,
+  resolveEffectiveFieldContract,
+  isDestinationWritableForContext,
+  getEffectiveDrawerGroups,
   isExactProductGid,
   isExactProductVariantGid,
   isExactMetaobjectDefinitionGid,
   isExactMediaImageGid,
+  serializeVerifiedInventoryShippingWeightOunces,
+  inspectAndSerializeBaselineMediaAltCollection,
   inspectStoredReferenceListRawValue,
   inspectVerifiedReferenceEvidenceForDestination,
   formatBenchV2ValueDisplay,
@@ -132,12 +162,385 @@ const CANONICAL_DECIMAL_NUMBER_REGEX = /^(?:0|[1-9]\d*)(?:\.\d+)?$/;
 const CANONICAL_USD_TWO_DECIMAL_MONEY_REGEX = /^(?:0|[1-9]\d*)\.\d{2}$/;
 const STORED_SHOPIFY_MONEY_DECIMAL_REGEX = /^(?:0|[1-9]\d*)(?:\.\d{1,2})?$/;
 const PLAIN_TEXT_UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const NATIVE_IMAGE_ALT_MAX_LENGTH = 512;
 
 const isBlankOrWhitespaceOnly = (str) =>
   typeof str !== "string" || str.trim() === "";
 
 const isConfirmedBlankBaselinePresence = (presence) =>
   presence === "absent" || presence === "null" || presence === "empty_string";
+
+/**
+- Fail-closed policy/observation context builder bound to an explicit `productId`.
+- - Returns `{ productId, allowClonePolicyHeldFields: true }` ONLY when:
+-     1. `productId === BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID` (exact untrimmed GID), AND
+-     2. either `allowClonePolicyHeldFields === true` OR `rawContext` is a plain object
+-        with `allowClonePolicyHeldFields === true` and no conflicting `rawContext.productId`.
+- - Returns `null` for all ordinary products, omitted contexts, truthy non-booleans,
+-   or mismatched `rawContext.productId` values so base contracts and observations
+-   remain 100% unchanged.
+ */
+export function buildContractPolicyContext(
+  productId,
+  rawContext = null,
+  allowClonePolicyHeldFields = undefined
+) {
+  if (
+    typeof productId !== "string" ||
+    productId !== BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID
+  ) {
+    return null;
+  }
+
+  let explicitAllow = false;
+  if (allowClonePolicyHeldFields !== undefined) {
+    if (allowClonePolicyHeldFields !== true) {
+      return null;
+    }
+    explicitAllow = true;
+  }
+
+  if (rawContext !== null && rawContext !== undefined) {
+    if (typeof rawContext !== "object" || Array.isArray(rawContext)) {
+      return null;
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(rawContext, "productId") &&
+      rawContext.productId !== undefined &&
+      rawContext.productId !== null &&
+      rawContext.productId !== productId
+    ) {
+      return null;
+    }
+    if (allowClonePolicyHeldFields === undefined) {
+      if (rawContext.allowClonePolicyHeldFields !== true) {
+        return null;
+      }
+      explicitAllow = true;
+    } else if (
+      Object.prototype.hasOwnProperty.call(rawContext, "allowClonePolicyHeldFields") &&
+      rawContext.allowClonePolicyHeldFields !== true
+    ) {
+      return null;
+    }
+  }
+
+  if (!explicitAllow) {
+    return null;
+  }
+
+  const candidateCtx = Object.freeze({
+    productId,
+    allowClonePolicyHeldFields: true
+  });
+
+  return isClonePolicyHeldExceptionContextActive(candidateCtx) ? candidateCtx : null;
+}
+
+function isEffectiveContractWritableInContext(contract, effectivePolicyContext = null) {
+  if (!contract || contract.isWritableInBatch1 !== true) {
+    return false;
+  }
+  if (BENCH_V2_BATCH_1_WRITABLE_DESTINATIONS.has(contract.destinationKey)) {
+    return true;
+  }
+  return Boolean(
+    effectivePolicyContext &&
+      isClonePolicyHeldExceptionContextActive(effectivePolicyContext) &&
+      contract.isClonePolicyExceptionActive === true &&
+      BENCH_V2_CLONE_TEST_UNLOCKABLE_POLICY_DESTINATIONS.has(contract.destinationKey)
+  );
+}
+
+function requiresSingleVariantTargetBinding(contract) {
+  if (!contract) return false;
+  return (
+    contract.owner === "PRODUCTVARIANT" ||
+    (contract.owner === "INVENTORYITEM" &&
+      contract.destinationKey === "native_shipping_weight")
+  );
+}
+
+/**
+- Deterministic validator & canonicalizer for `native_image_alt` (`MEDIAIMAGE` collection JSON)
+- proposals against a verified `baselineObs` from `buildBaselineObservation(..., "native_image_alt", ctx)`.
+ *
+- Rules:
+- - Proposal MUST be a canonical JSON array string (`JSON.stringify(normalizedEntries) === exactValue`).
+- - Every item MUST be a plain object with ONLY `imageId` and `altText` keys in exact `[{ imageId, altText }, ...]` shape.
+- - `imageId` MUST be an exact `gid://shopify/MediaImage/<digits>` belonging to `baselineObs.mediaImageGids`
+-   for this exact product, with no duplicates and no unknown/foreign MediaImage GIDs.
+- - `altText` MUST be a non-empty, untrimmed-faithful string (`altText.trim() !== ""`,
+-   `altText.trim() === altText`, no leading `'⚠️'` prefix, `altText.length <= 512`) so
+-   silent clearing, alteration, or writer truncation/rejection never occurs.
+- - Unchanged comparison checks exact per-photo `altText` equality against `baselineObs.mediaAltEntries`
+-   for every submitted `imageId`.
+ */
+export function inspectAndValidateProposedMediaAltCollectionJson(exactValue, baselineObs) {
+  if (typeof exactValue !== "string" || isBlankOrWhitespaceOnly(exactValue)) {
+    return {
+      valid: false,
+      code: "blank_clear_forbidden",
+      normalizedValue: null,
+      entries: Object.freeze([]),
+      isUnchangedFromStored: false,
+      reason:
+        'Blank or whitespace-only proposals are rejected for "native_image_alt" (silent clearing/deletion is forbidden).'
+    };
+  }
+
+  if (
+    !baselineObs ||
+    baselineObs.evidenceAvailable !== true ||
+    baselineObs.mediaReadCompleteState !== "complete"
+  ) {
+    return {
+      valid: false,
+      code: "incomplete_media_alt_collection_read",
+      normalizedValue: null,
+      entries: Object.freeze([]),
+      isUnchangedFromStored: false,
+      reason:
+        'Complete per-photo MediaImage baseline evidence is required before validating "native_image_alt".'
+    };
+  }
+
+  if (
+    baselineObs.isEmptyMediaCollection === true ||
+    baselineObs.mediaCount === 0 ||
+    !Array.isArray(baselineObs.mediaAltEntries) ||
+    baselineObs.mediaAltEntries.length === 0
+  ) {
+    return {
+      valid: false,
+      code: "empty_media_image_collection",
+      normalizedValue: null,
+      entries: Object.freeze([]),
+      isUnchangedFromStored: false,
+      reason:
+        'Product has 0 verified MediaImage nodes; "native_image_alt" cannot stage or write per-photo alt text.'
+    };
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(exactValue);
+  } catch {
+    return {
+      valid: false,
+      code: "invalid_media_alt_collection_json",
+      normalizedValue: null,
+      entries: Object.freeze([]),
+      isUnchangedFromStored: false,
+      reason:
+        'Destination "native_image_alt" requires a canonical JSON array of { "imageId": "gid://shopify/MediaImage/<id>", "altText": "..." } objects.'
+    };
+  }
+
+  if (!Array.isArray(parsed) || parsed.length === 0) {
+    return {
+      valid: false,
+      code: "empty_or_non_array_media_alt_collection",
+      normalizedValue: null,
+      entries: Object.freeze([]),
+      isUnchangedFromStored: false,
+      reason:
+        'Destination "native_image_alt" requires a non-empty JSON array of verified MediaImage alt entries.'
+    };
+  }
+
+  const baselineByImageId = new Map();
+  for (let i = 0; i < baselineObs.mediaAltEntries.length; i += 1) {
+    const bEntry = baselineObs.mediaAltEntries[i];
+    if (bEntry && isExactMediaImageGid(bEntry.imageId)) {
+      baselineByImageId.set(
+        bEntry.imageId,
+        typeof bEntry.altText === "string" ? bEntry.altText : ""
+      );
+    }
+  }
+
+  if (parsed.length > baselineByImageId.size) {
+    return {
+      valid: false,
+      code: "media_alt_entry_count_exceeds_baseline",
+      normalizedValue: null,
+      entries: Object.freeze([]),
+      isUnchangedFromStored: false,
+      reason: `Proposal for "native_image_alt" contains ${parsed.length} entries, exceeding the ${baselineByImageId.size} verified MediaImage node(s) on this product.`
+    };
+  }
+
+  const seenImageIds = new Set();
+  const normalizedEntries = [];
+  let allEntriesMatchBaseline = true;
+
+  for (let i = 0; i < parsed.length; i += 1) {
+    const item = parsed[i];
+    if (!isPlainRecordObject(item)) {
+      return {
+        valid: false,
+        code: "invalid_media_alt_entry_object",
+        normalizedValue: null,
+        entries: Object.freeze([]),
+        isUnchangedFromStored: false,
+        reason: `Entry [${i}] in "native_image_alt" must be a plain JSON object with "imageId" and "altText".`
+      };
+    }
+
+    const itemKeys = Object.keys(item);
+    if (
+      itemKeys.length !== 2 ||
+      !Object.prototype.hasOwnProperty.call(item, "imageId") ||
+      !Object.prototype.hasOwnProperty.call(item, "altText")
+    ) {
+      return {
+        valid: false,
+        code: "unexpected_media_alt_entry_keys",
+        normalizedValue: null,
+        entries: Object.freeze([]),
+        isUnchangedFromStored: false,
+        reason: `Entry [${i}] in "native_image_alt" must contain only exact keys "imageId" and "altText".`
+      };
+    }
+
+    const rawImageId = item.imageId;
+    if (
+      typeof rawImageId !== "string" ||
+      rawImageId.trim() !== rawImageId ||
+      !isExactMediaImageGid(rawImageId)
+    ) {
+      return {
+        valid: false,
+        code: "invalid_media_image_gid_element",
+        normalizedValue: null,
+        entries: Object.freeze([]),
+        isUnchangedFromStored: false,
+        reason: `Entry [${i}] in "native_image_alt" has invalid MediaImage GID "${String(rawImageId ?? "")}".`
+      };
+    }
+
+    if (seenImageIds.has(rawImageId)) {
+      return {
+        valid: false,
+        code: "duplicate_media_image_gid_element",
+        normalizedValue: null,
+        entries: Object.freeze([]),
+        isUnchangedFromStored: false,
+        reason: `Duplicate MediaImage GID "${rawImageId}" in proposal for "native_image_alt".`
+      };
+    }
+
+    if (!baselineByImageId.has(rawImageId)) {
+      return {
+        valid: false,
+        code: "unowned_or_unknown_media_image_gid",
+        normalizedValue: null,
+        entries: Object.freeze([]),
+        isUnchangedFromStored: false,
+        reason: `MediaImage "${rawImageId}" is not a verified MediaImage node on this product baseline.`
+      };
+    }
+
+    const rawAltText = item.altText;
+    if (typeof rawAltText !== "string") {
+      return {
+        valid: false,
+        code: "non_string_media_alt_text",
+        normalizedValue: null,
+        entries: Object.freeze([]),
+        isUnchangedFromStored: false,
+        reason: `altText for MediaImage "${rawImageId}" in "native_image_alt" must be a string (no implicit coercion).`
+      };
+    }
+
+    if (isBlankOrWhitespaceOnly(rawAltText)) {
+      return {
+        valid: false,
+        code: "blank_media_alt_clear_forbidden",
+        normalizedValue: null,
+        entries: Object.freeze([]),
+        isUnchangedFromStored: false,
+        reason: `Blank or whitespace-only altText is forbidden for MediaImage "${rawImageId}" in "native_image_alt" (silent clearing is forbidden; omit unchanged blank photos or provide non-empty alt text).`
+      };
+    }
+
+    if (rawAltText.trim() !== rawAltText) {
+      return {
+        valid: false,
+        code: "untrimmed_media_alt_text",
+        normalizedValue: null,
+        entries: Object.freeze([]),
+        isUnchangedFromStored: false,
+        reason: `altText for MediaImage "${rawImageId}" contains leading or trailing whitespace that existing writer staging trims on save. Remove leading/trailing whitespace before approving.`
+      };
+    }
+
+    if (/^⚠️\s*/.test(rawAltText)) {
+      return {
+        valid: false,
+        code: "warning_prefix_media_alt_text",
+        normalizedValue: null,
+        entries: Object.freeze([]),
+        isUnchangedFromStored: false,
+        reason: `altText for MediaImage "${rawImageId}" starts with a '⚠️' prefix. Remove the prefix before approving.`
+      };
+    }
+
+    if (rawAltText.length > NATIVE_IMAGE_ALT_MAX_LENGTH) {
+      return {
+        valid: false,
+        code: "exceeds_max_length",
+        normalizedValue: null,
+        entries: Object.freeze([]),
+        isUnchangedFromStored: false,
+        reason: `altText for MediaImage "${rawImageId}" (${rawAltText.length} chars) exceeds the ${NATIVE_IMAGE_ALT_MAX_LENGTH}-character limit.`
+      };
+    }
+
+    const storedAltForImage = baselineByImageId.get(rawImageId);
+    if (storedAltForImage !== rawAltText) {
+      allEntriesMatchBaseline = false;
+    }
+
+    seenImageIds.add(rawImageId);
+    normalizedEntries.push(
+      Object.freeze({
+        imageId: rawImageId,
+        altText: rawAltText
+      })
+    );
+  }
+
+  const canonicalSerialized = JSON.stringify(normalizedEntries);
+  if (canonicalSerialized !== exactValue) {
+    return {
+      valid: false,
+      code: "non_canonical_media_alt_json_serialization",
+      normalizedValue: null,
+      entries: Object.freeze([]),
+      isUnchangedFromStored: false,
+      reason: `Proposal for "native_image_alt" must use canonical JSON serialization ${canonicalSerialized} so your exact approved value matches writer staging without alteration.`
+    };
+  }
+
+  const isExactFullUnchanged =
+    allEntriesMatchBaseline &&
+    (typeof baselineObs.rawValue === "string" && baselineObs.rawValue === exactValue
+      ? true
+      : true);
+
+  return {
+    valid: true,
+    code: isExactFullUnchanged ? "unchanged_from_baseline" : "valid_change",
+    normalizedValue: exactValue,
+    entries: Object.freeze(normalizedEntries),
+    isUnchangedFromStored: isExactFullUnchanged,
+    reason: isExactFullUnchanged
+      ? "Every submitted MediaImage altText entry matches the current stored baseline."
+      : `Valid clone-scoped MediaImage alt collection proposal (${normalizedEntries.length} photo${normalizedEntries.length === 1 ? "" : "s"}).`
+  };
+}
 
 export function getProposalValueString(rawEntry) {
   return rawEntry && typeof rawEntry === "object" && typeof rawEntry.value === "string"
@@ -174,20 +577,20 @@ export function hasExplicitReferenceReplacementFlag(rawEntry, destinationKey, ex
 }
 
 /**
- * Pure live-state support & hardware-basis signature evaluator restricted to
- * AI-derived known-studio-stock `"18"` proposals on PRODUCT `custom.chain_cord_length_in`.
+- Pure live-state support & hardware-basis signature evaluator restricted to
+- AI-derived known-studio-stock `"18"` proposals on PRODUCT `custom.chain_cord_length_in`.
  *
- * - Complete no-op for Manual proposals (`origin !== "AI"`): returns
- *   `{ isAiHardwareDerived: false, supported: true, effectiveHardwareSignature: null, reason: null }`.
- * - Never calls `validateBatch1ProposedValue`, `createExactValueApprovalRecord`,
- *   `isExactValueApprovalValid`, or `evaluateBenchV2FieldRow` (zero recursion).
- * - Requires complete known-blank baseline evidence on `custom.chain_cord_length_in`
- *   (`evidenceAvailable === true` and `presence` in `{"absent", "null", "empty_string"}`);
- *   unknown/incomplete reads are NOT treated as blank, and a populated saved length
- *   is strictly preserved.
- * - Requires explicit `proposedMapForProduct` context to verify active sibling
- *   `custom.chain_material` support; missing sibling context is never silently
- *   treated as verified support for an AI-derived length proposal or approval.
+- - Complete no-op for Manual proposals (`origin !== "AI"`): returns
+-   `{ isAiHardwareDerived: false, supported: true, effectiveHardwareSignature: null, reason: null }`.
+- - Never calls `validateBatch1ProposedValue`, `createExactValueApprovalRecord`,
+-   `isExactValueApprovalValid`, or `evaluateBenchV2FieldRow` (zero recursion).
+- - Requires complete known-blank baseline evidence on `custom.chain_cord_length_in`
+-   (`evidenceAvailable === true` and `presence` in `{"absent", "null", "empty_string"}`);
+-   unknown/incomplete reads are NOT treated as blank, and a populated saved length
+-   is strictly preserved.
+- - Requires explicit `proposedMapForProduct` context to verify active sibling
+-   `custom.chain_material` support; missing sibling context is never silently
+-   treated as verified support for an AI-derived length proposal or approval.
  */
 export function evaluateAiHardwareLengthSupport({
   productId,
@@ -515,10 +918,10 @@ export function checkExistingWriterStringFidelity(exactProposedValue) {
 }
 
 /**
- * Pure shape rejection check for `single_line_text_field` proposals.
- * Rejects non-strings, empty/whitespace strings, `[object Object]`, GIDs,
- * `shopify://metaobject`, `metaobject:`/`metaobject/`, UUIDs, and strings
- * enclosed in `[...]` or `{...}`.
+- Pure shape rejection check for `single_line_text_field` proposals.
+- Rejects non-strings, empty/whitespace strings, `[object Object]`, GIDs,
+- `shopify://metaobject`, `metaobject:`/`metaobject/`, UUIDs, and strings
+- enclosed in `[...]` or `{...}`.
  */
 export function isPlainTextProposalRejectedForContract(rawVal, normalizedStr) {
   if (typeof rawVal !== "string") return true;
@@ -536,8 +939,8 @@ export function isPlainTextProposalRejectedForContract(rawVal, normalizedStr) {
 }
 
 /**
- * Evaluates explicit live definition validations on a plain-text proposal
- * (such as choices, max, min, regex) when present on the live definition.
+- Evaluates explicit live definition validations on a plain-text proposal
+- (such as choices, max, min, regex) when present on the live definition.
  */
 export function validateAgainstLiveTextDefinitionValidations(liveDef, exactValue, destinationKey) {
   if (!liveDef || !Array.isArray(liveDef.validations) || liveDef.validations.length === 0) {
@@ -597,39 +1000,28 @@ export function validateAgainstLiveTextDefinitionValidations(liveDef, exactValue
 }
 
 /**
- * Pure server-evidence evaluator for Bench V2 opt-in (`isBenchV2OptIn === true`)
- * PRODUCT `custom.*` metafield writes in `executeRepairPlan`.
+- Pure server-evidence evaluator for Bench V2 opt-in (`isBenchV2OptIn === true`)
+- PRODUCT `custom.*` metafield writes in `executeRepairPlan`.
  *
- * Scope & Non-Fallthrough Semantics:
- * - Parses `fullKey` using the existing API namespace/key splitting rule:
- *   if `fullKey` contains `.`, `ns = parts[0]` and `key = parts.slice(1).join(".")`;
- *   otherwise `ns = "custom"` and `key = fullKey`.
- *   `canonicalDestinationKey = "${ns}.${key}"`.
- * - Returns `{ handled: false }` ONLY when `ns === "shopify"` (so the API's
- *   existing standardized-reference path handles `shopify.*`).
- *   Note: caller must already have routed native fields (`shopify_title`,
- *   `native_*`, `price`) and `BENCH_V2_CONNECTED_VARIANT_DESTINATIONS` before
- *   invoking this helper.
- * - For ANY other entry in `isBenchV2OptIn` mode (`ns === "custom"`, or a non-custom
- *   namespace where `custom.${key}` is a custom contract or unknown), returns
- *   `{ handled: true, outcome, ... }` so a rejected Bench V2 custom destination
- *   NEVER falls through to legacy `ALLOWED_TAB3_KEYS` or `RETIRED_KEYS`.
- *
- * Exact Return Shape when `handled === true`:
- * - `outcome`:
- *     * `"unsupported"` -> caller pushes `fullKey` to `unsupportedKeys`
- *     * `"unchanged"`   -> caller pushes `fullKey` to `unchanged`
- *     * `"skipped"`     -> caller pushes `fullKey` to `skippedKeys`
- *     * `"blocked"`     -> caller sets `blockedFields[fullKey] = reason`
- *     * `"stage_write"` -> caller stages `{ ownerId: productGid, ownerType: "PRODUCT", namespace: "custom", key, type: resolvedType, value: resolvedValue }`
- * - `ns`: parsed namespace string
- * - `key`: parsed key string
- * - `canonicalDestinationKey`: `"${ns}.${key}"`
- * - `contract`: matched Bench V2 contract object or `null`
- * - `resolvedType`: verified Shopify metafield type string (when `outcome === "stage_write"`) or `null`
- * - `resolvedValue`: exact verified string value to write (when `outcome === "stage_write"`) or `null`
- * - `currentVal`: current stored value (`string | null`)
- * - `reason`: human-readable block/diagnostic reason string or `null`
+- Scope & Non-Fallthrough Semantics:
+- - Parses `fullKey` using the existing API namespace/key splitting rule:
+-   if `fullKey` contains `.`, `ns = parts[0]` and `key = parts.slice(1).join(".")`;
+-   otherwise `ns = "custom"` and `key = fullKey`.
+-   `canonicalDestinationKey = "${ns}.${key}"`.
+- - Returns `{ handled: false }` ONLY when `ns === "shopify"` (so the API's
+-   existing standardized-reference path handles `shopify.*`).
+-   Note: caller must already have routed native fields (`shopify_title`,
+-   `native_*`, `price`) and `BENCH_V2_CONNECTED_VARIANT_DESTINATIONS` before
+-   invoking this helper.
+- - For ANY other entry in `isBenchV2OptIn` mode (`ns === "custom"`, or a non-custom
+-   namespace where `custom.${key}` is a custom contract or unknown), returns
+-   `{ handled: true, outcome, ... }` so a rejected Bench V2 custom destination
+-   NEVER falls through to legacy `ALLOWED_TAB3_KEYS` or `RETIRED_KEYS`.
+- - Clone-only policy exception: ONLY when `productId === "gid://shopify/Product/15455045550331"`
+-   AND `allowClonePolicyHeldFields === true` (or `policyContext` passing both) are verified,
+-   resolves the 8 allowlisted `custom.*` policy-held fields via `resolveEffectiveFieldContract`
+-   and `BENCH_V2_CLONE_POLICY_HELD_CUSTOM_TYPE_CONTRACTS`. Protected app fields, `google.*`,
+-   and `mm-google-shopping.custom_product` are never unlocked.
  */
 export function evaluateBenchV2OptInCustomProductWrite({
   fullKey,
@@ -641,7 +1033,10 @@ export function evaluateBenchV2OptInCustomProductWrite({
   currentMetafieldsTypes,
   defs,
   defConstraintErrorsByDestination,
-  evaluateCategoryEligibility
+  evaluateCategoryEligibility,
+  productId = null,
+  policyContext = null,
+  allowClonePolicyHeldFields = undefined
 }) {
   const safeFullKey = typeof fullKey === "string" ? fullKey : String(fullKey ?? "");
   let ns = "custom";
@@ -670,7 +1065,8 @@ export function evaluateBenchV2OptInCustomProductWrite({
     };
   }
 
-  // Reject any non-custom namespace submission (e.g. wrong namespace for a custom key or construction)
+  // Reject any non-custom namespace submission (e.g. mm-google-shopping.custom_product,
+  // app--3890849--eligibility.*, judgeme.*, google.*, or wrong namespace for construction)
   // without falling through to legacy allowlists.
   if (ns !== "custom") {
     return {
@@ -730,22 +1126,35 @@ export function evaluateBenchV2OptInCustomProductWrite({
     };
   }
 
-  const contract = getFieldContractByDestination(canonicalDestinationKey);
+  const resolvedProductIdForContext =
+    typeof productId === "string" && productId.trim() !== ""
+      ? productId
+      : policyContext &&
+          typeof policyContext === "object" &&
+          !Array.isArray(policyContext) &&
+          typeof policyContext.productId === "string"
+        ? policyContext.productId
+        : null;
 
-  // Authoritative contract & writable-set membership check:
-  // Must exist in BENCH_V2_CONTRACTS_BY_DESTINATION, belong to owner "PRODUCT"
-  // and namespace "custom", have isWritableInBatch1 === true, and be in
-  // BENCH_V2_BATCH_1_WRITABLE_DESTINATIONS.
-  // Any unknown, parked, protected, compatibility, task-restricted, or held
-  // custom.* destination is rejected here and never falls through to ALLOWED_TAB3_KEYS.
-  if (
-    !contract ||
-    contract.owner !== "PRODUCT" ||
-    contract.namespace !== "custom" ||
-    contract.destinationKey !== canonicalDestinationKey ||
-    contract.isWritableInBatch1 !== true ||
-    !BENCH_V2_BATCH_1_WRITABLE_DESTINATIONS.has(canonicalDestinationKey)
-  ) {
+  const effectivePolicyContext = buildContractPolicyContext(
+    resolvedProductIdForContext,
+    policyContext,
+    allowClonePolicyHeldFields
+  );
+
+  const contract = effectivePolicyContext
+    ? resolveEffectiveFieldContract(canonicalDestinationKey, effectivePolicyContext)
+    : getFieldContractByDestination(canonicalDestinationKey);
+
+  const isEligibleWritableCustomContract = Boolean(
+    contract &&
+      contract.owner === "PRODUCT" &&
+      contract.namespace === "custom" &&
+      contract.destinationKey === canonicalDestinationKey &&
+      isEffectiveContractWritableInContext(contract, effectivePolicyContext)
+  );
+
+  if (!isEligibleWritableCustomContract) {
     return {
       handled: true,
       outcome: "unsupported",
@@ -849,12 +1258,25 @@ export function evaluateBenchV2OptInCustomProductWrite({
       ? contract.allowedTypes
       : [contract.expectedType];
 
-  const rawReviewedContractType = Object.prototype.hasOwnProperty.call(
+  const rawReviewedBaseContractType = Object.prototype.hasOwnProperty.call(
     REVIEWED_EXACT_DESTINATION_TYPE_CONTRACTS,
     canonicalDestinationKey
   )
     ? REVIEWED_EXACT_DESTINATION_TYPE_CONTRACTS[canonicalDestinationKey]
     : null;
+
+  const rawReviewedCloneExceptionType =
+    effectivePolicyContext &&
+    contract.isClonePolicyExceptionActive === true &&
+    Object.prototype.hasOwnProperty.call(
+      BENCH_V2_CLONE_POLICY_HELD_CUSTOM_TYPE_CONTRACTS,
+      canonicalDestinationKey
+    )
+      ? BENCH_V2_CLONE_POLICY_HELD_CUSTOM_TYPE_CONTRACTS[canonicalDestinationKey]
+      : null;
+
+  const rawReviewedContractType =
+    rawReviewedBaseContractType || rawReviewedCloneExceptionType || null;
 
   const reviewedContractType =
     contract.reviewedExactContractType &&
@@ -1245,7 +1667,9 @@ export function validateBatch1ProposedValue({
   destinationKey,
   proposedValue,
   baselineSnapshot,
-  allowExplicitReferenceListReplacement = false
+  allowExplicitReferenceListReplacement = false,
+  policyContext = null,
+  allowClonePolicyHeldFields = undefined
 }) {
   if (!isExactProductGid(productId)) {
     return { valid: false, code: "invalid_product_gid", reason: "Exact Shopify Product GID is required." };
@@ -1270,7 +1694,16 @@ export function validateBatch1ProposedValue({
     };
   }
 
-  const contract = getFieldContractByDestination(destinationKey);
+  const effectivePolicyContext = buildContractPolicyContext(
+    productId,
+    policyContext,
+    allowClonePolicyHeldFields
+  );
+
+  const contract = effectivePolicyContext
+    ? resolveEffectiveFieldContract(destinationKey, effectivePolicyContext)
+    : getFieldContractByDestination(destinationKey);
+
   if (!contract) {
     return { valid: false, code: "unknown_destination", reason: `Destination "${destinationKey}" is not in the Bench V2 contract.` };
   }
@@ -1286,7 +1719,7 @@ export function validateBatch1ProposedValue({
     };
   }
 
-  if (!contract.isWritableInBatch1 || !BENCH_V2_BATCH_1_WRITABLE_DESTINATIONS.has(contract.destinationKey)) {
+  if (!isEffectiveContractWritableInContext(contract, effectivePolicyContext)) {
     return {
       valid: false,
       code: "not_writable_in_batch_1",
@@ -1294,7 +1727,11 @@ export function validateBatch1ProposedValue({
     };
   }
 
-  const baselineObs = buildBaselineObservation(baselineSnapshot, contract.destinationKey);
+  const baselineObs = buildBaselineObservation(
+    baselineSnapshot,
+    contract.destinationKey,
+    effectivePolicyContext
+  );
   const typeAndCompleteness = evaluateDestinationTypeAndCompleteness({
     contract,
     baselineObs
@@ -1673,6 +2110,121 @@ export function validateBatch1ProposedValue({
       };
     }
 
+    // Clone-only INVENTORYITEM native_shipping_weight (canonical OUNCES decimal string)
+    if (
+      contract.owner === "INVENTORYITEM" &&
+      contract.namespace === "native" &&
+      contract.destinationKey === "native_shipping_weight"
+    ) {
+      if (!effectivePolicyContext || contract.isClonePolicyExceptionActive !== true) {
+        return {
+          valid: false,
+          code: "task_restricted_shipping_weight_hold",
+          reason: `Destination "${contract.destinationKey}" is task-restricted read-only unless the Stage Test clone policy exception is explicitly active.`
+        };
+      }
+
+      if (
+        baselineObs.variantTargetStatus !== "single_variant_verified" ||
+        !isExactProductVariantGid(baselineObs.variantId)
+      ) {
+        return {
+          valid: false,
+          code: "unverified_single_variant_target",
+          reason: `Single-variant target GID is not verified for "${contract.destinationKey}" (status: ${baselineObs.variantTargetStatus || "unknown"}).`
+        };
+      }
+
+      if (!CANONICAL_DECIMAL_NUMBER_REGEX.test(exactValue)) {
+        return {
+          valid: false,
+          code: "invalid_shipping_weight_ounces_decimal",
+          reason: `Destination "${contract.destinationKey}" requires a canonical non-negative OUNCES decimal string without units, spaces, signs, exponent notation, or leading zeros (e.g. "1" or "1.5"; received "${exactValue}").`
+        };
+      }
+
+      const parsedWeightNum = Number(exactValue);
+      const serializedWeightCheck = serializeVerifiedInventoryShippingWeightOunces({
+        value: parsedWeightNum,
+        unit: "OUNCES"
+      });
+      if (!serializedWeightCheck.valid) {
+        return {
+          valid: false,
+          code: serializedWeightCheck.code || "invalid_shipping_weight_ounces_decimal",
+          reason: serializedWeightCheck.error
+        };
+      }
+
+      if (serializedWeightCheck.canonicalOuncesString !== exactValue) {
+        return {
+          valid: false,
+          code: "non_canonical_shipping_weight_decimal",
+          reason: `Existing writer serializes "${exactValue}" oz as "${serializedWeightCheck.canonicalOuncesString}" on save. Enter "${serializedWeightCheck.canonicalOuncesString}" so your exact approved value matches readback without alteration.`
+        };
+      }
+
+      const isUnchangedShippingWeight =
+        baselineObs.presence === "present" &&
+        baselineObs.shippingWeightUnit === "OUNCES" &&
+        typeof baselineObs.rawValue === "string" &&
+        baselineObs.rawValue === exactValue;
+
+      return {
+        valid: true,
+        code: isUnchangedShippingWeight ? "unchanged_from_baseline" : "valid_change",
+        normalizedValue: exactValue,
+        isUnchangedFromStored: isUnchangedShippingWeight,
+        verifiedActualType,
+        observedShopifyType: typeAndCompleteness.observedShopifyType,
+        typeEvidenceSource: typeAndCompleteness.typeEvidenceSource,
+        baselineObservation: baselineObs,
+        reason: isUnchangedShippingWeight
+          ? "Proposed shipping weight matches the current stored single-variant OUNCES baseline."
+          : "Valid clone-scoped single-variant OUNCES shipping weight proposed change."
+      };
+    }
+
+    // Clone-only MEDIAIMAGE native_image_alt collection JSON
+    if (
+      contract.owner === "MEDIAIMAGE" &&
+      contract.namespace === "native" &&
+      contract.destinationKey === "native_image_alt"
+    ) {
+      if (!effectivePolicyContext || contract.isClonePolicyExceptionActive !== true) {
+        return {
+          valid: false,
+          code: "future_batch_media_alt_descriptor_hold",
+          reason: `Destination "${contract.destinationKey}" is a read-only media alt descriptor unless the Stage Test clone policy exception is explicitly active.`
+        };
+      }
+
+      const mediaAltCheck = inspectAndValidateProposedMediaAltCollectionJson(
+        exactValue,
+        baselineObs
+      );
+      if (!mediaAltCheck.valid) {
+        return {
+          valid: false,
+          code: mediaAltCheck.code,
+          reason: mediaAltCheck.reason
+        };
+      }
+
+      return {
+        valid: true,
+        code: mediaAltCheck.code,
+        normalizedValue: mediaAltCheck.normalizedValue,
+        isUnchangedFromStored: mediaAltCheck.isUnchangedFromStored,
+        mediaAltEntries: mediaAltCheck.entries,
+        verifiedActualType,
+        observedShopifyType: typeAndCompleteness.observedShopifyType,
+        typeEvidenceSource: typeAndCompleteness.typeEvidenceSource,
+        baselineObservation: baselineObs,
+        reason: mediaAltCheck.reason
+      };
+    }
+
     if (
       contract.owner !== "PRODUCT" ||
       contract.namespace !== "native" ||
@@ -1751,15 +2303,26 @@ export function createExactValueApprovalRecord({
   allowExplicitReferenceListReplacement = false,
   rawProposalEntry = undefined,
   proposedMapForProduct = undefined,
-  keepOriginalMapForProduct = undefined
+  keepOriginalMapForProduct = undefined,
+  policyContext = null,
+  allowClonePolicyHeldFields = undefined
 }) {
-  const contract = getFieldContractByDestination(destinationKey);
+  const effectivePolicyContext = buildContractPolicyContext(
+    productId,
+    policyContext,
+    allowClonePolicyHeldFields
+  );
+  const contract = effectivePolicyContext
+    ? resolveEffectiveFieldContract(destinationKey, effectivePolicyContext)
+    : getFieldContractByDestination(destinationKey);
+
   const validation = validateBatch1ProposedValue({
     productId,
     destinationKey,
     proposedValue,
     baselineSnapshot,
-    allowExplicitReferenceListReplacement
+    allowExplicitReferenceListReplacement,
+    policyContext: effectivePolicyContext
   });
 
   if (!validation.valid || !contract) {
@@ -1826,8 +2389,8 @@ export function createExactValueApprovalRecord({
   }
 
   const obs = validation.baselineObservation;
-  const isVariantOwner = contract.owner === "PRODUCTVARIANT";
-  if (isVariantOwner && !isExactProductVariantGid(obs.variantId)) {
+  const needsVariantBinding = requiresSingleVariantTargetBinding(contract);
+  if (needsVariantBinding && !isExactProductVariantGid(obs.variantId)) {
     return {
       ok: false,
       error: `Cannot approve "${destinationKey}": exact Shopify ProductVariant GID is not verified.`,
@@ -1859,11 +2422,15 @@ export function createExactValueApprovalRecord({
       removedStoredGids.length > 0
   );
 
+  const isClonePolicyExceptionBound = Boolean(
+    effectivePolicyContext && contract.isClonePolicyExceptionActive === true
+  );
+
   const record = Object.freeze({
     kind: "exact_value_approval",
     productId,
     owner: contract.owner,
-    variantId: isVariantOwner ? obs.variantId : null,
+    variantId: needsVariantBinding ? obs.variantId : null,
     restrictedMetaobjectDefinitionId: isShopifyReference
       ? obs.restrictedMetaobjectDefinitionId
       : null,
@@ -1874,6 +2441,7 @@ export function createExactValueApprovalRecord({
     allowExplicitReferenceListReplacement: effectiveAllowExplicitReplacement,
     removedStoredReferenceGids: removedStoredGids,
     aiHardwareBasisSignature,
+    ...(isClonePolicyExceptionBound ? { clonePolicyExceptionRequired: true } : {}),
     destinationKey: obs.destinationKey,
     approvedValue: validation.normalizedValue,
     verifiedType: validation.verifiedActualType,
@@ -1894,7 +2462,9 @@ export function isExactValueApprovalValid({
   allowExplicitReferenceListReplacement = undefined,
   rawProposalEntry = undefined,
   proposedMapForProduct = undefined,
-  keepOriginalMapForProduct = undefined
+  keepOriginalMapForProduct = undefined,
+  policyContext = null,
+  allowClonePolicyHeldFields = undefined
 }) {
   if (!approvalRecord || typeof approvalRecord !== "object") return false;
   if (approvalRecord.kind !== "exact_value_approval") return false;
@@ -1906,8 +2476,22 @@ export function isExactValueApprovalValid({
     return false;
   }
 
-  const contract = getFieldContractByDestination(destinationKey);
+  const effectivePolicyContext = buildContractPolicyContext(
+    productId,
+    policyContext,
+    allowClonePolicyHeldFields
+  );
+  const contract = effectivePolicyContext
+    ? resolveEffectiveFieldContract(destinationKey, effectivePolicyContext)
+    : getFieldContractByDestination(destinationKey);
   if (!contract) return false;
+
+  if (
+    approvalRecord.clonePolicyExceptionRequired === true &&
+    (!effectivePolicyContext || contract.isClonePolicyExceptionActive !== true)
+  ) {
+    return false;
+  }
 
   const isShopifyReference = contract.namespace === "shopify";
   const recordAllowsReplacement = Boolean(
@@ -1927,14 +2511,15 @@ export function isExactValueApprovalValid({
     destinationKey,
     proposedValue: currentProposedValue,
     baselineSnapshot,
-    allowExplicitReferenceListReplacement: effectiveReplacementIntent
+    allowExplicitReferenceListReplacement: effectiveReplacementIntent,
+    policyContext: effectivePolicyContext
   });
   if (!validation.valid || validation.isUnchangedFromStored) return false;
   if (approvalRecord.verifiedType !== validation.verifiedActualType) return false;
   if (approvalRecord.baselineSignature !== validation.baselineObservation.signature) return false;
 
-  if (contract.owner === "PRODUCTVARIANT") {
-    if (approvalRecord.owner !== "PRODUCTVARIANT") return false;
+  if (requiresSingleVariantTargetBinding(contract)) {
+    if (approvalRecord.owner !== contract.owner) return false;
     if (
       !isExactProductVariantGid(approvalRecord.variantId) ||
       approvalRecord.variantId !== validation.baselineObservation.variantId
@@ -2038,12 +2623,21 @@ export function createKeepOriginalRecord({
   productId,
   destinationKey,
   rejectedProposedValue,
-  baselineSnapshot
+  baselineSnapshot,
+  policyContext = null,
+  allowClonePolicyHeldFields = undefined
 }) {
   if (!isExactProductGid(productId)) {
     return { ok: false, error: "Exact Shopify Product GID is required.", record: null };
   }
-  const contract = getFieldContractByDestination(destinationKey);
+  const effectivePolicyContext = buildContractPolicyContext(
+    productId,
+    policyContext,
+    allowClonePolicyHeldFields
+  );
+  const contract = effectivePolicyContext
+    ? resolveEffectiveFieldContract(destinationKey, effectivePolicyContext)
+    : getFieldContractByDestination(destinationKey);
   if (!contract) {
     return { ok: false, error: `Unknown destination "${destinationKey}".`, record: null };
   }
@@ -2051,19 +2645,36 @@ export function createKeepOriginalRecord({
     return { ok: false, error: "Keep Original requires a non-empty staged proposal to reject.", record: null };
   }
 
-  const baselineObs = buildBaselineObservation(baselineSnapshot, contract.destinationKey);
+  const baselineObs = buildBaselineObservation(
+    baselineSnapshot,
+    contract.destinationKey,
+    effectivePolicyContext
+  );
   const isVariantOwner = contract.owner === "PRODUCTVARIANT";
   const isNativeVariantPrice =
     isVariantOwner && contract.namespace === "native" && contract.destinationKey === "native_price";
+  const isNativeShippingWeight =
+    contract.owner === "INVENTORYITEM" &&
+    contract.namespace === "native" &&
+    contract.destinationKey === "native_shipping_weight";
+  const isNativeImageAltCollection =
+    contract.owner === "MEDIAIMAGE" &&
+    contract.namespace === "native" &&
+    contract.destinationKey === "native_image_alt";
+  const needsVariantBinding = requiresSingleVariantTargetBinding(contract);
 
   if (!baselineObs.evidenceAvailable) {
     let errText = `Baseline evidence is not loaded for "${contract.destinationKey}".`;
     if (baselineObs.presence === "unknown_incomplete_read") {
-      errText = isNativeVariantPrice
-        ? `Single-variant price baseline read is incomplete for "${contract.destinationKey}"; reload product data before binding Keep Original.`
-        : isVariantOwner
-          ? `Variant baseline read is incomplete for "${contract.destinationKey}"; cannot bind Keep Original until variantMetafieldsReadComplete === true.`
-          : `Baseline read is incomplete for "${contract.destinationKey}"; cannot bind Keep Original until metafieldsReadComplete === true.`;
+      errText = isNativeShippingWeight
+        ? `Single-variant shipping weight baseline read is incomplete for "${contract.destinationKey}"; reload product data before binding Keep Original.`
+        : isNativeImageAltCollection
+          ? `Per-photo MediaImage baseline read is incomplete for "${contract.destinationKey}"; reload product data before binding Keep Original.`
+          : isNativeVariantPrice
+            ? `Single-variant price baseline read is incomplete for "${contract.destinationKey}"; reload product data before binding Keep Original.`
+            : isVariantOwner
+              ? `Variant baseline read is incomplete for "${contract.destinationKey}"; cannot bind Keep Original until variantMetafieldsReadComplete === true.`
+              : `Baseline read is incomplete for "${contract.destinationKey}"; cannot bind Keep Original until metafieldsReadComplete === true.`;
     } else if (baselineObs.presence === "multiple_variants_hold") {
       errText = `Product has multiple variants; "${contract.destinationKey}" is held read-only.`;
     } else if (baselineObs.presence === "zero_variants_hold") {
@@ -2076,7 +2687,7 @@ export function createKeepOriginalRecord({
     };
   }
 
-  if (isVariantOwner && !isExactProductVariantGid(baselineObs.variantId)) {
+  if (needsVariantBinding && !isExactProductVariantGid(baselineObs.variantId)) {
     return {
       ok: false,
       error: `Exact Shopify ProductVariant GID is required to bind Keep Original on "${contract.destinationKey}".`,
@@ -2096,13 +2707,27 @@ export function createKeepOriginalRecord({
         return { ok: false, error: "Proposal already matches the stored price in cents.", record: null };
       }
     }
+    if (isNativeImageAltCollection) {
+      const mediaCheck = inspectAndValidateProposedMediaAltCollectionJson(
+        exactRejectedProposal,
+        baselineObs
+      );
+      if (mediaCheck.valid && mediaCheck.isUnchangedFromStored) {
+        return { ok: false, error: "Proposal already matches the stored photo alt text.", record: null };
+      }
+    }
   }
+
+  const isClonePolicyExceptionBound = Boolean(
+    effectivePolicyContext && contract.isClonePolicyExceptionActive === true
+  );
 
   const record = Object.freeze({
     kind: "keep_original_decision",
     productId,
     owner: contract.owner,
-    variantId: isVariantOwner ? baselineObs.variantId : null,
+    variantId: needsVariantBinding ? baselineObs.variantId : null,
+    ...(isClonePolicyExceptionBound ? { clonePolicyExceptionRequired: true } : {}),
     destinationKey: contract.destinationKey,
     rejectedProposalValue: exactRejectedProposal,
     baselinePresence: baselineObs.presence,
@@ -2119,7 +2744,9 @@ export function isKeepOriginalRecordValid({
   productId,
   destinationKey,
   currentProposedValue,
-  baselineSnapshot
+  baselineSnapshot,
+  policyContext = null,
+  allowClonePolicyHeldFields = undefined
 }) {
   if (!keepOriginalRecord || typeof keepOriginalRecord !== "object") return false;
   if (keepOriginalRecord.kind !== "keep_original_decision") return false;
@@ -2131,16 +2758,33 @@ export function isKeepOriginalRecordValid({
     return false;
   }
 
-  const contract = getFieldContractByDestination(destinationKey);
+  const effectivePolicyContext = buildContractPolicyContext(
+    productId,
+    policyContext,
+    allowClonePolicyHeldFields
+  );
+  const contract = effectivePolicyContext
+    ? resolveEffectiveFieldContract(destinationKey, effectivePolicyContext)
+    : getFieldContractByDestination(destinationKey);
   if (!contract) return false;
 
-  const baselineObs = buildBaselineObservation(baselineSnapshot, contract.destinationKey);
+  if (
+    keepOriginalRecord.clonePolicyExceptionRequired === true &&
+    (!effectivePolicyContext || contract.isClonePolicyExceptionActive !== true)
+  ) {
+    return false;
+  }
+
+  const baselineObs = buildBaselineObservation(
+    baselineSnapshot,
+    contract.destinationKey,
+    effectivePolicyContext
+  );
   if (!baselineObs.evidenceAvailable) return false;
   if (keepOriginalRecord.baselineSignature !== baselineObs.signature) return false;
 
-  const isVariantOwner = contract.owner === "PRODUCTVARIANT";
-  if (isVariantOwner) {
-    if (keepOriginalRecord.owner !== "PRODUCTVARIANT") return false;
+  if (requiresSingleVariantTargetBinding(contract)) {
+    if (keepOriginalRecord.owner !== contract.owner) return false;
     if (
       !isExactProductVariantGid(keepOriginalRecord.variantId) ||
       keepOriginalRecord.variantId !== baselineObs.variantId
@@ -2169,14 +2813,27 @@ export function evaluateBenchV2FieldRow({
   baselineSnapshot,
   proposedMapForProduct,
   approvalsMapForProduct,
-  keepOriginalMapForProduct
+  keepOriginalMapForProduct,
+  policyContext = null,
+  allowClonePolicyHeldFields = undefined
 }) {
-  const contract = getFieldContractByDestination(destinationKey);
+  const effectivePolicyContext = buildContractPolicyContext(
+    productId,
+    policyContext,
+    allowClonePolicyHeldFields
+  );
+  const contract = effectivePolicyContext
+    ? resolveEffectiveFieldContract(destinationKey, effectivePolicyContext)
+    : getFieldContractByDestination(destinationKey);
   if (!contract) {
     return null;
   }
 
-  const baselineObs = buildBaselineObservation(baselineSnapshot, contract.destinationKey);
+  const baselineObs = buildBaselineObservation(
+    baselineSnapshot,
+    contract.destinationKey,
+    effectivePolicyContext
+  );
   const typeAndCompleteness = contract.isWritableInBatch1
     ? evaluateDestinationTypeAndCompleteness({ contract, baselineObs })
     : null;
@@ -2187,6 +2844,17 @@ export function evaluateBenchV2FieldRow({
     contract.owner === "PRODUCTVARIANT" &&
     contract.namespace === "native" &&
     contract.destinationKey === "native_price";
+  const isNativeShippingWeight =
+    contract.owner === "INVENTORYITEM" &&
+    contract.namespace === "native" &&
+    contract.destinationKey === "native_shipping_weight";
+  const isNativeImageAltCollection =
+    contract.owner === "MEDIAIMAGE" &&
+    contract.namespace === "native" &&
+    contract.destinationKey === "native_image_alt";
+  const isClonePolicyExceptionRow = Boolean(
+    effectivePolicyContext && contract.isClonePolicyExceptionActive === true
+  );
   const usesMeaningDisplay = Boolean(contract.usesYesNoMeaningDisplay || isShopifyReference);
 
   const refEvidence = isShopifyReference
@@ -2248,7 +2916,8 @@ export function evaluateBenchV2FieldRow({
       productId,
       destinationKey: contract.destinationKey,
       currentProposedValue: proposedValue,
-      baselineSnapshot
+      baselineSnapshot,
+      policyContext: effectivePolicyContext
     });
 
   const baseValidation = hasNonEmptyProposal
@@ -2257,7 +2926,8 @@ export function evaluateBenchV2FieldRow({
         destinationKey: contract.destinationKey,
         proposedValue,
         baselineSnapshot,
-        allowExplicitReferenceListReplacement
+        allowExplicitReferenceListReplacement,
+        policyContext: effectivePolicyContext
       })
     : null;
 
@@ -2311,7 +2981,8 @@ export function evaluateBenchV2FieldRow({
       allowExplicitReferenceListReplacement,
       rawProposalEntry: rawPropEntry,
       proposedMapForProduct,
-      keepOriginalMapForProduct
+      keepOriginalMapForProduct,
+      policyContext: effectivePolicyContext
     });
 
   let connectionStatus = "Read-Only";
@@ -2323,19 +2994,29 @@ export function evaluateBenchV2FieldRow({
         connectionStatus = "Blocked (Product Has Zero Variants)";
       } else if (baselineObs.presence === "invalid_variant_gid") {
         connectionStatus = "Blocked (Missing or Invalid Variant GID)";
+      } else if (baselineObs.presence === "unsupported_shipping_weight_unit") {
+        connectionStatus = "Blocked (Inventory Shipping Weight Unit Is Not OUNCES)";
+      } else if (baselineObs.presence === "invalid_shipping_weight_baseline") {
+        connectionStatus = "Blocked (Invalid Inventory Shipping Weight Baseline)";
       } else if (baselineObs.presence === "unknown_incomplete_read") {
-        connectionStatus = isNativeVariantPrice
-          ? "Blocked (Single-Variant Price Baseline Read Incomplete)"
-          : contract.owner === "PRODUCTVARIANT"
-            ? `Blocked (Variant Metafield Read Incomplete: ${baselineObs.metafieldsCompleteState})`
-            : contract.namespace === "native"
-              ? "Blocked (Native Field Baseline Read Incomplete)"
-              : `Blocked (Metafield Read Incomplete: ${baselineObs.metafieldsCompleteState})`;
+        connectionStatus = isNativeShippingWeight
+          ? "Blocked (Single-Variant Shipping Weight Baseline Read Incomplete)"
+          : isNativeImageAltCollection
+            ? "Blocked (Per-Photo MediaImage Baseline Read Incomplete)"
+            : isNativeVariantPrice
+              ? "Blocked (Single-Variant Price Baseline Read Incomplete)"
+              : contract.owner === "PRODUCTVARIANT"
+                ? `Blocked (Variant Metafield Read Incomplete: ${baselineObs.metafieldsCompleteState})`
+                : contract.namespace === "native"
+                  ? "Blocked (Native Field Baseline Read Incomplete)"
+                  : `Blocked (Metafield Read Incomplete: ${baselineObs.metafieldsCompleteState})`;
       } else {
         connectionStatus =
-          contract.owner === "PRODUCTVARIANT"
+          contract.owner === "PRODUCTVARIANT" || isNativeShippingWeight
             ? "Blocked (Variant Baseline Not Loaded)"
-            : "Blocked (Baseline Not Loaded)";
+            : isNativeImageAltCollection
+              ? "Blocked (Media Baseline Not Loaded)"
+              : "Blocked (Baseline Not Loaded)";
       }
     } else if (!typeAndCompleteness?.ready) {
       if (
@@ -2348,6 +3029,8 @@ export function evaluateBenchV2FieldRow({
         typeAndCompleteness?.code === "variant_definitions_read_not_complete"
       ) {
         connectionStatus = `Blocked (Definitions Read Incomplete: ${baselineObs.defsCompleteState})`;
+      } else if (typeAndCompleteness?.code === "empty_media_image_collection") {
+        connectionStatus = "Blocked (Product Has 0 Verified MediaImage Nodes)";
       } else if (
         typeAndCompleteness?.code === "destination_definition_error" ||
         typeAndCompleteness?.code === "category_eligibility_incomplete" ||
@@ -2373,6 +3056,14 @@ export function evaluateBenchV2FieldRow({
       } else {
         connectionStatus = `Connected (Standardized Reference Eligible — Load Reference Choices to Verify ${baselineObs.restrictedMetaobjectDefinitionId} Entries)`;
       }
+    } else if (isNativeShippingWeight && isClonePolicyExceptionRow) {
+      connectionStatus = `Connected (Clone Policy Exception — Single-Variant Inventory Shipping Weight OUNCES; Variant: ${baselineObs.variantId})`;
+    } else if (isNativeImageAltCollection && isClonePolicyExceptionRow) {
+      connectionStatus = `Connected (Clone Policy Exception — MediaImage Alt Collection [${baselineObs.mediaCount} Photo${baselineObs.mediaCount === 1 ? "" : "s"}]; Write Held Pending Server Media Isolation)`;
+    } else if (isClonePolicyExceptionRow && typeAndCompleteness.typeEvidenceSource === "reviewed_exact_contract") {
+      connectionStatus = `Connected (Clone Policy Exception Writable — Reviewed Contract Type: ${typeAndCompleteness.verifiedActualType}; No Live Definition / Stored Type on Product)`;
+    } else if (isClonePolicyExceptionRow) {
+      connectionStatus = `Connected (Clone Policy Exception Writable — Verified Type: ${typeAndCompleteness.verifiedActualType})`;
     } else if (typeAndCompleteness.typeEvidenceSource === "reviewed_exact_contract") {
       connectionStatus = `Connected (Batch 1 Writable — Reviewed Contract Type: ${typeAndCompleteness.verifiedActualType}; No Live Definition / Stored Type on Product)`;
     } else if (isNativeVariantPrice) {
@@ -2410,19 +3101,31 @@ export function evaluateBenchV2FieldRow({
   if (!baselineObs.evidenceAvailable) {
     if (baselineObs.presence === "unknown_incomplete_read") {
       reviewStatus = "Incomplete Baseline Read (Cannot Infer Absence)";
-      statusReason = isNativeVariantPrice
-        ? `Single-variant price baseline "${contract.destinationKey}" was not verified during product load; reload product data before editing.`
-        : contract.owner === "PRODUCTVARIANT"
-          ? `Variant metafield read completeness is "${baselineObs.metafieldsCompleteState}"; absence is never inferred from partial or unflagged reads.`
-          : contract.namespace === "native"
-            ? `Native baseline field "${contract.destinationKey}" was not verified during product load; reload product data before editing.`
-            : `Metafield read completeness is "${baselineObs.metafieldsCompleteState}"; absence is never inferred from partial or unflagged reads.`;
+      statusReason = isNativeShippingWeight
+        ? baselineObs.destinationDefError ||
+          `Single-variant shipping weight baseline "${contract.destinationKey}" was not verified during product load; reload product data before editing.`
+        : isNativeImageAltCollection
+          ? baselineObs.destinationDefError ||
+            `Per-photo MediaImage baseline "${contract.destinationKey}" was not verified during product load; reload product data before editing.`
+          : isNativeVariantPrice
+            ? `Single-variant price baseline "${contract.destinationKey}" was not verified during product load; reload product data before editing.`
+            : contract.owner === "PRODUCTVARIANT"
+              ? `Variant metafield read completeness is "${baselineObs.metafieldsCompleteState}"; absence is never inferred from partial or unflagged reads.`
+              : contract.namespace === "native"
+                ? `Native baseline field "${contract.destinationKey}" was not verified during product load; reload product data before editing.`
+                : `Metafield read completeness is "${baselineObs.metafieldsCompleteState}"; absence is never inferred from partial or unflagged reads.`;
     } else if (baselineObs.presence === "multiple_variants_hold") {
       reviewStatus = "Held (Multiple Variants)";
       statusReason = `Product has multiple variants; "${contract.destinationKey}" is held read-only unless a single unambiguous variant is present.`;
     } else if (baselineObs.presence === "zero_variants_hold") {
       reviewStatus = "Held (Zero Variants)";
       statusReason = `Product has zero variants; "${contract.destinationKey}" cannot target a variant.`;
+    } else if (
+      baselineObs.presence === "unsupported_shipping_weight_unit" ||
+      baselineObs.presence === "invalid_shipping_weight_baseline"
+    ) {
+      reviewStatus = "Blocked (Shipping Weight Baseline)";
+      statusReason = baselineObs.destinationDefError || `Baseline state: ${baselineObs.presence}`;
     } else {
       reviewStatus = "Baseline Unavailable";
       statusReason = `Baseline state: ${baselineObs.presence}`;
@@ -2433,15 +3136,19 @@ export function evaluateBenchV2FieldRow({
   } else if (isApproved) {
     reviewStatus = "Approved for Save (Exact Value Bound)";
     statusReason =
-      contract.owner === "PRODUCTVARIANT" && baselineObs.variantId
-        ? `Approved exact value (${isNativeVariantPrice ? "USD money" : validation.verifiedActualType}) bound to variant ${baselineObs.variantId}.`
-        : isShopifyReference
-          ? validation.allowExplicitReferenceListReplacement
-            ? `Approved exact Metaobject GID list replacement (${validation.verifiedActualType}; ${validation.removedStoredReferenceGids.length} saved entry removed) bound to definition ${baselineObs.restrictedMetaobjectDefinitionId}.`
-            : `Approved exact Metaobject GID list (${validation.verifiedActualType}) bound to definition ${baselineObs.restrictedMetaobjectDefinitionId}.`
-          : validation.typeEvidenceSource === "reviewed_exact_contract"
-            ? `Approved exact value (${validation.verifiedActualType} via reviewed exact contract).`
-            : `Approved exact value (${validation.verifiedActualType}).`;
+      isNativeShippingWeight && baselineObs.variantId
+        ? `Approved exact OUNCES shipping weight bound to single variant ${baselineObs.variantId} (clone policy exception).`
+        : isNativeImageAltCollection
+          ? `Approved exact MediaImage alt collection JSON (${validation.mediaAltEntries?.length || 0} photo${validation.mediaAltEntries?.length === 1 ? "" : "s"}) bound to baseline signature (actual write remains blocked until server media isolation is verified).`
+          : contract.owner === "PRODUCTVARIANT" && baselineObs.variantId
+            ? `Approved exact value (${isNativeVariantPrice ? "USD money" : validation.verifiedActualType}) bound to variant ${baselineObs.variantId}.`
+            : isShopifyReference
+              ? validation.allowExplicitReferenceListReplacement
+                ? `Approved exact Metaobject GID list replacement (${validation.verifiedActualType}; ${validation.removedStoredReferenceGids.length} saved entry removed) bound to definition ${baselineObs.restrictedMetaobjectDefinitionId}.`
+                : `Approved exact Metaobject GID list (${validation.verifiedActualType}) bound to definition ${baselineObs.restrictedMetaobjectDefinitionId}.`
+              : validation.typeEvidenceSource === "reviewed_exact_contract"
+                ? `Approved exact value (${validation.verifiedActualType} via reviewed exact contract${isClonePolicyExceptionRow ? "; clone policy exception" : ""}).`
+                : `Approved exact value (${validation.verifiedActualType}${isClonePolicyExceptionRow ? "; clone policy exception" : ""}).`;
   } else if (hasNonEmptyProposal) {
     if (!validation.valid) {
       reviewStatus =
@@ -2518,8 +3225,6 @@ export function evaluateBenchV2FieldRow({
 // MULTI TOOL STEP 1 ADDITIVE CONTRACTS (PURE DETERMINISTIC POLICY ONLY)
 // Note: Pure helpers below define deterministic validation, precondition,
 // dirty-draft reconciliation, and outcome/cancellation classification rules.
-// They do NOT establish server enforcement or runtime completion until wired
-// into app/routes/app.meta-injector-api.jsx and client callers.
 // ==========================================================================
 
 export const BENCH_V2_CANYON_RED_SOURCE_PRODUCT_GID =
@@ -2679,10 +3384,90 @@ export function canonicalizeSubmittedRepairKey(rawKey) {
   return `custom.${trimmed}`;
 }
 
+function normalizeSubmittedNativeShippingWeightCandidate(nativeWeightVal) {
+  if (typeof nativeWeightVal === "string") {
+    return {
+      ok: true,
+      canonicalString: nativeWeightVal,
+      error: null
+    };
+  }
+  if (!isPlainRecordObject(nativeWeightVal)) {
+    return {
+      ok: false,
+      canonicalString: JSON.stringify(nativeWeightVal),
+      error: "nativeChanges.shippingWeight must be an OUNCES { value, unit: \"OUNCES\" } object or canonical decimal string."
+    };
+  }
+
+  const rawUnit = typeof nativeWeightVal.unit === "string" ? nativeWeightVal.unit.trim() : "";
+  if (rawUnit !== "OUNCES") {
+    return {
+      ok: false,
+      canonicalString: JSON.stringify(nativeWeightVal),
+      error: `nativeChanges.shippingWeight unit "${rawUnit || "missing"}" is unsupported; only exact "OUNCES" is permitted.`
+    };
+  }
+
+  if (typeof nativeWeightVal.value === "number") {
+    const serialized = serializeVerifiedInventoryShippingWeightOunces({
+      value: nativeWeightVal.value,
+      unit: "OUNCES"
+    });
+    if (!serialized.valid) {
+      return {
+        ok: false,
+        canonicalString: JSON.stringify(nativeWeightVal),
+        error: serialized.error
+      };
+    }
+    return {
+      ok: true,
+      canonicalString: serialized.canonicalOuncesString,
+      error: null
+    };
+  }
+
+  if (typeof nativeWeightVal.value === "string") {
+    const rawStr = nativeWeightVal.value;
+    if (!CANONICAL_DECIMAL_NUMBER_REGEX.test(rawStr)) {
+      return {
+        ok: false,
+        canonicalString: rawStr,
+        error: `nativeChanges.shippingWeight.value ("${rawStr}") is not a canonical non-negative OUNCES decimal string.`
+      };
+    }
+    const serialized = serializeVerifiedInventoryShippingWeightOunces({
+      value: Number(rawStr),
+      unit: "OUNCES"
+    });
+    if (!serialized.valid || serialized.canonicalOuncesString !== rawStr) {
+      return {
+        ok: false,
+        canonicalString: rawStr,
+        error:
+          serialized.error ||
+          `nativeChanges.shippingWeight.value ("${rawStr}") is not in canonical OUNCES decimal form.`
+      };
+    }
+    return {
+      ok: true,
+      canonicalString: rawStr,
+      error: null
+    };
+  }
+
+  return {
+    ok: false,
+    canonicalString: JSON.stringify(nativeWeightVal),
+    error: "nativeChanges.shippingWeight.value must be a finite non-negative number or canonical decimal string."
+  };
+}
+
 /**
- * Normalizes and inspects all destinations submitted across `repairPlan`,
- * `nativeChanges`, and `legacyKeysToRemove` so neither fence checks nor
- * server approval-precondition checks can be bypassed via `nativeChanges`.
+- Normalizes and inspects all destinations submitted across `repairPlan`,
+- `nativeChanges`, and `legacyKeysToRemove` so neither fence checks nor
+- server approval-precondition checks can be bypassed via `nativeChanges`.
  */
 export function collectSubmittedRepairDestinations({
   repairPlan = null,
@@ -2747,22 +3532,101 @@ export function collectSubmittedRepairDestinations({
 
       if (nativeKey === "shippingWeight" && nativeVal !== null) {
         shippingWeightDestinations.push("native_shipping_weight");
-        submittedValuesByDestination["native_shipping_weight"] =
-          typeof nativeVal === "string" ? nativeVal : JSON.stringify(nativeVal);
+        const normWeight = normalizeSubmittedNativeShippingWeightCandidate(nativeVal);
+        if (!normWeight.ok) {
+          conflictingNativeEntries["native_shipping_weight"] = normWeight.error;
+          if (
+            !Object.prototype.hasOwnProperty.call(
+              submittedValuesByDestination,
+              "native_shipping_weight"
+            )
+          ) {
+            submittedValuesByDestination["native_shipping_weight"] =
+              normWeight.canonicalString;
+          }
+        } else if (
+          Object.prototype.hasOwnProperty.call(
+            submittedValuesByDestination,
+            "native_shipping_weight"
+          ) &&
+          submittedValuesByDestination["native_shipping_weight"] !==
+            normWeight.canonicalString
+        ) {
+          conflictingNativeEntries["native_shipping_weight"] =
+            `Conflicting values submitted between repairPlan["${rawPlanKeysByDestination["native_shipping_weight"] || "native_shipping_weight"}"] ("${String(submittedValuesByDestination["native_shipping_weight"])}") and nativeChanges.shippingWeight ("${normWeight.canonicalString}").`;
+        } else {
+          submittedValuesByDestination["native_shipping_weight"] =
+            normWeight.canonicalString;
+        }
         continue;
       }
 
-      if (nativeKey === "imageAlts" && Array.isArray(nativeVal) && nativeVal.length > 0) {
-        for (let i = 0; i < nativeVal.length; i += 1) {
-          const imgItem = nativeVal[i];
-          const imgId =
-            imgItem && typeof imgItem.imageId === "string"
-              ? imgItem.imageId.trim()
-              : `index_${i}`;
-          const mediaKey = `native_image_alts_${imgId}`;
-          mediaAltDestinations.push(mediaKey);
-          submittedValuesByDestination[mediaKey] =
-            imgItem && typeof imgItem.altText === "string" ? imgItem.altText : "";
+      if (nativeKey === "imageAlts" && nativeVal !== null) {
+        if (!Array.isArray(nativeVal)) {
+          conflictingNativeEntries["native_image_alt"] =
+            "nativeChanges.imageAlts must be an array when provided.";
+          mediaAltDestinations.push("native_image_alt");
+          if (
+            !Object.prototype.hasOwnProperty.call(
+              submittedValuesByDestination,
+              "native_image_alt"
+            )
+          ) {
+            submittedValuesByDestination["native_image_alt"] = JSON.stringify(nativeVal);
+          }
+          continue;
+        }
+
+        if (nativeVal.length > 0) {
+          const hasCollectionKeyInPlan = Object.prototype.hasOwnProperty.call(
+            submittedValuesByDestination,
+            "native_image_alt"
+          );
+
+          if (hasCollectionKeyInPlan) {
+            mediaAltDestinations.push("native_image_alt");
+            let canonicalFromNativeChanges = null;
+            let shapeValid = true;
+            const normalizedItems = [];
+            for (let i = 0; i < nativeVal.length; i += 1) {
+              const imgItem = nativeVal[i];
+              if (
+                !isPlainRecordObject(imgItem) ||
+                typeof imgItem.imageId !== "string" ||
+                typeof imgItem.altText !== "string"
+              ) {
+                shapeValid = false;
+                break;
+              }
+              normalizedItems.push({
+                imageId: imgItem.imageId,
+                altText: imgItem.altText
+              });
+            }
+            if (shapeValid) {
+              canonicalFromNativeChanges = JSON.stringify(normalizedItems);
+            }
+            if (
+              !shapeValid ||
+              submittedValuesByDestination["native_image_alt"] !==
+                canonicalFromNativeChanges
+            ) {
+              conflictingNativeEntries["native_image_alt"] =
+                'Conflicting or malformed values submitted between repairPlan["native_image_alt"] and nativeChanges.imageAlts.';
+            }
+          } else {
+            for (let i = 0; i < nativeVal.length; i += 1) {
+              const imgItem = nativeVal[i];
+              const imgId =
+                imgItem && typeof imgItem.imageId === "string"
+                  ? imgItem.imageId.trim()
+                  : `index_${i}`;
+              const mediaKey = `native_image_alts_${imgId}`;
+              mediaAltDestinations.push(mediaKey);
+              submittedValuesByDestination[mediaKey] =
+                imgItem && typeof imgItem.altText === "string" ? imgItem.altText : "";
+            }
+          }
         }
         continue;
       }
@@ -2824,12 +3688,13 @@ export function collectSubmittedRepairDestinations({
 }
 
 /**
- * Parses `testExecutionContext` and `executionMode` fail-closed.
- * - Omitted / false `testExecutionContext` returns `isTestContextActive: false`
- *   so ordinary Bench2 catalog operations remain completely unrestricted.
- * - Any non-empty malformed `testExecutionContext` or unrecognized `executionMode`
- *   returns `contextValid: false` (and `isTestContextActive: true` when test input
- *   was supplied) so callers fail closed instead of falling through unfenced.
+- Parses `testExecutionContext` and `executionMode` fail-closed.
+- - Omitted / false `testExecutionContext` returns `isTestContextActive: false`
+-   so ordinary Bench2 catalog operations remain completely unrestricted.
+- - Any non-empty malformed `testExecutionContext`, unrecognized `executionMode`,
+-   or supplied non-boolean `allowClonePolicyHeldFields` returns `contextValid: false`
+-   (and `isTestContextActive: true` when test input was supplied) so callers fail closed
+-   instead of falling through unfenced or silently unlocking policy-held fields.
  */
 export function parseTestExecutionContext(
   rawTestExecutionContext,
@@ -2903,6 +3768,7 @@ export function parseTestExecutionContext(
           allowedProductId: BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID,
           allowedDestinations: null,
           allowCloneTitleUpdate: false,
+          allowClonePolicyHeldFields: false,
           allowExplicitFixtureRemnantRemoval: false,
           approvedFixtureRemnantRemovals: Object.freeze([]),
           jobId: null
@@ -2937,6 +3803,7 @@ export function parseTestExecutionContext(
         allowedProductId: BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID,
         allowedDestinations: null,
         allowCloneTitleUpdate: false,
+        allowClonePolicyHeldFields: false,
         allowExplicitFixtureRemnantRemoval: false,
         approvedFixtureRemnantRemovals: Object.freeze([]),
         jobId: null
@@ -3002,6 +3869,32 @@ export function parseTestExecutionContext(
       });
     }
     executionMode = nestedMode;
+  }
+
+  // Validate explicit boolean `allowClonePolicyHeldFields` BEFORE `enabled === false`
+  // so malformed non-boolean values never slip past validation.
+  let allowClonePolicyHeldFields = false;
+  if (
+    Object.prototype.hasOwnProperty.call(
+      rawTestExecutionContext,
+      BENCH_V2_CLONE_POLICY_EXCEPTION_FLAG_FIELD
+    ) &&
+    rawTestExecutionContext[BENCH_V2_CLONE_POLICY_EXCEPTION_FLAG_FIELD] !== undefined
+  ) {
+    const rawPolicyFlag =
+      rawTestExecutionContext[BENCH_V2_CLONE_POLICY_EXCEPTION_FLAG_FIELD];
+    if (typeof rawPolicyFlag !== "boolean") {
+      return Object.freeze({
+        isTestContextActive: true,
+        contextValid: false,
+        executionMode,
+        errorCode: "invalid_clone_policy_held_fields_flag",
+        errorMessage:
+          "testExecutionContext.allowClonePolicyHeldFields must be an explicit boolean (true or false) when provided.",
+        context: null
+      });
+    }
+    allowClonePolicyHeldFields = rawPolicyFlag;
   }
 
   if (rawTestExecutionContext.enabled === false) {
@@ -3093,6 +3986,7 @@ export function parseTestExecutionContext(
       allowedProductId: BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID,
       allowedDestinations,
       allowCloneTitleUpdate: rawTestExecutionContext.allowCloneTitleUpdate === true,
+      allowClonePolicyHeldFields,
       allowExplicitFixtureRemnantRemoval:
         rawTestExecutionContext.allowExplicitFixtureRemnantRemoval === true,
       approvedFixtureRemnantRemovals,
@@ -3126,14 +4020,17 @@ function hasRequiredCloneTestTitleMarkers(candidateTitle) {
 }
 
 /**
- * Pure context-scoped protective fence around the Stage Test clone
- * (`gid://shopify/Product/15455045550331`).
+- Pure context-scoped protective fence around the Stage Test clone
+- (`gid://shopify/Product/15455045550331`).
  *
- * - Inactive when `testExecutionContext` is omitted/false, preserving normal
- *   merchant Bench2 writes on Canyon Red (`9226849616123`) and all catalog products.
- * - Supports genuine no-write rejection validation (`executionMode: "no_write_preflight"`
- *   or `requireLiveServerProductRead: false` in isolated policy tests) so rejecting
- *   the original Canyon Red product or shared live pages never requires a real write attempt.
+- - Inactive when `testExecutionContext` is omitted/false, preserving normal
+-   merchant Bench2 writes on Canyon Red (`9226849616123`) and all catalog products.
+- - Unlocks the 10 authorized policy-held destinations ONLY when target is exact
+-   `gid://shopify/Product/15455045550331` AND `allowClonePolicyHeldFields === true`.
+- - Actual write execution (`executionMode === "execute_write"`) on `native_image_alt`
+-   or `native_image_alts_*` fails closed UNLESS `serverVerifiedCloneMediaIsolation === true`
+-   is supplied from actual server-side clone/source media isolation verification
+-   (never from a client payload field).
  */
 export function evaluateBoundedCloneTestFence({
   rawTestExecutionContext = null,
@@ -3150,7 +4047,8 @@ export function evaluateBoundedCloneTestFence({
   nativeChanges = null,
   legacyKeysToRemove = null,
   rawApprovalPreconditions = null,
-  requireLiveServerProductRead = true
+  requireLiveServerProductRead = true,
+  serverVerifiedCloneMediaIsolation = false
 } = {}) {
   const parsed = parseTestExecutionContext(rawTestExecutionContext, rawExecutionMode);
   const isNoWritePreflight =
@@ -3170,6 +4068,7 @@ export function evaluateBoundedCloneTestFence({
         isTestContextActive: false,
         executionMode: parsed.executionMode,
         isNoWritePreflight: false,
+        allowClonePolicyHeldFields: false,
         allowed: false,
         status: "INVALID_EXECUTION_MODE",
         code: parsed.errorCode,
@@ -3190,6 +4089,7 @@ export function evaluateBoundedCloneTestFence({
       isTestContextActive: false,
       executionMode: parsed.executionMode,
       isNoWritePreflight,
+      allowClonePolicyHeldFields: false,
       allowed: true,
       status: isNoWritePreflight
         ? "ORDINARY_NO_WRITE_PREFLIGHT"
@@ -3220,6 +4120,7 @@ export function evaluateBoundedCloneTestFence({
       isTestContextActive: true,
       executionMode: parsed.executionMode,
       isNoWritePreflight,
+      allowClonePolicyHeldFields: false,
       allowed: false,
       status: "FENCE_REJECTED",
       code: violations[0].code,
@@ -3333,6 +4234,15 @@ export function evaluateBoundedCloneTestFence({
     );
   }
 
+  // Effective clone policy-held exception context: active ONLY when exact target GID
+  // is `gid://shopify/Product/15455045550331` AND `testCtx.allowClonePolicyHeldFields === true`.
+  const effectivePolicyContext =
+    normalizedOwnerType === "PRODUCT" &&
+    candidateTarget === BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID &&
+    testCtx.allowClonePolicyHeldFields === true
+      ? buildContractPolicyContext(candidateTarget, null, true)
+      : null;
+
   // 6. Inspect submitted repairPlan, nativeChanges, and deletions
   const collected = collectSubmittedRepairDestinations({
     repairPlan,
@@ -3362,18 +4272,36 @@ export function evaluateBoundedCloneTestFence({
     pushViolation("conflicting_native_submission", `[${conflictDest}] ${conflictMsg}`);
   }
 
-  if (collected.shippingWeightDestinations.length > 0) {
+  if (collected.shippingWeightDestinations.length > 0 && !effectivePolicyContext) {
     pushViolation(
       "clone_shipping_weight_write_forbidden",
-      `Blocked by Clone Test Fence: shipping weight destinations [${collected.shippingWeightDestinations.join(", ")}] are task-restricted read-only.`
+      `Blocked by Clone Test Fence: shipping weight destinations [${collected.shippingWeightDestinations.join(", ")}] are task-restricted read-only unless allowClonePolicyHeldFields=true is explicitly enabled on ${BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID}.`
     );
   }
 
   if (collected.mediaAltDestinations.length > 0) {
-    pushViolation(
-      "clone_media_alt_batch_hold",
-      `Blocked by Clone Test Fence: per-image media alt writes [${collected.mediaAltDestinations.join(", ")}] are held outside Batch 1 writable clone scope.`
-    );
+    if (!effectivePolicyContext) {
+      pushViolation(
+        "clone_media_alt_batch_hold",
+        `Blocked by Clone Test Fence: per-image media alt writes [${collected.mediaAltDestinations.join(", ")}] are held outside Batch 1 writable clone scope unless allowClonePolicyHeldFields=true is explicitly enabled on ${BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID}.`
+      );
+    } else {
+      const legacyPerImageSubkeys = collected.mediaAltDestinations.filter((k) =>
+        k.startsWith("native_image_alts_")
+      );
+      if (legacyPerImageSubkeys.length > 0) {
+        pushViolation(
+          "clone_media_alt_requires_collection_contract",
+          `Blocked by Clone Test Fence: direct per-image keys [${legacyPerImageSubkeys.join(", ")}] are forbidden; submit canonical collection destination "native_image_alt" with precondition-bound verification.`
+        );
+      }
+      if (!isNoWritePreflight && serverVerifiedCloneMediaIsolation !== true) {
+        pushViolation(
+          "clone_media_alt_isolation_unverified",
+          `Blocked by Clone Test Fence: actual write execution on [${collected.mediaAltDestinations.join(", ")}] is fail-closed because server-side clone/source MediaImage isolation from ${BENCH_V2_CANYON_RED_SOURCE_PRODUCT_GID} is not verified.`
+        );
+      }
+    }
   }
 
   // 7. Protect clone's "[Stage Test]" / "Not for Sale" title identity
@@ -3420,7 +4348,7 @@ export function evaluateBoundedCloneTestFence({
     }
   }
 
-  // 9. Enforce Batch 1 writable contract membership and optional per-job destination allowlist
+  // 9. Enforce effective writable contract membership and optional per-job destination allowlist
   const scopedDestSet = Array.isArray(testCtx.allowedDestinations)
     ? new Set(testCtx.allowedDestinations)
     : null;
@@ -3428,23 +4356,29 @@ export function evaluateBoundedCloneTestFence({
   for (let i = 0; i < collected.submittedDestinations.length; i += 1) {
     const destKey = collected.submittedDestinations[i];
     if (
-      destKey === "native_shipping_weight" ||
-      destKey === "custom.shipping_weight_oz" ||
-      destKey === "native_image_alt" ||
-      destKey.startsWith("native_image_alts_")
+      !effectivePolicyContext &&
+      (destKey === "native_shipping_weight" ||
+        destKey === "custom.shipping_weight_oz" ||
+        destKey === "native_image_alt" ||
+        destKey.startsWith("native_image_alts_"))
     ) {
       continue;
     }
+    if (destKey.startsWith("native_image_alts_")) {
+      continue;
+    }
 
-    const contract = getFieldContractByDestination(destKey);
+    const contract = effectivePolicyContext
+      ? resolveEffectiveFieldContract(destKey, effectivePolicyContext)
+      : getFieldContractByDestination(destKey);
+
     if (
       !contract ||
-      !contract.isWritableInBatch1 ||
-      !BENCH_V2_BATCH_1_WRITABLE_DESTINATIONS.has(destKey)
+      !isEffectiveContractWritableInContext(contract, effectivePolicyContext)
     ) {
       pushViolation(
         "destination_not_writable_in_clone_contract",
-        `Blocked by Clone Test Fence: destination "${destKey}" is not an eligible Batch 1 writable Bench V2 contract field.`
+        `Blocked by Clone Test Fence: destination "${destKey}" is not an eligible writable Bench V2 contract field in this execution context.`
       );
       continue;
     }
@@ -3481,6 +4415,7 @@ export function evaluateBoundedCloneTestFence({
     isTestContextActive: true,
     executionMode: parsed.executionMode,
     isNoWritePreflight,
+    allowClonePolicyHeldFields: Boolean(effectivePolicyContext),
     allowed,
     status: allowed
       ? isNoWritePreflight
@@ -3504,8 +4439,8 @@ export function evaluateBoundedCloneTestFence({
 }
 
 /**
- * Builds the serializable `approvalPreconditions` map from verified client
- * `approvalsMapForProduct` records for every destination in `submittedValuesByDestination`.
+- Builds the serializable `approvalPreconditions` map from verified client
+- `approvalsMapForProduct` records for every destination in `submittedValuesByDestination`.
  */
 export function buildApprovalPreconditionsPayload({
   productId,
@@ -3553,6 +4488,9 @@ export function buildApprovalPreconditionsPayload({
         ? Object.freeze([...approvalRec.removedStoredReferenceGids])
         : Object.freeze([]),
       aiHardwareBasisSignature: approvalRec.aiHardwareBasisSignature || null,
+      ...(approvalRec.clonePolicyExceptionRequired === true
+        ? { clonePolicyExceptionRequired: true }
+        : {}),
       approvedAt: approvalRec.approvedAt || null
     });
   }
@@ -3561,10 +4499,11 @@ export function buildApprovalPreconditionsPayload({
 }
 
 /**
- * Assembles a canonical baseline snapshot object on the server matching the
- * exact property and null-vs-empty-string semantics of `loadSingleProductBaselineSnapshot`
- * so `buildBaselineObservation` produces byte-identical `obs.signature` strings
- * across PRODUCT `custom.*`, `shopify.*`, `native_*`, and PRODUCTVARIANT targets.
+- Assembles a canonical baseline snapshot object on the server matching the
+- exact property and null-vs-empty-string semantics of `loadSingleProductBaselineSnapshot`
+- so `buildBaselineObservation` produces byte-identical `obs.signature` strings
+- across PRODUCT `custom.*`, `shopify.*`, `native_*`, PRODUCTVARIANT, INVENTORYITEM
+- (`native_shipping_weight`), and MEDIAIMAGE (`native_image_alt`) targets.
  */
 export function buildServerBaselineSnapshotForPreconditions({
   productId,
@@ -3592,6 +4531,10 @@ export function buildServerBaselineSnapshotForPreconditions({
   variantTargetStatus = "unknown",
   verifiedSingleVariantGid = null,
   rawPrimaryVariantPrice = undefined,
+  hasPrimaryVariantInventoryItemBaseline = undefined,
+  rawPrimaryVariantShippingWeight = undefined,
+  mediaEnumerationComplete = undefined,
+  mediaEdges = undefined,
   variantMetafieldsReadComplete = false,
   variantMetafieldsReadError = null,
   currentVariantMetafields = null,
@@ -3613,8 +4556,39 @@ export function buildServerBaselineSnapshotForPreconditions({
     unverifiedNativeFields.push("price");
   }
 
+  if (hasPrimaryVariantInventoryItemBaseline === false) {
+    unverifiedNativeFields.push("shippingWeight");
+  }
+
+  const resolvedMediaCompleteFlag =
+    typeof mediaEnumerationComplete === "boolean"
+      ? mediaEnumerationComplete
+      : undefined;
+  if (resolvedMediaCompleteFlag === false) {
+    unverifiedNativeFields.push("media");
+  }
+
   const nativeIsComplete =
     Boolean(productLookupComplete) && unverifiedNativeFields.length === 0;
+
+  const resolvedPrimaryShippingWeight =
+    variantsEnumerationComplete &&
+    variantCount === 1 &&
+    rawPrimaryVariantShippingWeight &&
+    typeof rawPrimaryVariantShippingWeight === "object" &&
+    !Array.isArray(rawPrimaryVariantShippingWeight) &&
+    typeof rawPrimaryVariantShippingWeight.value === "number" &&
+    typeof rawPrimaryVariantShippingWeight.unit === "string"
+      ? Object.freeze({
+          value: rawPrimaryVariantShippingWeight.value,
+          unit: rawPrimaryVariantShippingWeight.unit
+        })
+      : undefined;
+
+  const shouldIncludeInventoryItemNode = Boolean(
+    hasPrimaryVariantInventoryItemBaseline === true ||
+      resolvedPrimaryShippingWeight !== undefined
+  );
 
   const variantEdges =
     variantsEnumerationComplete &&
@@ -3624,11 +4598,35 @@ export function buildServerBaselineSnapshotForPreconditions({
           {
             node: {
               id: verifiedSingleVariantGid,
-              price: rawPrimaryVariantPrice
+              price: rawPrimaryVariantPrice,
+              ...(shouldIncludeInventoryItemNode
+                ? {
+                    inventoryItem: {
+                      measurement: {
+                        weight:
+                          resolvedPrimaryShippingWeight !== undefined
+                            ? resolvedPrimaryShippingWeight
+                            : rawPrimaryVariantShippingWeight === null
+                              ? null
+                              : undefined
+                      }
+                    }
+                  }
+                : {})
             }
           }
         ]
       : [];
+
+  const hasExplicitMediaEdges = Array.isArray(mediaEdges);
+  const mediaConnectionObj = hasExplicitMediaEdges
+    ? Object.freeze({
+        edges: Object.freeze([...mediaEdges]),
+        pageInfo: Object.freeze({
+          hasNextPage: resolvedMediaCompleteFlag === false
+        })
+      })
+    : undefined;
 
   return Object.freeze({
     productId: typeof productId === "string" ? productId.trim() : null,
@@ -3652,6 +4650,9 @@ export function buildServerBaselineSnapshotForPreconditions({
         typeof rawPrimaryVariantPrice === "string"
           ? rawPrimaryVariantPrice
           : undefined,
+      ...(resolvedPrimaryShippingWeight !== undefined
+        ? { shippingWeight: resolvedPrimaryShippingWeight }
+        : {}),
       category: productCategory || null,
       isComplete: nativeIsComplete,
       loadError: null,
@@ -3659,7 +4660,8 @@ export function buildServerBaselineSnapshotForPreconditions({
       variants: Object.freeze({
         edges: Object.freeze(variantEdges),
         pageInfo: Object.freeze({ hasNextPage: !variantsEnumerationComplete })
-      })
+      }),
+      ...(mediaConnectionObj !== undefined ? { media: mediaConnectionObj } : {})
     }),
     currentMetafields:
       currentMetafields && typeof currentMetafields === "object"
@@ -3671,6 +4673,9 @@ export function buildServerBaselineSnapshotForPreconditions({
         : {},
     metafieldsReadComplete: Boolean(hasMetafieldsBaseline),
     variantsReadComplete: Boolean(variantsEnumerationComplete),
+    ...(resolvedMediaCompleteFlag !== undefined
+      ? { mediaReadComplete: resolvedMediaCompleteFlag }
+      : {}),
     primaryVariantId: isExactProductVariantGid(verifiedSingleVariantGid)
       ? verifiedSingleVariantGid
       : null,
@@ -3729,17 +4734,17 @@ function extractSavedChainMaterialFromAiHardwareSignature(sigStr) {
 }
 
 /**
- * Caller-safe server approval-precondition validator.
+- Caller-safe server approval-precondition validator.
  *
- * Compatibility Rules:
- * - Legacy non-opt-in callers (`isBenchV2OptIn === false`, `requirePreconditions === false`,
- *   no `rawApprovalPreconditions`) pass through (`enforced: false`) with zero breakage.
- * - Unupgraded `benchV2OptIn` callers outside test mode (`requirePreconditions === false`,
- *   no `rawApprovalPreconditions`) pass through (`enforced: false`) with zero breakage.
- * - Whenever `requirePreconditions === true` (Clone Test Mode) OR `rawApprovalPreconditions`
- *   is supplied, every submitted destination MUST carry a valid precondition record whose
- *   `approvedValue`, `verifiedType`, `variantId` (when variant-owned), `shopify.*`
- *   definition/category metadata, and `baselineSignature` match live server state.
+- Compatibility Rules:
+- - Legacy non-opt-in callers (`isBenchV2OptIn === false`, `requirePreconditions === false`,
+-   no `rawApprovalPreconditions`) pass through (`enforced: false`) with zero breakage.
+- - Unupgraded `benchV2OptIn` callers outside test mode (`requirePreconditions === false`,
+-   no `rawApprovalPreconditions`) pass through (`enforced: false`) with zero breakage.
+- - Whenever `requirePreconditions === true` (Clone Test Mode) OR `rawApprovalPreconditions`
+-   is supplied, every submitted destination MUST carry a valid precondition record whose
+-   `approvedValue`, `verifiedType`, `variantId` (when variant/inventory-owned), `shopify.*`
+-   definition/category metadata, and `baselineSignature` match live server state.
  */
 export function validateServerApprovalPreconditions({
   isBenchV2OptIn = false,
@@ -3747,7 +4752,9 @@ export function validateServerApprovalPreconditions({
   productId,
   submittedValuesByDestination = {},
   rawApprovalPreconditions = null,
-  serverBaselineSnapshot = null
+  serverBaselineSnapshot = null,
+  policyContext = null,
+  allowClonePolicyHeldFields = undefined
 } = {}) {
   const safeSubmittedMap = isPlainRecordObject(submittedValuesByDestination)
     ? submittedValuesByDestination
@@ -3850,6 +4857,12 @@ export function validateServerApprovalPreconditions({
     );
   }
 
+  const effectivePolicyContext = buildContractPolicyContext(
+    productId,
+    policyContext,
+    allowClonePolicyHeldFields
+  );
+
   for (let i = 0; i < submittedDestKeys.length; i += 1) {
     const rawDestKey = submittedDestKeys[i];
     const destKey = canonicalizeSubmittedRepairKey(rawDestKey);
@@ -3885,16 +4898,31 @@ export function validateServerApprovalPreconditions({
       continue;
     }
 
-    const contract = getFieldContractByDestination(destKey);
-    if (!contract || !contract.isWritableInBatch1) {
+    const contract = effectivePolicyContext
+      ? resolveEffectiveFieldContract(destKey, effectivePolicyContext)
+      : getFieldContractByDestination(destKey);
+    if (
+      !contract ||
+      !isEffectiveContractWritableInContext(contract, effectivePolicyContext)
+    ) {
       blockedByDestination[rawDestKey] =
-        `Destination "${destKey}" is not an eligible Batch 1 writable Bench V2 field.`;
+        `Destination "${destKey}" is not an eligible Batch 1 writable Bench V2 field in this execution context.`;
+      continue;
+    }
+
+    if (
+      precond.clonePolicyExceptionRequired === true &&
+      (!effectivePolicyContext || contract.isClonePolicyExceptionActive !== true)
+    ) {
+      blockedByDestination[rawDestKey] =
+        `Approval precondition for "${destKey}" requires an active Stage Test clone policy-held exception context.`;
       continue;
     }
 
     const serverObs = buildBaselineObservation(
       serverBaselineSnapshot,
-      contract.destinationKey
+      contract.destinationKey,
+      effectivePolicyContext
     );
     const serverTypeCheck = evaluateDestinationTypeAndCompleteness({
       contract,
@@ -3929,13 +4957,48 @@ export function validateServerApprovalPreconditions({
       continue;
     }
 
-    if (contract.owner === "PRODUCTVARIANT") {
+    if (precond.owner !== undefined && precond.owner !== null && precond.owner !== contract.owner) {
+      blockedByDestination[rawDestKey] =
+        `Owner mismatch on "${destKey}": approval bound "${String(precond.owner)}" vs. contract owner "${contract.owner}".`;
+      continue;
+    }
+
+    if (requiresSingleVariantTargetBinding(contract)) {
       if (
         !isExactProductVariantGid(precond.variantId) ||
         precond.variantId !== serverObs.variantId
       ) {
         blockedByDestination[rawDestKey] =
           `Variant target mismatch on "${destKey}": approval bound "${String(precond.variantId ?? "none")}" vs. live single variant "${String(serverObs.variantId ?? "none")}".`;
+        continue;
+      }
+    }
+
+    if (contract.destinationKey === "native_shipping_weight") {
+      if (!CANONICAL_DECIMAL_NUMBER_REGEX.test(submittedVal)) {
+        blockedByDestination[rawDestKey] =
+          `Submitted value for "native_shipping_weight" ("${submittedVal}") is not a canonical non-negative OUNCES decimal string.`;
+        continue;
+      }
+      const weightCheck = serializeVerifiedInventoryShippingWeightOunces({
+        value: Number(submittedVal),
+        unit: "OUNCES"
+      });
+      if (!weightCheck.valid || weightCheck.canonicalOuncesString !== submittedVal) {
+        blockedByDestination[rawDestKey] =
+          weightCheck.error ||
+          `Submitted value for "native_shipping_weight" ("${submittedVal}") is not in canonical OUNCES decimal form.`;
+        continue;
+      }
+    }
+
+    if (contract.destinationKey === "native_image_alt") {
+      const mediaAltCheck = inspectAndValidateProposedMediaAltCollectionJson(
+        submittedVal,
+        serverObs
+      );
+      if (!mediaAltCheck.valid) {
+        blockedByDestination[rawDestKey] = mediaAltCheck.reason;
         continue;
       }
     }
@@ -4041,8 +5104,8 @@ export function validateServerApprovalPreconditions({
 }
 
 /**
- * Honest stage-aware cancellation descriptor.
- * Never promises universal Undo or rollback of already-dispatched/committed writes.
+- Honest stage-aware cancellation descriptor.
+- Never promises universal Undo or rollback of already-dispatched/committed writes.
  */
 export function describeRepairCancellationBounds(stage = "pre_submit") {
   const normalizedStage =
@@ -4120,11 +5183,11 @@ function formatBoundedReceiptValuePreview(rawVal, maxChars = 96) {
 }
 
 /**
- * Honest before/after outcome & receipt classifier shared by server write receipts
- * and client save reports. Explicitly separates SAVED, FAILED, PARTIAL, UNCONFIRMED,
- * NO_CHANGES_REQUIRED, NO_WRITE_PREFLIGHT_PASSED, FENCE_REJECTED_NO_WRITE, and
- * PRECONDITION_BLOCKED_NO_WRITE, and surfaces `15455045550331` category-bypass
- * and fixture-remnant metadata instead of masking them.
+- Honest before/after outcome & receipt classifier shared by server write receipts
+- and client save reports. Explicitly separates SAVED, FAILED, PARTIAL, UNCONFIRMED,
+- NO_CHANGES_REQUIRED, NO_WRITE_PREFLIGHT_PASSED, FENCE_REJECTED_NO_WRITE, and
+- PRECONDITION_BLOCKED_NO_WRITE, and surfaces `15455045550331` category-bypass
+- and fixture-remnant metadata instead of masking them.
  */
 export function buildRepairOutcomeReceiptSummary({
   productId = null,
@@ -4416,11 +5479,11 @@ export function buildRepairOutcomeReceiptSummary({
 }
 
 /**
- * Pure dirty-draft-preserving working-state reconciler for external baseline reloads.
- * - NEVER deletes or overwrites non-empty dirty drafts in `proposedMapForProduct`.
- * - Re-validates existing `approvalsMapForProduct` and `keepOriginalMapForProduct`
- *   entries against `nextBaselineSnapshot` so only stale approvals/decisions whose
- *   underlying Shopify field signature drifted are retired for re-review.
+- Pure dirty-draft-preserving working-state reconciler for external baseline reloads.
+- - NEVER deletes or overwrites non-empty dirty drafts in `proposedMapForProduct`.
+- - Re-validates existing `approvalsMapForProduct` and `keepOriginalMapForProduct`
+-   entries against `nextBaselineSnapshot` so only stale approvals/decisions whose
+-   underlying Shopify field signature drifted are retired for re-review.
  */
 export function reconcileWorkingStateAcrossBaselineRefresh({
   productId,
@@ -4428,7 +5491,9 @@ export function reconcileWorkingStateAcrossBaselineRefresh({
   nextBaselineSnapshot,
   proposedMapForProduct = {},
   approvalsMapForProduct = {},
-  keepOriginalMapForProduct = {}
+  keepOriginalMapForProduct = {},
+  policyContext = null,
+  allowClonePolicyHeldFields = undefined
 } = {}) {
   const safeProposed = isPlainRecordObject(proposedMapForProduct)
     ? { ...proposedMapForProduct }
@@ -4452,12 +5517,26 @@ export function reconcileWorkingStateAcrossBaselineRefresh({
     });
   }
 
+  const effectivePolicyContext = buildContractPolicyContext(
+    productId,
+    policyContext,
+    allowClonePolicyHeldFields
+  );
+
   const externallyChangedDestinations = [];
   if (isPlainRecordObject(previousBaselineSnapshot)) {
     for (let i = 0; i < BENCH_V2_FIELD_CONTRACTS.length; i += 1) {
       const destKey = BENCH_V2_FIELD_CONTRACTS[i].destinationKey;
-      const prevObs = buildBaselineObservation(previousBaselineSnapshot, destKey);
-      const nextObs = buildBaselineObservation(nextBaselineSnapshot, destKey);
+      const prevObs = buildBaselineObservation(
+        previousBaselineSnapshot,
+        destKey,
+        effectivePolicyContext
+      );
+      const nextObs = buildBaselineObservation(
+        nextBaselineSnapshot,
+        destKey,
+        effectivePolicyContext
+      );
       if (prevObs.signature !== nextObs.signature) {
         externallyChangedDestinations.push(destKey);
       }
@@ -4474,7 +5553,8 @@ export function reconcileWorkingStateAcrossBaselineRefresh({
         productId,
         destinationKey: destKey,
         currentProposedValue: currentPropVal,
-        baselineSnapshot: nextBaselineSnapshot
+        baselineSnapshot: nextBaselineSnapshot,
+        policyContext: effectivePolicyContext
       })
     ) {
       nextKeepOriginalMap[destKey] = keepRec;
@@ -4503,7 +5583,8 @@ export function reconcileWorkingStateAcrossBaselineRefresh({
         allowExplicitReferenceListReplacement: allowExplicitReplacement,
         rawProposalEntry: rawPropEntry,
         proposedMapForProduct: safeProposed,
-        keepOriginalMapForProduct: nextKeepOriginalMap
+        keepOriginalMapForProduct: nextKeepOriginalMap,
+        policyContext: effectivePolicyContext
       })
     ) {
       nextApprovalsMap[destKey] = approvalRec;
@@ -4516,13 +5597,25 @@ export function reconcileWorkingStateAcrossBaselineRefresh({
   for (const [destKey, rawPropEntry] of Object.entries(safeProposed)) {
     const propVal = getProposalValueString(rawPropEntry);
     if (isBlankOrWhitespaceOnly(propVal)) continue;
-    const nextObs = buildBaselineObservation(nextBaselineSnapshot, destKey);
-    if (
-      nextObs.evidenceAvailable &&
-      nextObs.presence === "present" &&
-      typeof nextObs.rawValue === "string" &&
-      nextObs.rawValue === propVal
-    ) {
+    const nextObs = buildBaselineObservation(
+      nextBaselineSnapshot,
+      destKey,
+      effectivePolicyContext
+    );
+    if (!nextObs.evidenceAvailable || nextObs.presence !== "present") continue;
+
+    if (destKey === "native_image_alt" && effectivePolicyContext) {
+      const mediaCheck = inspectAndValidateProposedMediaAltCollectionJson(
+        propVal,
+        nextObs
+      );
+      if (mediaCheck.valid && mediaCheck.isUnchangedFromStored) {
+        draftsNowMatchingSavedDestinations.push(destKey);
+      }
+      continue;
+    }
+
+    if (typeof nextObs.rawValue === "string" && nextObs.rawValue === propVal) {
       draftsNowMatchingSavedDestinations.push(destKey);
     }
   }

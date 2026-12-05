@@ -27,9 +27,13 @@ import {
   BENCH_V2_BATCH_1_WRITABLE_DESTINATIONS,
   BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID,
   BENCH_V2_CANYON_RED_SOURCE_PRODUCT_GID,
+  BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID,
+  BENCH_V2_CLONE_POLICY_EXCEPTION_FLAG_FIELD,
   BENCH_V2_CLONE_FIXTURE_REMNANT_LIST,
   BENCH_V2_EXECUTION_MODES,
   BENCH_V2_CHANNEL_FLOW_TELEMETRY_MODE,
+  buildContractPolicyContext,
+  resolveEffectiveFieldContract,
   checkExistingWriterStringFidelity,
   isExactProductGid,
   getFieldContractByDestination,
@@ -38,6 +42,7 @@ import {
   evaluateAiHardwareLengthSupport,
   createExactValueApprovalRecord,
   createKeepOriginalRecord,
+  isKeepOriginalRecordValid,
   canonicalizeSubmittedRepairKey,
   parseTestExecutionContext,
   describeRepairCancellationBounds,
@@ -623,6 +628,7 @@ function BenchV2ChannelFlowInspectorSection({
   isSwitchingSelectedProduct,
   currentProposedMap,
   currentApprovalsMap,
+  currentAiScanReport = null,
   onLoadReferenceChoices,
   onStageVerifiedReferenceRemedy
 }) {
@@ -1031,6 +1037,38 @@ function BenchV2ChannelFlowInspectorSection({
       activeProductHeadline
     ]
   );
+
+  // Publish session Channel Flow snapshot once per completed AI scan on the active product
+  // when the Inspector is open so Inspector visibility reflects post-scan state without loops.
+  const publishedScanRequestKeyRef = useRef(null);
+  useEffect(() => {
+    if (!isInspectorOpen || !effectiveBaselineForEval || isAnyOperationBusy || isSwitchingSelectedProduct) {
+      return;
+    }
+    const scanReqId =
+      currentAiScanReport &&
+      currentAiScanReport.productId === activeProductId &&
+      typeof currentAiScanReport.requestId === "string" &&
+      currentAiScanReport.requestId.trim() !== ""
+        ? `${activeProductId}::${baselineRevisionKey}::${currentAiScanReport.requestId.trim()}`
+        : null;
+    if (!scanReqId || publishedScanRequestKeyRef.current === scanReqId) {
+      return;
+    }
+    publishedScanRequestKeyRef.current = scanReqId;
+    void publishSessionChannelFlowReport({
+      triggerLabel: "post_scan_inspector_visibility"
+    });
+  }, [
+    isInspectorOpen,
+    effectiveBaselineForEval,
+    isAnyOperationBusy,
+    isSwitchingSelectedProduct,
+    currentAiScanReport,
+    activeProductId,
+    baselineRevisionKey,
+    publishSessionChannelFlowReport
+  ]);
 
   const handleApplySnapshotJson = (e) => {
     if (e && typeof e.preventDefault === "function") e.preventDefault();
@@ -2493,6 +2531,7 @@ export default function BenchV2Route() {
 
   // 13. Explicit Operator-Controlled Clone Test Mode State (Default OFF; NEVER inferred from title)
   const [isCloneTestModeEnabled, setIsCloneTestModeEnabled] = useState(false);
+  const [allowClonePolicyHeldFieldsFlag, setAllowClonePolicyHeldFieldsFlag] = useState(false);
   const [allowCloneTestTitleUpdate, setAllowCloneTestTitleUpdate] = useState(false);
   const [cloneTestJobIdInput, setCloneTestJobIdInput] = useState("");
   const [cloneTestAllowedDestinationsInput, setCloneTestAllowedDestinationsInput] = useState("");
@@ -2506,6 +2545,20 @@ export default function BenchV2Route() {
   const lastAppliedBaselineIdentityByProductRef = useRef(new Map());
   const isWriterBusyBridgeRef = useRef(false);
   const activeSaveProductIdBridgeRef = useRef(null);
+
+  const effectiveClonePolicyContext = React.useMemo(
+    () =>
+      buildContractPolicyContext(
+        activeProductId,
+        null,
+        isCloneTestModeEnabled && allowClonePolicyHeldFieldsFlag === true
+          ? true
+          : false
+      ),
+    [activeProductId, isCloneTestModeEnabled, allowClonePolicyHeldFieldsFlag]
+  );
+
+  const effectiveAllowClonePolicyHeldFields = Boolean(effectiveClonePolicyContext);
 
   const cloneTestAllowedDestinationsValidation = React.useMemo(() => {
     if (!isCloneTestModeEnabled) {
@@ -2542,13 +2595,17 @@ export default function BenchV2Route() {
         continue;
       }
       const canon = canonicalizeSubmittedRepairKey(segment);
-      const contract = canon ? getFieldContractByDestination(canon) : null;
-      if (
-        !canon ||
-        !contract ||
-        contract.isWritableInBatch1 !== true ||
-        !BENCH_V2_BATCH_1_WRITABLE_DESTINATIONS.has(canon)
-      ) {
+      const contract = canon
+        ? resolveEffectiveFieldContract(canon, effectiveClonePolicyContext)
+        : null;
+      const isWritableInCloneCtx = Boolean(
+        contract &&
+          contract.isWritableInBatch1 === true &&
+          (BENCH_V2_BATCH_1_WRITABLE_DESTINATIONS.has(canon) ||
+            (effectiveClonePolicyContext &&
+              contract.isClonePolicyExceptionActive === true))
+      );
+      if (!canon || !isWritableInCloneCtx) {
         invalidTokens.push(
           canon && canon !== segment ? `${segment} (-> ${canon})` : segment
         );
@@ -2587,7 +2644,11 @@ export default function BenchV2Route() {
       invalidTokens: Object.freeze([]),
       errorMessage: null
     });
-  }, [isCloneTestModeEnabled, cloneTestAllowedDestinationsInput]);
+  }, [
+    isCloneTestModeEnabled,
+    cloneTestAllowedDestinationsInput,
+    effectiveClonePolicyContext
+  ]);
 
   const activeTestExecutionContext = React.useMemo(() => {
     if (!isCloneTestModeEnabled) {
@@ -2612,6 +2673,10 @@ export default function BenchV2Route() {
       allowedProductId: BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID,
       allowedDestinations: resolvedAllowedDestinations,
       allowCloneTitleUpdate: Boolean(allowCloneTestTitleUpdate),
+      [BENCH_V2_CLONE_POLICY_EXCEPTION_FLAG_FIELD]: Boolean(
+        activeProductId === BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID &&
+          allowClonePolicyHeldFieldsFlag === true
+      ),
       allowExplicitFixtureRemnantRemoval: false,
       approvedFixtureRemnantRemovals: [],
       jobId: cleanJobId ? cleanJobId.slice(0, 120) : null
@@ -2619,6 +2684,8 @@ export default function BenchV2Route() {
   }, [
     isCloneTestModeEnabled,
     allowCloneTestTitleUpdate,
+    allowClonePolicyHeldFieldsFlag,
+    activeProductId,
     cloneTestJobIdInput,
     cloneTestAllowedDestinationsValidation
   ]);
@@ -2807,6 +2874,14 @@ export default function BenchV2Route() {
       const previousSnap = baselineByProductRef.current?.[pid] || null;
       lastAppliedBaselineIdentityByProductRef.current.set(pid, incomingIdentity);
 
+      const reconcilePolicyContext = buildContractPolicyContext(
+        pid,
+        null,
+        isCloneTestModeEnabled && allowClonePolicyHeldFieldsFlag === true
+          ? true
+          : false
+      );
+
       if (previousSnap && previousSnap.productId === pid) {
         const prevToken = previousSnap.baselineRevisionToken || null;
         const nextToken = snap.baselineRevisionToken || null;
@@ -2824,7 +2899,8 @@ export default function BenchV2Route() {
             nextBaselineSnapshot: snap,
             proposedMapForProduct: currentProdProposals,
             approvalsMapForProduct: currentProdApprovals,
-            keepOriginalMapForProduct: currentProdKeepOrig
+            keepOriginalMapForProduct: currentProdKeepOrig,
+            policyContext: reconcilePolicyContext
           });
 
           // Strictly preserve all dirty drafts in proposedByProduct; retire ONLY drifted approvals/keepOriginal
@@ -2916,7 +2992,7 @@ export default function BenchV2Route() {
         return prev;
       });
     },
-    []
+    [isCloneTestModeEnabled, allowClonePolicyHeldFieldsFlag]
   );
 
   useEffect(() => {
@@ -3008,6 +3084,16 @@ export default function BenchV2Route() {
   const isScanBlockingBusyRef = useRef(false);
   const ensureStandardizedReferenceChoicesLoadedOrInFlightRef = useRef(null);
 
+  const effectiveClonePolicyContextRef = useRef(effectiveClonePolicyContext);
+  effectiveClonePolicyContextRef.current = effectiveClonePolicyContext;
+  const effectiveAllowClonePolicyHeldFieldsRef = useRef(
+    effectiveAllowClonePolicyHeldFields
+  );
+  effectiveAllowClonePolicyHeldFieldsRef.current =
+    effectiveAllowClonePolicyHeldFields;
+  const activeTestExecutionContextRef = useRef(activeTestExecutionContext);
+  activeTestExecutionContextRef.current = activeTestExecutionContext;
+
   // 9D. Atomic JSON Draft Importer Hook & Replay Protection
   const {
     isJsonImportPanelOpen,
@@ -3034,7 +3120,13 @@ export default function BenchV2Route() {
     setProposedByProduct,
     approvalsByProductRef,
     keepOriginalByProductRef,
-    setClientPrevalidationBanner
+    setClientPrevalidationBanner,
+    activeTestExecutionContext,
+    activeTestExecutionContextRef,
+    policyContext: effectiveClonePolicyContext,
+    policyContextRef: effectiveClonePolicyContextRef,
+    allowClonePolicyHeldFields: effectiveAllowClonePolicyHeldFields,
+    allowClonePolicyHeldFieldsRef: effectiveAllowClonePolicyHeldFieldsRef
   });
 
   // 8. Save Request Tracking, Prevalidation, No-Write Preflight & Verified-Only Readback Controller Hook
@@ -3607,6 +3699,9 @@ export default function BenchV2Route() {
     setClientPrevalidationBanner(null);
     setIsProductPickerOpen(false);
     setIsJsonImportPanelOpen(false);
+    if (nextProductGid !== BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID) {
+      setAllowClonePolicyHeldFieldsFlag(false);
+    }
     const nextParams = new URLSearchParams(searchParams);
     nextParams.set("productId", nextProductGid);
     if (committedSearchQuery) {
@@ -3633,7 +3728,9 @@ export default function BenchV2Route() {
   ) => {
     setClientPrevalidationBanner(null);
     const exactString = typeof rawNewValue === "string" ? rawNewValue : String(rawNewValue ?? "");
-    const contract = getFieldContractByDestination(destinationKey);
+    const contract =
+      resolveEffectiveFieldContract(destinationKey, effectiveClonePolicyContext) ||
+      getFieldContractByDestination(destinationKey);
     const shouldBindExplicitReplacement = Boolean(
       allowExplicitReplacement === true &&
         contract?.namespace === "shopify" &&
@@ -3717,7 +3814,11 @@ export default function BenchV2Route() {
       return;
     }
 
-    const contract = getFieldContractByDestination(remedy.destinationKey);
+    const contract =
+      resolveEffectiveFieldContract(
+        remedy.destinationKey,
+        effectiveClonePolicyContextRef.current
+      ) || getFieldContractByDestination(remedy.destinationKey);
     if (
       !contract ||
       !contract.isWritableInBatch1 ||
@@ -3728,7 +3829,11 @@ export default function BenchV2Route() {
     }
 
     // Re-verify against live baseline observation that existing saved GIDs are preserved verbatim
-    const obs = buildBaselineObservation(latestSnap, remedy.destinationKey);
+    const obs = buildBaselineObservation(
+      latestSnap,
+      remedy.destinationKey,
+      effectiveClonePolicyContextRef.current
+    );
     if (!obs?.evidenceAvailable) return;
     const storedCheck = inspectStoredReferenceListRawValue(obs.rawValue);
     if (!storedCheck.valid) return;
@@ -3859,24 +3964,6 @@ export default function BenchV2Route() {
 
   /**
 - Handles selecting a preset option from the dropdown.
-- - For non-reference preset dropdowns: if no draft is currently staged and the
--   selected option matches the verified stored baseline value, does not stage
--   a redundant no-change draft and shows an info banner ("Already saved on product
--   (no change to approve)"); if an existing draft is returned to the stored baseline,
--   clears only that destination's draft and obsolete approval while preserving any
--   Keep Original decision.
-- - For `shopify.*` (`list.metaobject_reference`):
--   * When a draft is active (`row.hasProposalKey`), requires the active draft
--     to be a valid non-empty canonical GID list (never silently falling back to
--     `storedCheck.gids` on invalid/empty drafts) and appends `selectedGids` to
--     the active draft list without re-seeding removed saved GIDs.
--   * When no draft is active, seeds from `storedCheck.gids` and appends `selectedGids`.
--   * When the resulting `nextSerialized` equals the stored baseline (`!stillOmitsStoredGid`
--     and identical GID sequence/raw JSON): if no draft is active, omits redundant
--     staging and displays an info notice; if a draft was active, clears that draft
--     and its now-obsolete approval while preserving any Keep Original record.
--   * Preserves `allowExplicitReferenceListReplacement` when the resulting list
--     still omits a saved baseline GID from an explicit operator removal.
    */
   const handleSelectPresetOption = (row, selectedOptionValue) => {
     const destKey = row.contract.destinationKey;
@@ -4114,7 +4201,8 @@ export default function BenchV2Route() {
       allowExplicitReferenceListReplacement: allowExplicitReplacement,
       rawProposalEntry: rawPropEntry,
       proposedMapForProduct: latestProposedMap,
-      keepOriginalMapForProduct: nextKeepOriginalMapForApproval
+      keepOriginalMapForProduct: nextKeepOriginalMapForApproval,
+      policyContext: effectiveClonePolicyContext
     });
 
     if (!created.ok || !created.record) {
@@ -4183,8 +4271,14 @@ export default function BenchV2Route() {
     let rejectedTargetValue = exactStagedProposalValue;
 
     if (!hasProposalKey) {
-      const contract = getFieldContractByDestination(destinationKey);
-      const baselineObs = buildBaselineObservation(currentBaseline, destinationKey);
+      const contract =
+        resolveEffectiveFieldContract(destinationKey, effectiveClonePolicyContext) ||
+        getFieldContractByDestination(destinationKey);
+      const baselineObs = buildBaselineObservation(
+        currentBaseline,
+        destinationKey,
+        effectiveClonePolicyContext
+      );
       const verifiedInLastSave = Boolean(
         lastSaveReport &&
           lastSaveReport.productId === activeProductId &&
@@ -4197,7 +4291,10 @@ export default function BenchV2Route() {
         hasProposalKey: false,
         proposedValue: "",
         scanProposalMeta: currentScanProposalsMetaMap[destinationKey] || null,
-        verifiedInLastSave
+        verifiedInLastSave,
+        currentBaseline,
+        activeProductId,
+        policyContext: effectiveClonePolicyContext
       });
       if (actionableScanMeta && typeof actionableScanMeta.candidateValue === "string") {
         rejectedTargetValue = actionableScanMeta.candidateValue.trim();
@@ -4208,7 +4305,8 @@ export default function BenchV2Route() {
       productId: activeProductId,
       destinationKey,
       rejectedProposedValue: rejectedTargetValue,
-      baselineSnapshot: currentBaseline
+      baselineSnapshot: currentBaseline,
+      policyContext: effectiveClonePolicyContext
     });
 
     if (!created.ok || !created.record) {
@@ -4270,7 +4368,7 @@ export default function BenchV2Route() {
     lastSaveReport,
     activeFilter,
     isRefChoicesBusy,
-    drawerGroups: BENCH_V2_DRAWER_GROUPS
+    policyContext: effectiveClonePolicyContext
   });
 
   const hasBaselineErrors = Boolean(
@@ -4319,8 +4417,38 @@ export default function BenchV2Route() {
     selectionError: loaderData?.selectionError || null,
     loadError: loaderData?.loadError || null,
     clientPrevalidationBanner,
-    plainDrawerTitles: PLAIN_DRAWER_TITLES
+    plainDrawerTitles: PLAIN_DRAWER_TITLES,
+    policyContext: effectiveClonePolicyContext,
+    allowClonePolicyHeldFields: effectiveAllowClonePolicyHeldFields
   });
+
+  // Automatic post-scan working-state publication (once per completed scan on active product)
+  // without loops, duplicate publishers, or clearing staged drafts.
+  const publishedPostScanKeyRef = useRef(null);
+  useEffect(() => {
+    if (
+      !currentAiScanReport ||
+      currentAiScanReport.productId !== activeProductId ||
+      typeof currentAiScanReport.requestId !== "string" ||
+      currentAiScanReport.requestId.trim() === ""
+    ) {
+      return;
+    }
+    const scanPubKey = `${activeProductId}::${currentAiScanReport.requestId.trim()}`;
+    if (publishedPostScanKeyRef.current === scanPubKey) {
+      return;
+    }
+    if (!telemetrySyncStatus.canSyncCurrentProduct) {
+      return;
+    }
+    publishedPostScanKeyRef.current = scanPubKey;
+    void handleSyncForSidekick();
+  }, [
+    currentAiScanReport,
+    activeProductId,
+    telemetrySyncStatus.canSyncCurrentProduct,
+    handleSyncForSidekick
+  ]);
 
   const pickerItems = Array.isArray(pickerPageState?.items) ? pickerPageState.items : [];
   const isSelectedProductInCurrentPickerPage = pickerItems.some(
@@ -4752,7 +4880,13 @@ export default function BenchV2Route() {
                   type="checkbox"
                   checked={isCloneTestModeEnabled}
                   disabled={isWriterBusy}
-                  onChange={(e) => setIsCloneTestModeEnabled(e.target.checked)}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setIsCloneTestModeEnabled(checked);
+                    if (!checked) {
+                      setAllowClonePolicyHeldFieldsFlag(false);
+                    }
+                  }}
                   style={{ width: "18px", height: "18px" }}
                 />
                 <span>
@@ -4763,6 +4897,47 @@ export default function BenchV2Route() {
                   })
                 </span>
               </label>
+
+              {isCloneTestModeEnabled && (
+                <label
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: "6px",
+                    fontWeight: 600,
+                    fontSize: "14px",
+                    color: "#0f172a",
+                    cursor:
+                      isWriterBusy ||
+                      activeProductId !== BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID
+                        ? "not-allowed"
+                        : "pointer"
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={
+                      activeProductId === BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID &&
+                      allowClonePolicyHeldFieldsFlag === true
+                    }
+                    disabled={
+                      isWriterBusy ||
+                      activeProductId !== BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID
+                    }
+                    onChange={(e) =>
+                      setAllowClonePolicyHeldFieldsFlag(
+                        Boolean(
+                          e.target.checked &&
+                            activeProductId === BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID
+                        )
+                      )
+                    }
+                  />
+                  <span>
+                    Allow 10 Clone Policy-Held Fields (15455045550331 only)
+                  </span>
+                </label>
+              )}
 
               {!isActiveProductAuthorizedTestClone && (
                 <button
@@ -5098,6 +5273,7 @@ export default function BenchV2Route() {
           isSwitchingSelectedProduct={isForegroundProductSwitchLoading}
           currentProposedMap={currentProposedMap}
           currentApprovalsMap={currentApprovalsMap}
+          currentAiScanReport={currentAiScanReport}
           onLoadReferenceChoices={handleLoadStandardizedReferenceChoices}
           onStageVerifiedReferenceRemedy={handleStageVerifiedFlowReferenceRemedy}
         />
@@ -5133,6 +5309,17 @@ export default function BenchV2Route() {
           handleDismissAiAlternative={handleDismissAiAlternative}
           handleToggleApproval={handleToggleApproval}
           handleToggleKeepOriginal={handleToggleKeepOriginal}
+          policyContext={effectiveClonePolicyContext}
+          allowClonePolicyHeldFields={
+            effectiveAllowClonePolicyHeldFields ? true : undefined
+          }
+          currentProposedMap={currentProposedMap}
+          currentAiAlternativesMap={currentAiAlternativesMap}
+          currentApprovalsMap={currentApprovalsMap}
+          currentKeepOriginalMap={currentKeepOriginalMap}
+          currentScanProposalsMetaMap={currentScanProposalsMetaMap}
+          retainedFieldEditorsByProduct={retainedFieldEditorsByProduct}
+          lastSaveReport={lastSaveReport}
         />
       </div>
     </div>

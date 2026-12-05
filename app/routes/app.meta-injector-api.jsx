@@ -16,14 +16,24 @@ import {
   BENCH_V2_CONNECTED_VARIANT_DESTINATIONS as BENCH_V2_OPT_IN_VARIANT_DESTINATIONS,
   BENCH_V2_CONNECTED_STANDARDIZED_DESTINATIONS as BENCH_V2_OPT_IN_STANDARDIZED_DESTINATIONS,
   REVIEWED_EXACT_DESTINATION_TYPE_CONTRACTS,
+  BENCH_V2_CANYON_RED_SOURCE_PRODUCT_GID,
   BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID,
+  BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID,
+  BENCH_V2_CLONE_POLICY_EXCEPTION_FLAG_FIELD,
+  BENCH_V2_CLONE_TEST_UNLOCKABLE_POLICY_DESTINATIONS,
   BENCH_V2_TEST_CONTEXT_FIELD,
   BENCH_V2_APPROVAL_PRECONDITIONS_FIELD,
   BENCH_V2_EXECUTION_MODE_FIELD,
   BENCH_V2_EXECUTION_MODES,
   BENCH_V2_REPAIR_RECEIPT_TELEMETRY_MODE,
+  buildContractPolicyContext,
+  resolveEffectiveFieldContract,
   isExactProductGid,
   isExactProductVariantGid,
+  isExactMediaImageGid,
+  serializeVerifiedInventoryShippingWeightOunces,
+  inspectAndSerializeBaselineMediaAltCollection,
+  inspectAndValidateProposedMediaAltCollectionJson,
   inspectStoredReferenceListRawValue,
   buildBaselineObservation,
   isPlainTextProposalRejectedForContract,
@@ -100,6 +110,136 @@ function resolveTelemetryReceiptProductGid({
   return null;
 }
 
+/**
+- Fail-closed server-side clone/source media isolation check.
+- Returns `verified: false` unless actual server-side verification proves a
+- non-empty set of verified clone `MediaImage` GIDs with zero overlap against
+- the source Canyon Red product's media GIDs and complete enumeration on both.
+- Never accepts client assertions, product membership alone, or source-only
+- GID disjointness without complete both-side server verification.
+ */
+async function evaluateServerVerifiedCloneMediaIsolation({
+  admin,
+  cloneProductId,
+  cloneMediaComplete,
+  cloneMediaEdges,
+  sourceProductId = BENCH_V2_CANYON_RED_SOURCE_PRODUCT_GID
+}) {
+  if (
+    !admin ||
+    typeof admin.graphql !== "function" ||
+    cloneProductId !== BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID ||
+    cloneMediaComplete !== true ||
+    !Array.isArray(cloneMediaEdges) ||
+    cloneMediaEdges.length === 0
+  ) {
+    return Object.freeze({
+      verified: false,
+      reason:
+        "Server-side clone/source MediaImage isolation is not verified: clone media enumeration is incomplete or empty."
+    });
+  }
+
+  const cloneMediaIds = [];
+  for (let i = 0; i < cloneMediaEdges.length; i += 1) {
+    const mId =
+      typeof cloneMediaEdges[i]?.node?.id === "string"
+        ? cloneMediaEdges[i].node.id.trim()
+        : "";
+    if (!isExactMediaImageGid(mId) || cloneMediaIds.includes(mId)) {
+      return Object.freeze({
+        verified: false,
+        reason:
+          "Server-side clone/source MediaImage isolation is not verified: clone media edges contain duplicate, missing, or non-MediaImage GIDs."
+      });
+    }
+    cloneMediaIds.push(mId);
+  }
+
+  if (!isExactProductGid(sourceProductId) || sourceProductId === cloneProductId) {
+    return Object.freeze({
+      verified: false,
+      reason:
+        "Server-side clone/source MediaImage isolation is not verified: invalid or self-matching source product GID."
+    });
+  }
+
+  try {
+    const sourceRes = await admin.graphql(
+      `
+        query getSourceProductMediaForIsolationCheck($id: ID!) {
+          product(id: $id) {
+            id
+            media(first: 250) {
+              pageInfo { hasNextPage endCursor }
+              edges {
+                node {
+                  ... on MediaImage { id }
+                }
+              }
+            }
+          }
+        }
+      `,
+      { variables: { id: sourceProductId } }
+    );
+    const sourceJson = await sourceRes.json();
+    if (sourceJson?.errors?.length) {
+      return Object.freeze({
+        verified: false,
+        reason: `Server-side clone/source MediaImage isolation unverified: failed querying source product media (${sourceJson.errors.map((e) => e.message).join("; ")}).`
+      });
+    }
+
+    const srcProduct = sourceJson?.data?.product;
+    const srcMediaConn = srcProduct?.media;
+    if (
+      !srcProduct ||
+      srcProduct.id !== sourceProductId ||
+      !srcMediaConn ||
+      !Array.isArray(srcMediaConn.edges) ||
+      srcMediaConn.pageInfo?.hasNextPage !== false
+    ) {
+      return Object.freeze({
+        verified: false,
+        reason:
+          "Server-side clone/source MediaImage isolation unverified: source product media read was incomplete or paginated."
+      });
+    }
+
+    const sourceMediaSet = new Set();
+    for (let i = 0; i < srcMediaConn.edges.length; i += 1) {
+      const sId =
+        typeof srcMediaConn.edges[i]?.node?.id === "string"
+          ? srcMediaConn.edges[i].node.id.trim()
+          : "";
+      if (isExactMediaImageGid(sId)) {
+        sourceMediaSet.add(sId);
+      }
+    }
+
+    const sharedIds = cloneMediaIds.filter((cId) => sourceMediaSet.has(cId));
+    if (sharedIds.length > 0) {
+      return Object.freeze({
+        verified: false,
+        reason: `Server-side clone/source MediaImage isolation failed: clone shares MediaImage ID(s) [${sharedIds.join(", ")}] with source product ${sourceProductId}.`
+      });
+    }
+
+    // Fail closed until a dedicated clone-only isolated media asset set is confirmed on server.
+    return Object.freeze({
+      verified: false,
+      reason:
+        "Server-side clone/source MediaImage isolation is not verified for clone media assets; actual media alt writes remain fail-closed."
+    });
+  } catch (isoErr) {
+    return Object.freeze({
+      verified: false,
+      reason: `Server-side clone/source MediaImage isolation check failed: ${isoErr?.message || "unknown error"}.`
+    });
+  }
+}
+
 function buildBeforeValuesByDestinationSnapshot({
   trackedDestinations = [],
   hasNativeTitleBaseline = false,
@@ -113,12 +253,15 @@ function buildBeforeValuesByDestinationSnapshot({
   variantsEnumerationComplete = false,
   variantCount = null,
   rawPrimaryVariantPrice = undefined,
+  hasPrimaryVariantInventoryItemBaseline = false,
+  rawPrimaryVariantShippingWeight = undefined,
   hasMetafieldsBaseline = false,
   currentMetafields = {},
   variantMetafieldsReadComplete = false,
   currentVariantMetafields = null,
   mediaEdges = [],
-  hasMediaBaseline = false
+  hasMediaBaseline = false,
+  mediaPaginationComplete = false
 } = {}) {
   const out = {};
   const safeTracked = Array.isArray(trackedDestinations) ? trackedDestinations : [];
@@ -142,8 +285,30 @@ function buildBeforeValuesByDestinationSnapshot({
         typeof rawPrimaryVariantPrice === "string"
           ? rawPrimaryVariantPrice
           : undefined;
+    } else if (destKey === "native_image_alt") {
+      if (!hasMediaBaseline || !mediaPaginationComplete || !Array.isArray(mediaEdges)) {
+        out[destKey] = undefined;
+      } else if (mediaEdges.length === 0) {
+        out[destKey] = null;
+      } else {
+        const serializedEntries = [];
+        let allValid = true;
+        for (let mIdx = 0; mIdx < mediaEdges.length; mIdx += 1) {
+          const mNode = mediaEdges[mIdx]?.node;
+          const mId = typeof mNode?.id === "string" ? mNode.id.trim() : "";
+          if (!isExactMediaImageGid(mId) || (typeof mNode?.alt !== "string" && mNode?.alt !== null)) {
+            allValid = false;
+            break;
+          }
+          serializedEntries.push({
+            imageId: mId,
+            altText: mNode.alt === null ? "" : mNode.alt
+          });
+        }
+        out[destKey] = allValid ? JSON.stringify(serializedEntries) : undefined;
+      }
     } else if (destKey.startsWith("native_image_alts_")) {
-      if (!hasMediaBaseline || !Array.isArray(mediaEdges)) {
+      if (!hasMediaBaseline || !mediaPaginationComplete || !Array.isArray(mediaEdges)) {
         out[destKey] = undefined;
       } else {
         const mediaGid = destKey.slice("native_image_alts_".length);
@@ -159,7 +324,23 @@ function buildBeforeValuesByDestinationSnapshot({
         out[destKey] = null;
       }
     } else if (destKey === "native_shipping_weight") {
-      out[destKey] = undefined;
+      if (
+        !variantsEnumerationComplete ||
+        variantCount !== 1 ||
+        !hasPrimaryVariantInventoryItemBaseline
+      ) {
+        out[destKey] = undefined;
+      } else if (
+        rawPrimaryVariantShippingWeight &&
+        typeof rawPrimaryVariantShippingWeight === "object"
+      ) {
+        const ser = serializeVerifiedInventoryShippingWeightOunces(
+          rawPrimaryVariantShippingWeight
+        );
+        out[destKey] = ser.valid ? ser.canonicalOuncesString : undefined;
+      } else {
+        out[destKey] = rawPrimaryVariantShippingWeight === null ? null : undefined;
+      }
     } else {
       if (!hasMetafieldsBaseline || !currentMetafields) {
         out[destKey] = undefined;
@@ -196,7 +377,12 @@ function buildAfterValuesByDestinationSnapshot({
     ? writerPayload.currentVariantMetafields
     : null;
   const mediaEdges = Array.isArray(nt?.media?.edges) ? nt.media.edges : null;
-  const mediaComplete = Boolean(nt && !unverifiedNative.includes("media") && mediaEdges);
+  const mediaComplete = Boolean(
+    nt &&
+      !unverifiedNative.includes("media") &&
+      nt.media?.pageInfo?.hasNextPage !== true &&
+      mediaEdges
+  );
 
   const safeTracked = Array.isArray(trackedDestinations) ? trackedDestinations : [];
   for (let i = 0; i < safeTracked.length; i += 1) {
@@ -231,6 +417,28 @@ function buildAfterValuesByDestinationSnapshot({
         nt && !unverifiedNative.includes("price") && typeof nt.price === "string"
           ? nt.price
           : undefined;
+    } else if (destKey === "native_image_alt") {
+      if (!mediaComplete) {
+        out[destKey] = undefined;
+      } else if (mediaEdges.length === 0) {
+        out[destKey] = null;
+      } else {
+        const serializedEntries = [];
+        let allValid = true;
+        for (let mIdx = 0; mIdx < mediaEdges.length; mIdx += 1) {
+          const mNode = mediaEdges[mIdx]?.node;
+          const mId = typeof mNode?.id === "string" ? mNode.id.trim() : "";
+          if (!isExactMediaImageGid(mId) || (typeof mNode?.alt !== "string" && mNode?.alt !== null)) {
+            allValid = false;
+            break;
+          }
+          serializedEntries.push({
+            imageId: mId,
+            altText: mNode.alt === null ? "" : mNode.alt
+          });
+        }
+        out[destKey] = allValid ? JSON.stringify(serializedEntries) : undefined;
+      }
     } else if (destKey.startsWith("native_image_alts_")) {
       if (!mediaComplete) {
         out[destKey] = undefined;
@@ -270,9 +478,9 @@ function buildAfterValuesByDestinationSnapshot({
 }
 
 /**
- * Best-effort non-fatal receipt publisher into the authenticated shop-scoped
- * Sidekick report cache. Cache publication errors NEVER throw, NEVER trigger
- * mutation retries, and NEVER alter or downgrade committed Shopify write status.
+- Best-effort non-fatal receipt publisher into the authenticated shop-scoped
+- Sidekick report cache. Cache publication errors NEVER throw, NEVER trigger
+- mutation retries, and NEVER alter or downgrade committed Shopify write status.
  */
 function publishRepairReceiptToTelemetrySafe({
   authenticatedShop = "",
@@ -635,7 +843,8 @@ export const action = async ({ request }) => {
           nativeChanges,
           legacyKeysToRemove,
           rawApprovalPreconditions,
-          requireLiveServerProductRead: false
+          requireLiveServerProductRead: false,
+          serverVerifiedCloneMediaIsolation: false
         });
 
         if (!preLookupFence.allowed) {
@@ -731,9 +940,23 @@ export const action = async ({ request }) => {
               category { id fullName }
               variants(first: 2) {
                 pageInfo { hasNextPage }
-                edges { node { id price } }
+                edges {
+                  node {
+                    id
+                    price
+                    inventoryItem {
+                      measurement {
+                        weight {
+                          value
+                          unit
+                        }
+                      }
+                    }
+                  }
+                }
               }
-              media(first: 50) {
+              media(first: 250) {
+                pageInfo { hasNextPage endCursor }
                 edges {
                   node {
                     ... on MediaImage { id alt }
@@ -770,6 +993,49 @@ export const action = async ({ request }) => {
         ? { id: productNode.category.id || null, fullName: productNode.category.fullName || null }
         : null;
 
+      // Server-side clone policy-held exception context: active ONLY when the live
+      // server-verified product GID is exact `gid://shopify/Product/15455045550331`
+      // AND parsed `testExecutionContext.context.allowClonePolicyHeldFields === true`
+      // AND `isBenchV2OptIn === true`. Client flags alone never authorize policy exceptions.
+      const serverClonePolicyContext =
+        isBenchV2OptIn &&
+        earlyContextParse.isTestContextActive &&
+        earlyContextParse.contextValid &&
+        earlyContextParse.context?.allowClonePolicyHeldFields === true &&
+        resolvedServerProductId === BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID
+          ? buildContractPolicyContext(
+              BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID,
+              null,
+              true
+            )
+          : null;
+
+      const mediaConn = productNode?.media;
+      const mediaPaginationComplete = Boolean(
+        productLookupComplete &&
+          mediaConn &&
+          Array.isArray(mediaConn.edges) &&
+          typeof mediaConn.pageInfo?.hasNextPage === "boolean" &&
+          mediaConn.pageInfo.hasNextPage === false
+      );
+      const mediaEdges = Array.isArray(mediaConn?.edges) ? mediaConn.edges : [];
+
+      const hasMediaAltSubmitted = collectedSubmission.mediaAltDestinations.length > 0;
+      const cloneMediaIsolationCheck =
+        hasMediaAltSubmitted && resolvedServerProductId === BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID
+          ? await evaluateServerVerifiedCloneMediaIsolation({
+              admin,
+              cloneProductId: resolvedServerProductId,
+              cloneMediaComplete: mediaPaginationComplete,
+              cloneMediaEdges: mediaEdges,
+              sourceProductId: BENCH_V2_CANYON_RED_SOURCE_PRODUCT_GID
+            })
+          : Object.freeze({
+              verified: false,
+              reason:
+                "Server-side clone/source MediaImage isolation is not verified."
+            });
+
       // ── STAGE B: AUTHORITATIVE LIVE CLONE FENCE CHECK (VERIFIES LIVE SERVER ID & DRAFT STATUS) ──
       const liveFenceEvaluation = evaluateBoundedCloneTestFence({
         rawTestExecutionContext,
@@ -786,7 +1052,8 @@ export const action = async ({ request }) => {
         nativeChanges,
         legacyKeysToRemove,
         rawApprovalPreconditions,
-        requireLiveServerProductRead: true
+        requireLiveServerProductRead: true,
+        serverVerifiedCloneMediaIsolation: cloneMediaIsolationCheck.verified === true
       });
 
       if (!liveFenceEvaluation.allowed) {
@@ -954,12 +1221,40 @@ export const action = async ({ request }) => {
       const verifiedSingleVariantGid = hasVerifiedSingleVariantGid
         ? candidateSingleVariantGid
         : null;
+      const singleVariantNode =
+        variantsEnumerationComplete && variantCount === 1
+          ? variantsConn.edges[0]?.node || null
+          : null;
       const rawPrimaryVariantPrice =
-        variantsEnumerationComplete &&
-        variantCount === 1 &&
-        typeof variantsConn.edges[0]?.node?.price === "string"
-          ? variantsConn.edges[0].node.price
+        singleVariantNode && typeof singleVariantNode.price === "string"
+          ? singleVariantNode.price
           : undefined;
+      const hasPrimaryVariantInventoryItemBaseline = Boolean(
+        singleVariantNode &&
+          singleVariantNode.inventoryItem &&
+          typeof singleVariantNode.inventoryItem === "object" &&
+          singleVariantNode.inventoryItem.measurement &&
+          typeof singleVariantNode.inventoryItem.measurement === "object" &&
+          Object.prototype.hasOwnProperty.call(
+            singleVariantNode.inventoryItem.measurement,
+            "weight"
+          )
+      );
+      const rawPrimaryVariantWeight = hasPrimaryVariantInventoryItemBaseline
+        ? singleVariantNode.inventoryItem.measurement.weight
+        : undefined;
+      const rawPrimaryVariantShippingWeight =
+        rawPrimaryVariantWeight &&
+        typeof rawPrimaryVariantWeight === "object" &&
+        typeof rawPrimaryVariantWeight.value === "number" &&
+        typeof rawPrimaryVariantWeight.unit === "string"
+          ? {
+              value: rawPrimaryVariantWeight.value,
+              unit: rawPrimaryVariantWeight.unit
+            }
+          : rawPrimaryVariantWeight === null
+            ? null
+            : undefined;
 
       let variantTargetStatus = "unknown";
       if (!productLookupComplete || !variantsConn || typeof variantsConn.pageInfo?.hasNextPage !== "boolean") {
@@ -1098,12 +1393,15 @@ export const action = async ({ request }) => {
         variantsEnumerationComplete,
         variantCount,
         rawPrimaryVariantPrice,
+        hasPrimaryVariantInventoryItemBaseline,
+        rawPrimaryVariantShippingWeight,
         hasMetafieldsBaseline,
         currentMetafields,
         variantMetafieldsReadComplete,
         currentVariantMetafields,
-        mediaEdges: productNode?.media?.edges || [],
-        hasMediaBaseline
+        mediaEdges,
+        hasMediaBaseline,
+        mediaPaginationComplete
       });
 
       const activeCategoryBypassDestinations = Object.keys(
@@ -1143,6 +1441,10 @@ export const action = async ({ request }) => {
           variantTargetStatus,
           verifiedSingleVariantGid,
           rawPrimaryVariantPrice,
+          hasPrimaryVariantInventoryItemBaseline,
+          rawPrimaryVariantShippingWeight,
+          mediaEnumerationComplete: hasMediaBaseline ? mediaPaginationComplete : undefined,
+          mediaEdges: hasMediaBaseline ? mediaEdges : undefined,
           variantMetafieldsReadComplete,
           variantMetafieldsReadError,
           currentVariantMetafields,
@@ -1161,7 +1463,8 @@ export const action = async ({ request }) => {
         rawApprovalPreconditions,
         serverBaselineSnapshot: productLookupComplete
           ? serverBaselineSnapshotForPreconditions
-          : null
+          : null,
+        policyContext: serverClonePolicyContext
       });
 
       if (preconditionEvaluation.enforced && !preconditionEvaluation.ok) {
@@ -1407,6 +1710,105 @@ export const action = async ({ request }) => {
             continue;
           }
 
+          if (destKey === "native_shipping_weight") {
+            if (!serverClonePolicyContext) {
+              preflightBlockedFields["native_shipping_weight"] =
+                "Shipping weight changes are task-restricted read-only unless authorized on Stage Test clone with allowClonePolicyHeldFields === true.";
+              continue;
+            }
+            const shipObs = buildBaselineObservation(
+              serverBaselineSnapshotForPreconditions,
+              "native_shipping_weight",
+              serverClonePolicyContext
+            );
+            if (!shipObs.evidenceAvailable) {
+              preflightBlockedFields["native_shipping_weight"] =
+                shipObs.destinationDefError ||
+                `Single-variant shipping weight baseline is unavailable or incomplete (${shipObs.presence}).`;
+              continue;
+            }
+            if (!callerVariantTargetId || !isExactProductVariantGid(callerVariantTargetId)) {
+              preflightBlockedFields["native_shipping_weight"] =
+                "Missing or invalid caller variantTargetId for native_shipping_weight.";
+              continue;
+            }
+            if (
+              shipObs.variantTargetStatus !== "single_variant_verified" ||
+              !verifiedSingleVariantGid ||
+              shipObs.variantId !== verifiedSingleVariantGid ||
+              callerVariantTargetId !== verifiedSingleVariantGid
+            ) {
+              preflightBlockedFields["native_shipping_weight"] =
+                "Single-variant / inventory ownership is not verified for native_shipping_weight.";
+              continue;
+            }
+            if (typeof rawVal !== "string" || !CANONICAL_DECIMAL_NUMBER_REGEX.test(rawVal)) {
+              preflightBlockedFields["native_shipping_weight"] =
+                `Proposal for native_shipping_weight must be a canonical non-negative OUNCES decimal string (received "${String(rawVal ?? "")}").`;
+              continue;
+            }
+            const weightSer = serializeVerifiedInventoryShippingWeightOunces({
+              value: Number(rawVal),
+              unit: "OUNCES"
+            });
+            if (!weightSer.valid || weightSer.canonicalOuncesString !== rawVal) {
+              preflightBlockedFields["native_shipping_weight"] =
+                weightSer.error ||
+                `Proposal for native_shipping_weight ("${rawVal}") is not in canonical OUNCES decimal form.`;
+              continue;
+            }
+            if (
+              shipObs.presence === "present" &&
+              shipObs.shippingWeightUnit === "OUNCES" &&
+              shipObs.rawValue === rawVal
+            ) {
+              preflightUnchanged.push("native_shipping_weight");
+            } else {
+              preflightValidDestinations.push("native_shipping_weight");
+            }
+            continue;
+          }
+
+          if (destKey === "native_image_alt" || destKey.startsWith("native_image_alts_")) {
+            if (!serverClonePolicyContext || destKey !== "native_image_alt") {
+              preflightBlockedFields[destKey] =
+                destKey !== "native_image_alt"
+                  ? `Direct per-image destination "${destKey}" is not supported; use canonical collection destination "native_image_alt".`
+                  : "Media alt collection is read-only unless authorized on Stage Test clone with allowClonePolicyHeldFields === true.";
+              continue;
+            }
+            const mediaObs = buildBaselineObservation(
+              serverBaselineSnapshotForPreconditions,
+              "native_image_alt",
+              serverClonePolicyContext
+            );
+            if (!mediaObs.evidenceAvailable || mediaObs.mediaReadCompleteState !== "complete") {
+              preflightBlockedFields["native_image_alt"] =
+                mediaObs.destinationDefError ||
+                "Complete per-photo MediaImage baseline is required before validating native_image_alt.";
+              continue;
+            }
+            if (typeof rawVal !== "string") {
+              preflightBlockedFields["native_image_alt"] =
+                "Proposal for native_image_alt must be a canonical JSON string.";
+              continue;
+            }
+            const mediaVal = inspectAndValidateProposedMediaAltCollectionJson(
+              rawVal,
+              mediaObs
+            );
+            if (!mediaVal.valid) {
+              preflightBlockedFields["native_image_alt"] = mediaVal.reason;
+              continue;
+            }
+            if (mediaVal.isUnchangedFromStored) {
+              preflightUnchanged.push("native_image_alt");
+            } else {
+              preflightValidDestinations.push("native_image_alt");
+            }
+            continue;
+          }
+
           if (BENCH_V2_OPT_IN_VARIANT_DESTINATIONS.has(destKey)) {
             const parts = destKey.split(".");
             const scratchSet = [];
@@ -1614,7 +2016,9 @@ export const action = async ({ request }) => {
                   defsReadComplete,
                   productCategory,
                   productCategoryReadComplete: productLookupComplete
-                })
+                }),
+              productId: resolvedServerProductId,
+              policyContext: serverClonePolicyContext
             });
             if (customEval.outcome === "unsupported") {
               preflightUnsupportedKeys.push(destKey);
@@ -1742,9 +2146,35 @@ export const action = async ({ request }) => {
       let newPriceString = null;
       let attemptedVariantMetafieldWrite = false;
 
+      // Clone-only `native_shipping_weight` and `native_image_alt` are evaluated
+      // with strict server ownership/isolation/type checks rather than routed
+      // through generic `stageNativeAndShippingAndMediaChanges` (which lacks
+      // single-variant/OUNCES/collection/media-isolation guards).
+      const hasCloneShippingWeightInPlan = Boolean(
+        Object.prototype.hasOwnProperty.call(repairPlan, "native_shipping_weight") ||
+          (isPlainRecordObject(nativeChanges) &&
+            nativeChanges.shippingWeight !== undefined)
+      );
+      const hasCloneMediaAltInPlan = Boolean(
+        Object.prototype.hasOwnProperty.call(repairPlan, "native_image_alt") ||
+          Object.keys(repairPlan).some((k) => k.startsWith("native_image_alts_")) ||
+          (isPlainRecordObject(nativeChanges) &&
+            nativeChanges.imageAlts !== undefined)
+      );
+
+      const sanitizedNativeChangesForExistingHelper =
+        isPlainRecordObject(nativeChanges)
+          ? (() => {
+              const copy = { ...nativeChanges };
+              if (hasCloneShippingWeightInPlan) delete copy.shippingWeight;
+              if (hasCloneMediaAltInPlan) delete copy.imageAlts;
+              return copy;
+            })()
+          : nativeChanges;
+
       const stagedNativeAndMedia = await stageNativeAndShippingAndMediaChanges({
         admin,
-        nativeChanges,
+        nativeChanges: sanitizedNativeChangesForExistingHelper,
         lookupData,
         hasNativeTitleBaseline,
         hasNativeBodyBaseline,
@@ -1769,12 +2199,16 @@ export const action = async ({ request }) => {
         getNativeSeoDescriptionUpdated,
         evaluateAndStageNativeDescription,
         evaluateAndStageNativeSeoTitle,
-        evaluateAndStageNativeSeoDescription,
-        doShippingWeightUpdate,
-        shippingWeightInput,
-        doImageAltUpdates,
-        imageAltInputs
+        evaluateAndStageNativeSeoDescription
       } = stagedNativeAndMedia;
+
+      // Shipping weight and native media alt writes remain fail-closed unless
+      // server-verified ownership and server-verified clone/source media isolation
+      // are established (currently false).
+      const doShippingWeightUpdate = false;
+      const shippingWeightInput = null;
+      const doImageAltUpdates = false;
+      const imageAltInputs = [];
 
       const moValidationCache = new Map();
       const hasBothPriceAndNativePriceInPlan = Boolean(
@@ -1787,7 +2221,7 @@ export const action = async ({ request }) => {
 
       for (const [fullKey, val] of Object.entries(repairPlan)) {
         if (fullKey === "shopify_title" || fullKey === "native_title") {
-           if (!getNativeTitleUpdated() && nativeChanges.title === undefined) {
+           if (!getNativeTitleUpdated() && sanitizedNativeChangesForExistingHelper.title === undefined) {
                skippedKeys.push(fullKey);
            }
            continue;
@@ -1795,7 +2229,7 @@ export const action = async ({ request }) => {
 
         if (fullKey === "native_description") {
            const rawDescStr = String(val !== null && val !== undefined ? val : "").trim();
-           if (!getNativeDescriptionUpdated() && nativeChanges.description === undefined && rawDescStr !== "") {
+           if (!getNativeDescriptionUpdated() && sanitizedNativeChangesForExistingHelper.description === undefined && rawDescStr !== "") {
               evaluateAndStageNativeDescription(rawDescStr, false);
            } else if (!getNativeDescriptionUpdated()) {
               skippedKeys.push(fullKey);
@@ -1805,7 +2239,7 @@ export const action = async ({ request }) => {
 
         if (fullKey === "native_seo_title") {
            const rawSeoTitleStr = String(val !== null && val !== undefined ? val : "").trim();
-           if (!getNativeSeoTitleUpdated() && nativeChanges.seoTitle === undefined && rawSeoTitleStr !== "") {
+           if (!getNativeSeoTitleUpdated() && sanitizedNativeChangesForExistingHelper.seoTitle === undefined && rawSeoTitleStr !== "") {
               evaluateAndStageNativeSeoTitle(rawSeoTitleStr, false);
            } else if (!getNativeSeoTitleUpdated()) {
               skippedKeys.push(fullKey);
@@ -1815,12 +2249,118 @@ export const action = async ({ request }) => {
 
         if (fullKey === "native_seo_description") {
            const valStr = String(val !== null && val !== undefined ? val : "").trim();
-           if (!getNativeSeoDescriptionUpdated() && nativeChanges.seoDescription === undefined && valStr !== "") {
+           if (!getNativeSeoDescriptionUpdated() && sanitizedNativeChangesForExistingHelper.seoDescription === undefined && valStr !== "") {
               evaluateAndStageNativeSeoDescription(valStr, false);
            } else if (!getNativeSeoDescriptionUpdated()) {
               skippedKeys.push(fullKey);
            }
            continue;
+        }
+
+        if (fullKey === "native_shipping_weight") {
+          if (!serverClonePolicyContext) {
+            blockedFields["native_shipping_weight"] =
+              "Shipping weight changes are task-restricted read-only unless authorized on Stage Test clone with allowClonePolicyHeldFields === true.";
+            continue;
+          }
+          const shipObs = buildBaselineObservation(
+            serverBaselineSnapshotForPreconditions,
+            "native_shipping_weight",
+            serverClonePolicyContext
+          );
+          if (!shipObs.evidenceAvailable) {
+            blockedFields["native_shipping_weight"] =
+              shipObs.destinationDefError ||
+              `Single-variant shipping weight baseline is unavailable or incomplete (${shipObs.presence}).`;
+            continue;
+          }
+          if (!callerVariantTargetId || !isExactProductVariantGid(callerVariantTargetId)) {
+            blockedFields["native_shipping_weight"] =
+              "Missing or invalid caller variantTargetId for native_shipping_weight.";
+            continue;
+          }
+          if (
+            shipObs.variantTargetStatus !== "single_variant_verified" ||
+            !verifiedSingleVariantGid ||
+            shipObs.variantId !== verifiedSingleVariantGid ||
+            callerVariantTargetId !== verifiedSingleVariantGid
+          ) {
+            blockedFields["native_shipping_weight"] =
+              "Single-variant / inventory ownership is not verified for native_shipping_weight.";
+            continue;
+          }
+          if (typeof val !== "string" || !CANONICAL_DECIMAL_NUMBER_REGEX.test(val)) {
+            blockedFields["native_shipping_weight"] =
+              `Proposal for native_shipping_weight must be a canonical non-negative OUNCES decimal string (received "${String(val ?? "")}").`;
+            continue;
+          }
+          const weightSer = serializeVerifiedInventoryShippingWeightOunces({
+            value: Number(val),
+            unit: "OUNCES"
+          });
+          if (!weightSer.valid || weightSer.canonicalOuncesString !== val) {
+            blockedFields["native_shipping_weight"] =
+              weightSer.error ||
+              `Proposal for native_shipping_weight ("${val}") is not in canonical OUNCES decimal form.`;
+            continue;
+          }
+          if (
+            shipObs.presence === "present" &&
+            shipObs.shippingWeightUnit === "OUNCES" &&
+            shipObs.rawValue === val
+          ) {
+            unchanged.push("native_shipping_weight");
+            continue;
+          }
+          // Existing `executeStagedRepairMutationsAndReadBack` only accepts
+          // `shippingWeightInput` as `{ value: Number, unit: "OUNCES" }` or
+          // `null`, without a verified single-variant inventoryItemId write contract;
+          // block cleanly without manufacturing a parallel mutation.
+          blockedFields["native_shipping_weight"] =
+            "Unsupported writer adapter for single-variant native_shipping_weight write execution; no parallel or unverified inventory mutation is authored.";
+          continue;
+        }
+
+        if (fullKey === "native_image_alt" || fullKey.startsWith("native_image_alts_")) {
+          if (!serverClonePolicyContext || fullKey !== "native_image_alt") {
+            blockedFields[fullKey] =
+              fullKey !== "native_image_alt"
+                ? `Direct per-image destination "${fullKey}" is not supported; use canonical collection destination "native_image_alt".`
+                : "Media alt collection is read-only unless authorized on Stage Test clone with allowClonePolicyHeldFields === true.";
+            continue;
+          }
+          const mediaObs = buildBaselineObservation(
+            serverBaselineSnapshotForPreconditions,
+            "native_image_alt",
+            serverClonePolicyContext
+          );
+          if (!mediaObs.evidenceAvailable || mediaObs.mediaReadCompleteState !== "complete") {
+            blockedFields["native_image_alt"] =
+              mediaObs.destinationDefError ||
+              "Complete per-photo MediaImage baseline is required before validating native_image_alt.";
+            continue;
+          }
+          if (typeof val !== "string") {
+            blockedFields["native_image_alt"] =
+              "Proposal for native_image_alt must be a canonical JSON string.";
+            continue;
+          }
+          const mediaVal = inspectAndValidateProposedMediaAltCollectionJson(
+            val,
+            mediaObs
+          );
+          if (!mediaVal.valid) {
+            blockedFields["native_image_alt"] = mediaVal.reason;
+            continue;
+          }
+          if (mediaVal.isUnchangedFromStored) {
+            unchanged.push("native_image_alt");
+            continue;
+          }
+          blockedFields["native_image_alt"] =
+            cloneMediaIsolationCheck.reason ||
+            "Blocked native_image_alt write: server-side clone/source MediaImage isolation is not verified.";
+          continue;
         }
 
         if (fullKey === "price" || fullKey === "native_price") {
@@ -2026,7 +2566,9 @@ export const action = async ({ request }) => {
                 defsReadComplete,
                 productCategory,
                 productCategoryReadComplete: productLookupComplete
-              })
+              }),
+            productId: resolvedServerProductId,
+            policyContext: serverClonePolicyContext
           });
 
           if (customEval.handled) {
@@ -2062,12 +2604,28 @@ export const action = async ({ request }) => {
           ns === "custom" &&
           canonicalDestinationKey === "custom.whole_product_weight_grams";
 
-        if (isRetiredProductMetafieldDestination(ns, key, fullKey, canonicalDestinationKey)) {
+        const isActiveCloneCustomException = Boolean(
+          serverClonePolicyContext &&
+            ns === "custom" &&
+            BENCH_V2_CLONE_TEST_UNLOCKABLE_POLICY_DESTINATIONS.has(
+              canonicalDestinationKey
+            ) &&
+            resolveEffectiveFieldContract(
+              canonicalDestinationKey,
+              serverClonePolicyContext
+            )?.isClonePolicyExceptionActive === true
+        );
+
+        if (
+          !isActiveCloneCustomException &&
+          isRetiredProductMetafieldDestination(ns, key, fullKey, canonicalDestinationKey)
+        ) {
             skippedKeys.push(fullKey);
             continue;
         }
 
         if (
+          !isActiveCloneCustomException &&
           ns === "custom" &&
           (key === "is_ooak" ||
             key === "stone_family" ||
@@ -2100,6 +2658,7 @@ export const action = async ({ request }) => {
         }
 
         if (
+          !isActiveCloneCustomException &&
           !ALLOWED_TAB3_KEYS.includes(key) &&
           !ALLOWED_TAB3_KEYS.includes(fullKey) &&
           !ALLOWED_TAB3_KEYS.includes(canonicalDestinationKey)
@@ -2113,7 +2672,7 @@ export const action = async ({ request }) => {
             continue;
         }
 
-        if ((isBenchV2OptIn || isWholeProductWeightGramsTarget) && !defsReadComplete) {
+        if ((isBenchV2OptIn || isWholeProductWeightGramsTarget || isActiveCloneCustomException) && !defsReadComplete) {
             blockedFields[fullKey] = `Live PRODUCT metafield definition read did not complete for ${canonicalDestinationKey}; reload product data before saving.`;
             continue;
         }
@@ -2157,7 +2716,7 @@ export const action = async ({ request }) => {
           def?.error ||
           null;
 
-        if ((isBenchV2OptIn || isWholeProductWeightGramsTarget) && destinationDefErr) {
+        if ((isBenchV2OptIn || isWholeProductWeightGramsTarget || isActiveCloneCustomException) && destinationDefErr) {
             blockedFields[fullKey] = `Definition or constraint error on ${canonicalDestinationKey}: ${destinationDefErr}`;
             continue;
         }
@@ -2725,7 +3284,7 @@ export const action = async ({ request }) => {
         productGid,
         isBenchV2OptIn,
         repairPlan,
-        nativeChanges,
+        nativeChanges: sanitizedNativeChangesForExistingHelper,
         nativeInput,
         doNativeUpdate: getDoNativeUpdate(),
         doPriceUpdate,

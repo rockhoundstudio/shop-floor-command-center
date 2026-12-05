@@ -6,11 +6,16 @@
 import React, { useState, useCallback } from "react";
 import {
   isParkedOrProtectedDrawerId,
+  isProtectedOnlyDrawerId,
+  isDrawerLockedInContext,
+  getEffectiveDrawerGroups,
+  buildContractPolicyContext,
   isManualOnlyNoAiDestination
 } from "./bench-v2.contract.jsx";
 import {
   PLAIN_DRAWER_TITLES,
-  getDrawerConnectionSubtitle
+  getDrawerConnectionSubtitle,
+  evaluateAndFilterBenchV2Drawers
 } from "./bench-v2.field-filters.jsx";
 import {
   splitReportIntoLosslessParts,
@@ -32,13 +37,43 @@ export {
 const DRAWER_COPY_TARGET_CHARS = 5800;
 const DRAWER_COPY_HARD_MAX_CHARS = 6000;
 
+function resolveValidatedDrawersViewPolicyContext({
+  activeProductId,
+  rawPolicyContext = null,
+  rawAllowClonePolicyHeldFields = undefined
+}) {
+  if (
+    rawAllowClonePolicyHeldFields !== undefined &&
+    typeof rawAllowClonePolicyHeldFields !== "boolean"
+  ) {
+    return null;
+  }
+  if (rawPolicyContext !== null && rawPolicyContext !== undefined) {
+    if (typeof rawPolicyContext !== "object" || Array.isArray(rawPolicyContext)) {
+      return null;
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(rawPolicyContext, "allowClonePolicyHeldFields") &&
+      rawPolicyContext.allowClonePolicyHeldFields !== undefined &&
+      typeof rawPolicyContext.allowClonePolicyHeldFields !== "boolean"
+    ) {
+      return null;
+    }
+  }
+  return buildContractPolicyContext(
+    activeProductId,
+    rawPolicyContext,
+    rawAllowClonePolicyHeldFields
+  );
+}
+
 function formatExactLoadedBaselineForDrawerCopy(row) {
   const obs = row?.baselineObservation;
   const contract = row?.contract;
   if (!obs) return "[BASELINE OBSERVATION UNAVAILABLE]";
 
   if (contract?.destinationKey === "native_image_alt") {
-    return "[DISPLAY CAPABILITY DESCRIPTOR — Expands per MediaImage GID below; not a direct single-value metafield]";
+    return "[MEDIAIMAGE ALT COLLECTION DESCRIPTOR — Per-photo entries listed below; actual photo alt writes require verified clone/source media isolation]";
   }
 
   if (!obs.evidenceAvailable) {
@@ -51,10 +86,23 @@ function formatExactLoadedBaselineForDrawerCopy(row) {
     if (obs.presence === "zero_variants_hold") {
       return "[EVIDENCE HELD — ZERO VARIANTS]";
     }
+    if (obs.presence === "unsupported_shipping_weight_unit") {
+      return `[EVIDENCE UNAVAILABLE — UNSUPPORTED SHIPPING WEIGHT UNIT (${
+        obs.destinationDefError || "OUNCES required"
+      })]`;
+    }
+    if (obs.presence === "invalid_shipping_weight_baseline") {
+      return `[EVIDENCE UNAVAILABLE — INVALID SHIPPING WEIGHT BASELINE (${
+        obs.destinationDefError || "canonical OUNCES decimal required"
+      })]`;
+    }
     return `[EVIDENCE UNAVAILABLE — ${obs.presence || "not_loaded"}]`;
   }
 
   if (obs.presence === "absent") {
+    if (obs.isEmptyMediaCollection === true && obs.mediaCount === 0) {
+      return "[ABSENT — Verified 0 MediaImage nodes on product]";
+    }
     return "[ABSENT — Verified not set on owner]";
   }
   if (obs.presence === "null") {
@@ -125,7 +173,11 @@ function formatDrawerFieldCopyBlock(row, indexNumber) {
     `Owner: ${contract.owner}`,
     `Destination: ${contract.destinationKey}`
   ];
-  if (contract.owner === "PRODUCTVARIANT") {
+  if (
+    contract.owner === "PRODUCTVARIANT" ||
+    (contract.owner === "INVENTORYITEM" &&
+      contract.destinationKey === "native_shipping_weight")
+  ) {
     ownerLineParts.push(
       `Variant GID: ${obs?.variantId || "unverified"} (${obs?.variantTargetStatus || "unverified"})`
     );
@@ -142,6 +194,11 @@ function formatDrawerFieldCopyBlock(row, indexNumber) {
         `Ref Choices: loaded=${String(Boolean(referenceEvidence.evidenceLoaded))}, complete=${String(Boolean(referenceEvidence.isComplete))}, count=${referenceEvidence.isComplete ? referenceEvidence.entriesByGid.size : 0}`
       );
     }
+  }
+  if (contract.isClonePolicyExceptionActive === true) {
+    ownerLineParts.push(
+      `Clone Policy Exception (${contract.clonePolicyExceptionProductId || "15455045550331"})`
+    );
   }
   if (isManualOnlyField) {
     ownerLineParts.push(
@@ -246,6 +303,7 @@ function buildMediaAltCopySection(currentBaseline) {
 
   const mediaTargets = currentBaseline.nativeTargets?.media;
   const mediaComplete =
+    currentBaseline.mediaReadComplete !== false &&
     currentBaseline.nativeTargets?.isComplete === true &&
     !currentBaseline.nativeTargets?.loadError &&
     !(
@@ -263,7 +321,7 @@ function buildMediaAltCopySection(currentBaseline) {
   }
 
   const lines = [
-    `[PER-PHOTO NATIVE MEDIA ALTS (${edges.length} photos — Read-Only in Batch 1)]`
+    `[PER-PHOTO NATIVE MEDIA ALTS (${edges.length} photos — Actual writes require verified clone/source media isolation)]`
   ];
   edges.forEach((edge, idx) => {
     const node = edge?.node || {};
@@ -291,7 +349,8 @@ function buildSingleDrawerCopyPacket({
   activeProductTitle,
   benchSessionId,
   telemetrySyncStatus,
-  currentBaseline
+  currentBaseline,
+  effectivePolicyContext = null
 }) {
   const capturedAt = new Date().toISOString();
   const evaluatedRows = Array.isArray(drawer.evaluatedRows) ? drawer.evaluatedRows : [];
@@ -350,7 +409,10 @@ function buildSingleDrawerCopyPacket({
       r.contract.namespace === "custom" &&
       r.contract.destinationKey === "custom.chain_cord_length_in"
   );
-  const rawDrawerSubtitle = getDrawerConnectionSubtitle(drawer);
+  const rawDrawerSubtitle = getDrawerConnectionSubtitle(
+    drawer,
+    effectivePolicyContext
+  );
   const effectiveDrawerSubtitleForCopy =
     hasProductChainCordLengthInDrawer && typeof rawDrawerSubtitle === "string"
       ? rawDrawerSubtitle.replace(
@@ -459,10 +521,130 @@ export function BenchV2DrawersView({
   handleAcceptAiAlternative,
   handleDismissAiAlternative,
   handleToggleApproval,
-  handleToggleKeepOriginal
+  handleToggleKeepOriginal,
+  // Optional clone-policy context & working-state inputs (safe backward-compatible defaults)
+  policyContext = null,
+  allowClonePolicyHeldFields = undefined,
+  currentProposedMap = undefined,
+  currentAiAlternativesMap = undefined,
+  currentApprovalsMap = undefined,
+  currentKeepOriginalMap = undefined,
+  currentScanProposalsMetaMap = undefined,
+  retainedFieldEditorsByProduct = undefined,
+  lastSaveReport = undefined
 }) {
   const [capturedPacketsByDrawerId, setCapturedPacketsByDrawerId] = useState({});
   const [copyFeedbackByDrawerId, setCopyFeedbackByDrawerId] = useState({});
+
+  const effectivePolicyContext = React.useMemo(
+    () =>
+      resolveValidatedDrawersViewPolicyContext({
+        activeProductId,
+        rawPolicyContext: policyContext,
+        rawAllowClonePolicyHeldFields: allowClonePolicyHeldFields
+      }),
+    [activeProductId, policyContext, allowClonePolicyHeldFields]
+  );
+
+  const resolvedDrawerGroupsForView = React.useMemo(() => {
+    const baseGroups = Array.isArray(visibleDrawerGroups) ? visibleDrawerGroups : [];
+    const hasWorkingStateInputs = Boolean(
+      currentProposedMap &&
+        typeof currentProposedMap === "object" &&
+        !Array.isArray(currentProposedMap)
+    );
+
+    if (hasWorkingStateInputs && isExactProductGid(activeProductId)) {
+      const targetGroupIds = new Set(
+        baseGroups.map((g) => g?.drawerId).filter(Boolean)
+      );
+      const sourceGroups = getEffectiveDrawerGroups(effectivePolicyContext).filter(
+        (g) => targetGroupIds.size === 0 || targetGroupIds.has(g.drawerId)
+      );
+
+      const evaluated = evaluateAndFilterBenchV2Drawers({
+        activeProductId,
+        currentBaseline,
+        currentProposedMap,
+        currentAiAlternativesMap:
+          currentAiAlternativesMap && typeof currentAiAlternativesMap === "object"
+            ? currentAiAlternativesMap
+            : {},
+        currentApprovalsMap:
+          currentApprovalsMap && typeof currentApprovalsMap === "object"
+            ? currentApprovalsMap
+            : {},
+        currentKeepOriginalMap:
+          currentKeepOriginalMap && typeof currentKeepOriginalMap === "object"
+            ? currentKeepOriginalMap
+            : {},
+        currentScanProposalsMetaMap:
+          currentScanProposalsMetaMap && typeof currentScanProposalsMetaMap === "object"
+            ? currentScanProposalsMetaMap
+            : {},
+        retainedFieldEditorsByProduct:
+          retainedFieldEditorsByProduct && typeof retainedFieldEditorsByProduct === "object"
+            ? retainedFieldEditorsByProduct
+            : {},
+        lastSaveReport: lastSaveReport ?? null,
+        activeFilter,
+        isRefChoicesBusy: Boolean(isRefChoicesBusy),
+        drawerGroups: sourceGroups,
+        policyContext: effectivePolicyContext
+      });
+
+      return evaluated.visibleDrawerGroups;
+    }
+
+    if (!effectivePolicyContext) {
+      return baseGroups;
+    }
+
+    return baseGroups.map((drawer) => {
+      const effectiveGroup = getEffectiveDrawerGroups(effectivePolicyContext).find(
+        (g) => g.drawerId === drawer.drawerId
+      );
+      const effectiveContractByDest = new Map(
+        (effectiveGroup?.fields || []).map((f) => [f.destinationKey, f])
+      );
+      const remapRow = (row) => {
+        const destKey = row?.contract?.destinationKey;
+        const projContract = destKey ? effectiveContractByDest.get(destKey) : null;
+        if (!projContract || projContract === row.contract) return row;
+        return {
+          ...row,
+          contract: projContract
+        };
+      };
+      return {
+        ...drawer,
+        isLockedInContext: isDrawerLockedInContext(
+          drawer.drawerId,
+          effectivePolicyContext
+        ),
+        evaluatedRows: Array.isArray(drawer.evaluatedRows)
+          ? drawer.evaluatedRows.map(remapRow)
+          : [],
+        visibleRows: Array.isArray(drawer.visibleRows)
+          ? drawer.visibleRows.map(remapRow)
+          : []
+      };
+    });
+  }, [
+    visibleDrawerGroups,
+    currentProposedMap,
+    activeProductId,
+    currentBaseline,
+    currentAiAlternativesMap,
+    currentApprovalsMap,
+    currentKeepOriginalMap,
+    currentScanProposalsMetaMap,
+    retainedFieldEditorsByProduct,
+    lastSaveReport,
+    activeFilter,
+    isRefChoicesBusy,
+    effectivePolicyContext
+  ]);
 
   const isExclusiveOperationBusy =
     typeof isMutatingOrSwitchingBusy === "boolean"
@@ -517,7 +699,8 @@ export function BenchV2DrawersView({
         activeProductTitle,
         benchSessionId,
         telemetrySyncStatus,
-        currentBaseline
+        currentBaseline,
+        effectivePolicyContext
       });
 
       const oversizePart = packet.parts.find(
@@ -562,6 +745,7 @@ export function BenchV2DrawersView({
       benchSessionId,
       telemetrySyncStatus,
       currentBaseline,
+      effectivePolicyContext,
       setDrawerCopyError,
       setDrawerCopySuccess
     ]
@@ -672,7 +856,7 @@ export function BenchV2DrawersView({
 
       {/* ALL REORGANIZED DRAWERS — INITIALLY COLLAPSED, PLAIN NAMES, CLEAR EXPAND/COLLAPSE & COPY */}
       <div style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
-        {visibleDrawerGroups.map((drawer) => {
+        {resolvedDrawerGroupsForView.map((drawer) => {
           const isOpen = Boolean(openDrawersById[drawer.drawerId]);
           const plainDrawerTitle = PLAIN_DRAWER_TITLES[drawer.drawerId] || drawer.heading;
 
@@ -689,7 +873,18 @@ export function BenchV2DrawersView({
             (r) => Boolean(r.heldAiAlternative)
           ).length;
 
-          const isParkedProtectedDrawer = isParkedOrProtectedDrawerId(drawer.drawerId);
+          const isProtectedDrawer =
+            isProtectedOnlyDrawerId(drawer.drawerId) ||
+            drawer.drawerId === "parked_variant_and_protected_apps";
+          const hasWritableRowInDrawer = evaluatedRows.some(
+            (r) => r?.contract?.isWritableInBatch1 === true
+          );
+          const isLockedParkedOrProtectedDrawer =
+            isProtectedDrawer ||
+            (isParkedOrProtectedDrawerId(drawer.drawerId) &&
+              !hasWritableRowInDrawer &&
+              isDrawerLockedInContext(drawer.drawerId, effectivePolicyContext));
+
           const hasWritableShopifyRefInDrawer = evaluatedRows.some(
             (r) => r.contract.namespace === "shopify" && r.contract.isWritableInBatch1 === true
           );
@@ -697,7 +892,10 @@ export function BenchV2DrawersView({
             (r) => r.contract.destinationKey === "native_image_alt"
           );
 
-          const drawerSubtitleLabel = getDrawerConnectionSubtitle(drawer);
+          const drawerSubtitleLabel = getDrawerConnectionSubtitle(
+            drawer,
+            effectivePolicyContext
+          );
 
           const currentProductId =
             activeProductId ||
@@ -719,7 +917,8 @@ export function BenchV2DrawersView({
               style={{
                 backgroundColor: "#ffffff",
                 border:
-                  drawer.isImplementedInBatch1 && !isParkedProtectedDrawer
+                  (drawer.isImplementedInBatch1 || hasWritableRowInDrawer) &&
+                  !isLockedParkedOrProtectedDrawer
                     ? "2px solid #64748b"
                     : "1px solid #94a3b8",
                 borderRadius: "10px",
@@ -952,7 +1151,7 @@ export function BenchV2DrawersView({
                       >
                         <div style={{ fontWeight: 700, fontSize: "16px", marginBottom: "8px" }}>
                           Saved Photo Alt Text ({currentBaseline.nativeTargets.media.edges.length}{" "}
-                          photos — Read-only in Batch 1)
+                          photos — Actual photo alt writes remain blocked until server media isolation is verified)
                         </div>
                         <div
                           style={{
@@ -1050,6 +1249,10 @@ export function BenchV2DrawersView({
                           handleDismissAiAlternative={handleDismissAiAlternative}
                           handleToggleApproval={handleToggleApproval}
                           handleToggleKeepOriginal={handleToggleKeepOriginal}
+                          policyContext={effectivePolicyContext}
+                          allowClonePolicyHeldFields={
+                            effectivePolicyContext ? true : undefined
+                          }
                         />
                       ))}
                     </div>

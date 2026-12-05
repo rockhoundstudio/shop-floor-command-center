@@ -20,11 +20,18 @@ import {
   BENCH_V2_CONTRACT_VERSION,
   BENCH_V2_FIELD_CONTRACTS,
   BENCH_V2_BATCH_1_WRITABLE_DESTINATIONS,
+  BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID,
+  BENCH_V2_CLONE_POLICY_EXCEPTION_FLAG_FIELD,
+  BENCH_V2_CLONE_TEST_UNLOCKABLE_POLICY_DESTINATIONS,
   CANCELLED_INERT_DESTINATIONS,
   checkExistingWriterStringFidelity,
   isExactProductGid,
   isExactProductVariantGid,
   getFieldContractByDestination,
+  resolveEffectiveFieldContract,
+  isDestinationWritableForContext,
+  buildContractPolicyContext,
+  parseTestExecutionContext,
   buildBaselineObservation,
   evaluateDestinationTypeAndCompleteness,
   inspectVerifiedReferenceEvidenceForDestination,
@@ -56,6 +63,7 @@ const ALLOWED_TOP_LEVEL_JSON_PACKET_KEYS = Object.freeze(
     "benchSessionId",
     "variantId",
     "productCategoryId",
+    BENCH_V2_CLONE_POLICY_EXCEPTION_FLAG_FIELD,
     "entries",
     "expectedBlocks"
   ])
@@ -102,6 +110,195 @@ export function measureUtf8Bytes(str) {
   return str.length;
 }
 
+/**
+- Resolves the trusted Bench-side clone policy-held exception state from
+- operator-controlled Bench state (`activeTestExecutionContext` and/or
+- `allowClonePolicyHeldFields` / `policyContext`) — NEVER from untrusted
+- JSON packet text alone.
+ *
+- Rules:
+- - Fails closed (`benchConfigValid: false`) if `activeTestExecutionContext` is
+-   malformed or if an explicitly supplied Bench `allowClonePolicyHeldFields`
+-   prop is non-boolean.
+- - Unlocks `effectiveBenchPolicyContext` ONLY when:
+-     1. `liveProductId === BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID` (exact untrimmed GID), AND
+-     2. trusted Bench state explicitly enables `allowClonePolicyHeldFields === true`
+-        with no disagreement between `activeTestExecutionContext` and explicit props.
+ */
+function resolveTrustedBenchPolicyStateForImport({
+  liveProductId,
+  rawActiveTestExecutionContext = undefined,
+  rawBenchPolicyContext = undefined,
+  rawBenchAllowClonePolicyHeldFields = undefined
+}) {
+  let hasExplicitTestContext = false;
+  let parsedTestCtx = null;
+
+  if (
+    rawActiveTestExecutionContext !== undefined &&
+    rawActiveTestExecutionContext !== null &&
+    rawActiveTestExecutionContext !== false
+  ) {
+    parsedTestCtx = parseTestExecutionContext(rawActiveTestExecutionContext, null);
+    if (!parsedTestCtx.contextValid) {
+      return Object.freeze({
+        benchConfigValid: false,
+        errorMessage:
+          parsedTestCtx.errorMessage ||
+          "Active Bench Clone Test configuration is invalid; fix Clone Test settings before importing JSON drafts.",
+        isBenchTestModeActive: Boolean(parsedTestCtx.isTestContextActive),
+        benchAllowsClonePolicyHeldFields: false,
+        allowedDestinationsSet: null,
+        allowCloneTitleUpdate: true,
+        effectiveBenchPolicyContext: null
+      });
+    }
+    hasExplicitTestContext = Boolean(parsedTestCtx.isTestContextActive && parsedTestCtx.context);
+  }
+
+  if (
+    rawBenchAllowClonePolicyHeldFields !== undefined &&
+    typeof rawBenchAllowClonePolicyHeldFields !== "boolean"
+  ) {
+    return Object.freeze({
+      benchConfigValid: false,
+      errorMessage:
+        "Active Bench allowClonePolicyHeldFields setting must be an explicit boolean.",
+      isBenchTestModeActive: hasExplicitTestContext,
+      benchAllowsClonePolicyHeldFields: false,
+      allowedDestinationsSet: null,
+      allowCloneTitleUpdate: hasExplicitTestContext
+        ? Boolean(parsedTestCtx.context.allowCloneTitleUpdate)
+        : true,
+      effectiveBenchPolicyContext: null
+    });
+  }
+
+  let propPolicyFlag = undefined;
+  if (rawBenchAllowClonePolicyHeldFields !== undefined) {
+    propPolicyFlag = rawBenchAllowClonePolicyHeldFields;
+  } else if (
+    rawBenchPolicyContext !== undefined &&
+    rawBenchPolicyContext !== null
+  ) {
+    if (typeof rawBenchPolicyContext !== "object" || Array.isArray(rawBenchPolicyContext)) {
+      return Object.freeze({
+        benchConfigValid: false,
+        errorMessage: "Active Bench policyContext must be a plain object when provided.",
+        isBenchTestModeActive: hasExplicitTestContext,
+        benchAllowsClonePolicyHeldFields: false,
+        allowedDestinationsSet: null,
+        allowCloneTitleUpdate: hasExplicitTestContext
+          ? Boolean(parsedTestCtx.context.allowCloneTitleUpdate)
+          : true,
+        effectiveBenchPolicyContext: null
+      });
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(
+        rawBenchPolicyContext,
+        BENCH_V2_CLONE_POLICY_EXCEPTION_FLAG_FIELD
+      ) &&
+      rawBenchPolicyContext[BENCH_V2_CLONE_POLICY_EXCEPTION_FLAG_FIELD] !== undefined
+    ) {
+      if (typeof rawBenchPolicyContext[BENCH_V2_CLONE_POLICY_EXCEPTION_FLAG_FIELD] !== "boolean") {
+        return Object.freeze({
+          benchConfigValid: false,
+          errorMessage:
+            "Active Bench policyContext.allowClonePolicyHeldFields must be an explicit boolean.",
+          isBenchTestModeActive: hasExplicitTestContext,
+          benchAllowsClonePolicyHeldFields: false,
+          allowedDestinationsSet: null,
+          allowCloneTitleUpdate: hasExplicitTestContext
+            ? Boolean(parsedTestCtx.context.allowCloneTitleUpdate)
+            : true,
+          effectiveBenchPolicyContext: null
+        });
+      }
+      propPolicyFlag = rawBenchPolicyContext[BENCH_V2_CLONE_POLICY_EXCEPTION_FLAG_FIELD];
+    }
+  }
+
+  let benchAllowsClonePolicyHeldFields = false;
+  if (hasExplicitTestContext) {
+    const ctxFlag = parsedTestCtx.context.allowClonePolicyHeldFields === true;
+    if (propPolicyFlag !== undefined && propPolicyFlag !== ctxFlag) {
+      return Object.freeze({
+        benchConfigValid: false,
+        errorMessage:
+          "Conflicting Bench allowClonePolicyHeldFields settings between Clone Test context and policyContext; refusing to import until settings agree.",
+        isBenchTestModeActive: true,
+        benchAllowsClonePolicyHeldFields: false,
+        allowedDestinationsSet: null,
+        allowCloneTitleUpdate: Boolean(parsedTestCtx.context.allowCloneTitleUpdate),
+        effectiveBenchPolicyContext: null
+      });
+    }
+    benchAllowsClonePolicyHeldFields = ctxFlag;
+  } else if (propPolicyFlag === true) {
+    benchAllowsClonePolicyHeldFields = true;
+  }
+
+  const effectiveBenchPolicyContext = benchAllowsClonePolicyHeldFields
+    ? buildContractPolicyContext(liveProductId, rawBenchPolicyContext, true)
+    : null;
+
+  const allowedDestinationsSet =
+    hasExplicitTestContext && Array.isArray(parsedTestCtx.context.allowedDestinations)
+      ? new Set(parsedTestCtx.context.allowedDestinations)
+      : null;
+
+  const allowCloneTitleUpdate = hasExplicitTestContext
+    ? Boolean(parsedTestCtx.context.allowCloneTitleUpdate)
+    : true;
+
+  return Object.freeze({
+    benchConfigValid: true,
+    errorMessage: null,
+    isBenchTestModeActive: hasExplicitTestContext,
+    benchAllowsClonePolicyHeldFields: Boolean(effectiveBenchPolicyContext),
+    allowedDestinationsSet,
+    allowCloneTitleUpdate,
+    effectiveBenchPolicyContext
+  });
+}
+
+function buildImportPolicySignatureSnapshot({
+  liveProductId,
+  rawActiveTestExecutionContext = undefined,
+  rawBenchPolicyContext = undefined,
+  rawBenchAllowClonePolicyHeldFields = undefined
+}) {
+  const resolved = resolveTrustedBenchPolicyStateForImport({
+    liveProductId,
+    rawActiveTestExecutionContext,
+    rawBenchPolicyContext,
+    rawBenchAllowClonePolicyHeldFields
+  });
+  const allowedList = resolved.allowedDestinationsSet
+    ? Array.from(resolved.allowedDestinationsSet).sort().join(",")
+    : "all";
+  return [
+    String(liveProductId || ""),
+    `valid=${String(resolved.benchConfigValid)}`,
+    `test=${String(resolved.isBenchTestModeActive)}`,
+    `policyHeld=${String(resolved.benchAllowsClonePolicyHeldFields)}`,
+    `titleOptIn=${String(resolved.allowCloneTitleUpdate)}`,
+    `scoped=${allowedList}`
+  ].join("::");
+}
+
+function hasRequiredCloneTestTitleMarkersForImport(candidateTitle) {
+  if (typeof candidateTitle !== "string") return false;
+  const trimmed = candidateTitle.trim();
+  if (!trimmed) return false;
+  return (
+    /\btest\b/i.test(trimmed) &&
+    /not\s+for\s+sale/i.test(trimmed) &&
+    /\[stage\s+test\]/i.test(trimmed)
+  );
+}
+
 export function useBenchV2JsonDraftImporter({
   activeProductId,
   activeProductIdRef: externalActiveProductIdRef = null,
@@ -116,7 +313,14 @@ export function useBenchV2JsonDraftImporter({
   setProposedByProduct,
   approvalsByProductRef,
   keepOriginalByProductRef,
-  setClientPrevalidationBanner
+  setClientPrevalidationBanner,
+  // Optional trusted Bench Clone-Test / policy-exception inputs (safe backward-compatible defaults)
+  activeTestExecutionContext = undefined,
+  activeTestExecutionContextRef: externalActiveTestExecutionContextRef = null,
+  policyContext = undefined,
+  policyContextRef: externalPolicyContextRef = null,
+  allowClonePolicyHeldFields = undefined,
+  allowClonePolicyHeldFieldsRef: externalAllowClonePolicyHeldFieldsRef = null
 }) {
   const [isJsonImportPanelOpen, setIsJsonImportPanelOpen] = useState(false);
   const [jsonImportPasteText, setJsonImportPasteText] = useState("");
@@ -130,6 +334,20 @@ export function useBenchV2JsonDraftImporter({
   const internalActiveProductIdRef = useRef(activeProductId);
   internalActiveProductIdRef.current = activeProductId;
   const activeProductIdRef = externalActiveProductIdRef || internalActiveProductIdRef;
+
+  const internalActiveTestExecutionContextRef = useRef(activeTestExecutionContext);
+  internalActiveTestExecutionContextRef.current = activeTestExecutionContext;
+  const resolvedActiveTestExecutionContextRef =
+    externalActiveTestExecutionContextRef || internalActiveTestExecutionContextRef;
+
+  const internalPolicyContextRef = useRef(policyContext);
+  internalPolicyContextRef.current = policyContext;
+  const resolvedPolicyContextRef = externalPolicyContextRef || internalPolicyContextRef;
+
+  const internalAllowClonePolicyHeldFieldsRef = useRef(allowClonePolicyHeldFields);
+  internalAllowClonePolicyHeldFieldsRef.current = allowClonePolicyHeldFields;
+  const resolvedAllowClonePolicyHeldFieldsRef =
+    externalAllowClonePolicyHeldFieldsRef || internalAllowClonePolicyHeldFieldsRef;
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -151,7 +369,8 @@ export function useBenchV2JsonDraftImporter({
       sourceName = "Pasted JSON",
       expectedProductIdAtStart = null,
       expectedSessionIdAtStart = null,
-      expectedContextSigAtStart = null
+      expectedContextSigAtStart = null,
+      expectedPolicySigAtStart = null
     }) => {
       if (typeof setClientPrevalidationBanner === "function") {
         setClientPrevalidationBanner(null);
@@ -164,6 +383,19 @@ export function useBenchV2JsonDraftImporter({
       const liveMergedBaseline = currentBaselineRef.current;
       const liveIsRefChoicesFresh = Boolean(isCurrentRefChoicesBoundAndFreshRef.current);
       const liveContextSig = buildStandardizedBaselineContextSignature(liveRawBaseline);
+
+      const liveTrustedPolicyState = resolveTrustedBenchPolicyStateForImport({
+        liveProductId,
+        rawActiveTestExecutionContext: resolvedActiveTestExecutionContextRef.current,
+        rawBenchPolicyContext: resolvedPolicyContextRef.current,
+        rawBenchAllowClonePolicyHeldFields: resolvedAllowClonePolicyHeldFieldsRef.current
+      });
+      const livePolicySig = buildImportPolicySignatureSnapshot({
+        liveProductId,
+        rawActiveTestExecutionContext: resolvedActiveTestExecutionContextRef.current,
+        rawBenchPolicyContext: resolvedPolicyContextRef.current,
+        rawBenchAllowClonePolicyHeldFields: resolvedAllowClonePolicyHeldFieldsRef.current
+      });
 
       const recordRejectedImport = (summary, rejectionReasons = [], packetId = null) => {
         const targetReportProductId =
@@ -204,13 +436,21 @@ export function useBenchV2JsonDraftImporter({
       if (
         (expectedProductIdAtStart && expectedProductIdAtStart !== liveProductId) ||
         (expectedSessionIdAtStart && expectedSessionIdAtStart !== liveSessionId) ||
-        (expectedContextSigAtStart && expectedContextSigAtStart !== liveContextSig)
+        (expectedContextSigAtStart && expectedContextSigAtStart !== liveContextSig) ||
+        (expectedPolicySigAtStart && expectedPolicySigAtStart !== livePolicySig)
       ) {
         return recordRejectedImport(
-          "Aborted JSON draft import because the active product, bench session, or factual baseline changed while reading the file.",
+          "Aborted JSON draft import because the active product, bench session, factual baseline, or Clone Test policy state changed while reading the file.",
           [
-            "Live state recheck after file read detected a product, session, or baseline change; 0 drafts were staged."
+            "Live state recheck after file read detected a product, session, baseline, or Clone Test policy change; 0 drafts were staged."
           ]
+        );
+      }
+
+      if (!liveTrustedPolicyState.benchConfigValid) {
+        return recordRejectedImport(
+          "Rejected JSON draft import: active Bench Clone Test policy configuration is invalid.",
+          [liveTrustedPolicyState.errorMessage]
         );
       }
 
@@ -293,6 +533,57 @@ export function useBenchV2JsonDraftImporter({
       }
 
       if (
+        liveTrustedPolicyState.isBenchTestModeActive &&
+        liveProductId !== BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID
+      ) {
+        rejectionReasons.push(
+          `Clone Test Mode is active on Bench, which restricts testing strictly to ${BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID} (current active product is ${liveProductId}).`
+        );
+      }
+
+      // Enforce mutual agreement between packet `allowClonePolicyHeldFields` (if supplied)
+      // and trusted Bench operator state. A JSON packet can NEVER self-authorize
+      // policy-held exceptions when the Bench operator toggle is OFF or on another product.
+      const hasPacketPolicyFlag = Object.prototype.hasOwnProperty.call(
+        parsedPacket,
+        BENCH_V2_CLONE_POLICY_EXCEPTION_FLAG_FIELD
+      );
+      const rawPacketPolicyFlag = hasPacketPolicyFlag
+        ? parsedPacket[BENCH_V2_CLONE_POLICY_EXCEPTION_FLAG_FIELD]
+        : undefined;
+
+      let effectiveImportPolicyContext = liveTrustedPolicyState.effectiveBenchPolicyContext;
+
+      if (hasPacketPolicyFlag && rawPacketPolicyFlag !== undefined) {
+        if (typeof rawPacketPolicyFlag !== "boolean") {
+          rejectionReasons.push(
+            `Invalid packet ${BENCH_V2_CLONE_POLICY_EXCEPTION_FLAG_FIELD}: must be an explicit boolean (true or false) when provided.`
+          );
+          effectiveImportPolicyContext = null;
+        } else if (rawPacketPolicyFlag === true) {
+          if (liveProductId !== BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID) {
+            rejectionReasons.push(
+              `Packet sets ${BENCH_V2_CLONE_POLICY_EXCEPTION_FLAG_FIELD}: true, which is forbidden outside Stage Test clone ${BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID} (active product is ${liveProductId}).`
+            );
+            effectiveImportPolicyContext = null;
+          } else if (!liveTrustedPolicyState.benchAllowsClonePolicyHeldFields) {
+            rejectionReasons.push(
+              `Packet sets ${BENCH_V2_CLONE_POLICY_EXCEPTION_FLAG_FIELD}: true, but the active Bench context does not have Clone Policy-Held Fields enabled (JSON packets cannot self-authorize policy-held exceptions). Enable Clone Test Mode + Allow 10 Policy-Held Clone Fields on the Bench first.`
+            );
+            effectiveImportPolicyContext = null;
+          }
+        } else if (
+          rawPacketPolicyFlag === false &&
+          liveTrustedPolicyState.benchAllowsClonePolicyHeldFields
+        ) {
+          rejectionReasons.push(
+            `Packet sets ${BENCH_V2_CLONE_POLICY_EXCEPTION_FLAG_FIELD}: false, which disagrees with the active Bench context (${BENCH_V2_CLONE_POLICY_EXCEPTION_FLAG_FIELD}: true). Match the packet envelope to the active Bench mode.`
+          );
+          effectiveImportPolicyContext = null;
+        }
+      }
+
+      if (
         parsedPacket.benchSessionId !== undefined &&
         parsedPacket.benchSessionId !== null
       ) {
@@ -311,13 +602,36 @@ export function useBenchV2JsonDraftImporter({
         rejectionReasons.push(
           `Product baseline is not loaded for ${liveProductId}; reload product data before importing JSON drafts.`
         );
-      } else if (
-        liveMergedBaseline.metafieldsReadComplete !== true ||
-        liveMergedBaseline.defsReadComplete !== true
-      ) {
-        rejectionReasons.push(
-          "Product metafields or live PRODUCT definitions read is incomplete; click Reload Product before importing JSON drafts."
-        );
+      } else {
+        if (
+          liveMergedBaseline.metafieldsReadComplete !== true ||
+          liveMergedBaseline.defsReadComplete !== true
+        ) {
+          rejectionReasons.push(
+            "Product metafields or live PRODUCT definitions read is incomplete; click Reload Product before importing JSON drafts."
+          );
+        }
+
+        // Enforce Draft status isolation on the Stage Test clone whenever Clone Test Mode
+        // or the clone policy-held exception is active.
+        if (
+          (liveTrustedPolicyState.isBenchTestModeActive || effectiveImportPolicyContext) &&
+          liveProductId === BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID
+        ) {
+          const liveCloneStatus =
+            liveMergedBaseline.statusReadComplete === true
+              ? liveMergedBaseline.productStatus
+              : liveMergedBaseline.nativeTargets?.status || null;
+          if (typeof liveCloneStatus !== "string" || liveCloneStatus.trim() === "") {
+            rejectionReasons.push(
+              `Stage Test clone (${BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID}) status read is incomplete; Draft status isolation must be verified before importing test drafts.`
+            );
+          } else if (liveCloneStatus.trim().toUpperCase() !== "DRAFT") {
+            rejectionReasons.push(
+              `Stage Test clone (${BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID}) has status "${liveCloneStatus}" instead of required "DRAFT" isolation; refusing to stage test drafts.`
+            );
+          }
+        }
       }
 
       const appliedSetForProduct =
@@ -362,9 +676,10 @@ export function useBenchV2JsonDraftImporter({
 
       const seenEntryDestinations = new Set();
       const seenExpectedBlockDestinations = new Set();
-      let hasVariantEntry = false;
+      let hasSingleVariantBoundEntry = false;
       let hasVariantMetafieldEntry = false;
       let hasShopifyReferenceEntry = false;
+      let hasMediaAltCollectionEntry = false;
 
       const liveProposedMap = proposedByProductRef.current[liveProductId] || {};
       const liveApprovalsMap = approvalsByProductRef.current[liveProductId] || {};
@@ -399,6 +714,13 @@ export function useBenchV2JsonDraftImporter({
           continue;
         }
 
+        if (destKey.startsWith("native_image_alts_")) {
+          rejectionReasons.push(
+            `[${destKey}] Direct per-image key is forbidden in JSON draft packets; use canonical collection destination "native_image_alt" (owner "MEDIAIMAGE") when authorized.`
+          );
+          continue;
+        }
+
         if (CANCELLED_INERT_DESTINATIONS.has(destKey)) {
           rejectionReasons.push(
             `[${destKey}] Cancelled destination cannot be imported or staged.`
@@ -428,20 +750,42 @@ export function useBenchV2JsonDraftImporter({
         }
         seenEntryDestinations.add(destKey);
 
-        const contract = getFieldContractByDestination(destKey);
-        if (!contract) {
+        const baseContract = getFieldContractByDestination(destKey);
+        if (!baseContract) {
           rejectionReasons.push(
             `[${destKey}] Unknown or non-active destinationKey in Bench V2 registry.`
           );
           continue;
         }
 
+        const contract = effectiveImportPolicyContext
+          ? resolveEffectiveFieldContract(destKey, effectiveImportPolicyContext)
+          : baseContract;
+
+        const isWritableInActiveContext = effectiveImportPolicyContext
+          ? isDestinationWritableForContext(destKey, effectiveImportPolicyContext)
+          : Boolean(
+              contract &&
+                contract.isWritableInBatch1 === true &&
+                BENCH_V2_BATCH_1_WRITABLE_DESTINATIONS.has(contract.destinationKey)
+            );
+
+        if (!contract || !isWritableInActiveContext) {
+          const policyHint = BENCH_V2_CLONE_TEST_UNLOCKABLE_POLICY_DESTINATIONS.has(destKey)
+            ? ` (policy-held on ordinary products; requires ${BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID} with active Bench ${BENCH_V2_CLONE_POLICY_EXCEPTION_FLAG_FIELD} === true)`
+            : "";
+          rejectionReasons.push(
+            `[${destKey}] Destination is not writable in the current Bench context (${baseContract.writeCapability})${policyHint}; move read-only or parked fields to expectedBlocks.`
+          );
+          continue;
+        }
+
         if (
-          !contract.isWritableInBatch1 ||
-          !BENCH_V2_BATCH_1_WRITABLE_DESTINATIONS.has(contract.destinationKey)
+          liveTrustedPolicyState.allowedDestinationsSet &&
+          !liveTrustedPolicyState.allowedDestinationsSet.has(destKey)
         ) {
           rejectionReasons.push(
-            `[${destKey}] Destination is not writable in Batch 1 (${contract.writeCapability}); move read-only or parked fields to expectedBlocks.`
+            `[${destKey}] Destination is outside the active Clone Test Allowed Destinations filter on Bench.`
           );
           continue;
         }
@@ -453,9 +797,13 @@ export function useBenchV2JsonDraftImporter({
           continue;
         }
 
-        if (contract.owner === "PRODUCTVARIANT") {
-          hasVariantEntry = true;
-          if (contract.namespace !== "native") {
+        if (
+          contract.owner === "PRODUCTVARIANT" ||
+          (contract.owner === "INVENTORYITEM" &&
+            contract.destinationKey === "native_shipping_weight")
+        ) {
+          hasSingleVariantBoundEntry = true;
+          if (contract.owner === "PRODUCTVARIANT" && contract.namespace !== "native") {
             hasVariantMetafieldEntry = true;
           }
         }
@@ -464,11 +812,38 @@ export function useBenchV2JsonDraftImporter({
           hasShopifyReferenceEntry = true;
         }
 
+        if (
+          contract.owner === "MEDIAIMAGE" &&
+          contract.destinationKey === "native_image_alt"
+        ) {
+          hasMediaAltCollectionEntry = true;
+        }
+
         if (typeof entry.proposedValue !== "string") {
           rejectionReasons.push(
             `[${destKey}] proposedValue must be a string (no implicit coercion).`
           );
           continue;
+        }
+
+        // Enforce Clone Test title opt-in & test markers when active on the Stage Test clone
+        if (
+          destKey === "native_title" &&
+          (liveTrustedPolicyState.isBenchTestModeActive || effectiveImportPolicyContext) &&
+          liveProductId === BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID
+        ) {
+          if (!liveTrustedPolicyState.allowCloneTitleUpdate) {
+            rejectionReasons.push(
+              '[native_title] Protected on Stage Test clone unless "Allow native_title test edit" is explicitly enabled on Bench.'
+            );
+            continue;
+          }
+          if (!hasRequiredCloneTestTitleMarkersForImport(entry.proposedValue)) {
+            rejectionReasons.push(
+              '[native_title] Proposed test title on Stage Test clone must preserve "TEST", "Not for Sale", and "[Stage Test]" markers.'
+            );
+            continue;
+          }
         }
 
         if (
@@ -507,10 +882,16 @@ export function useBenchV2JsonDraftImporter({
           }
         }
 
-        const obs = buildBaselineObservation(liveMergedBaseline, destKey);
+        const obs = buildBaselineObservation(
+          liveMergedBaseline,
+          destKey,
+          effectiveImportPolicyContext
+        );
         if (!obs.evidenceAvailable) {
           rejectionReasons.push(
-            `[${destKey}] Live baseline observation is not available (${obs.presence}).`
+            `[${destKey}] Live baseline observation is not available (${obs.presence}${
+              obs.destinationDefError ? `: ${obs.destinationDefError}` : ""
+            }).`
           );
           continue;
         }
@@ -552,7 +933,11 @@ export function useBenchV2JsonDraftImporter({
             destinationKey: destKey,
             currentProposedValue: existingDraftVal,
             baselineSnapshot: liveMergedBaseline,
-            allowExplicitReferenceListReplacement: existingAllowReplacement
+            allowExplicitReferenceListReplacement: existingAllowReplacement,
+            rawProposalEntry: existingDraftEntry,
+            proposedMapForProduct: liveProposedMap,
+            keepOriginalMapForProduct: liveKeepOriginalMap,
+            policyContext: effectiveImportPolicyContext
           });
         const existingKeepOrigRec = liveKeepOriginalMap[destKey] || null;
         const hasValidExistingKeepOriginal =
@@ -562,7 +947,8 @@ export function useBenchV2JsonDraftImporter({
             productId: liveProductId,
             destinationKey: destKey,
             currentProposedValue: existingDraftVal,
-            baselineSnapshot: liveMergedBaseline
+            baselineSnapshot: liveMergedBaseline,
+            policyContext: effectiveImportPolicyContext
           });
 
         if (hasValidExistingKeepOriginal) {
@@ -596,7 +982,8 @@ export function useBenchV2JsonDraftImporter({
           productId: liveProductId,
           destinationKey: destKey,
           proposedValue: entry.proposedValue,
-          baselineSnapshot: liveMergedBaseline
+          baselineSnapshot: liveMergedBaseline,
+          policyContext: effectiveImportPolicyContext
         });
 
         if (!validation.valid) {
@@ -617,18 +1004,21 @@ export function useBenchV2JsonDraftImporter({
           normalizedValue: validation.normalizedValue,
           verifiedActualType: validation.verifiedActualType,
           baselinePresence: obs.presence,
-          baselineRawValue: obs.rawValue
+          baselineRawValue: obs.rawValue,
+          isClonePolicyExceptionEntry: Boolean(
+            effectiveImportPolicyContext && contract.isClonePolicyExceptionActive === true
+          )
         });
       }
 
-      if (hasVariantEntry) {
+      if (hasSingleVariantBoundEntry) {
         if (
           liveMergedBaseline.variantsReadComplete !== true ||
           liveMergedBaseline.variantTargetStatus !== "single_variant_verified" ||
           !isExactProductVariantGid(liveMergedBaseline.primaryVariantId)
         ) {
           rejectionReasons.push(
-            `Packet includes PRODUCTVARIANT entries, but single-variant target is not verified on ${liveProductId} (status: ${liveMergedBaseline.variantTargetStatus || "unknown"}).`
+            `Packet includes single-variant/inventory entries, but single-variant target is not verified on ${liveProductId} (status: ${liveMergedBaseline.variantTargetStatus || "unknown"}).`
           );
         } else if (
           typeof parsedPacket.variantId !== "string" ||
@@ -660,6 +1050,14 @@ export function useBenchV2JsonDraftImporter({
         ) {
           rejectionReasons.push(
             `Packet variantId "${String(parsedPacket.variantId)}" does not match the product's verified single-variant GID "${String(liveMergedBaseline.primaryVariantId ?? "none")}".`
+          );
+        }
+      }
+
+      if (hasMediaAltCollectionEntry) {
+        if (liveMergedBaseline.mediaReadComplete !== true) {
+          rejectionReasons.push(
+            'Packet includes "native_image_alt", but product media pagination/read is not confirmed complete on the active baseline.'
           );
         }
       }
@@ -765,7 +1163,9 @@ export function useBenchV2JsonDraftImporter({
           continue;
         }
 
-        const blkContract = getFieldContractByDestination(blkDestKey);
+        const blkContract = effectiveImportPolicyContext
+          ? resolveEffectiveFieldContract(blkDestKey, effectiveImportPolicyContext)
+          : getFieldContractByDestination(blkDestKey);
         if (!blkContract) {
           rejectionReasons.push(
             `[${blkDestKey}] Unknown destinationKey in expectedBlocks.`
@@ -773,15 +1173,24 @@ export function useBenchV2JsonDraftImporter({
           continue;
         }
 
-        const blkObs = buildBaselineObservation(liveMergedBaseline, blkDestKey);
+        const blkObs = buildBaselineObservation(
+          liveMergedBaseline,
+          blkDestKey,
+          effectiveImportPolicyContext
+        );
 
-        if (!blkContract.isWritableInBatch1) {
+        const isBlkWritableInContext = effectiveImportPolicyContext
+          ? isDestinationWritableForContext(blkDestKey, effectiveImportPolicyContext)
+          : Boolean(
+              blkContract.isWritableInBatch1 === true &&
+                BENCH_V2_BATCH_1_WRITABLE_DESTINATIONS.has(blkContract.destinationKey)
+            );
+
+        if (!isBlkWritableInContext) {
           const isHeldCapability =
             blkContract.batchStage === "READ_ONLY_HOLD" ||
             blkContract.writeCapability === "UNVERIFIED_CONTRACT_HOLD";
-          if (
-            blk.expectedCategory === "category_ineligible"
-          ) {
+          if (blk.expectedCategory === "category_ineligible") {
             rejectionReasons.push(
               `[${blkDestKey}] Expected block category mismatch: field is non-writable (${blkContract.writeCapability}), not category_ineligible.`
             );
@@ -819,7 +1228,7 @@ export function useBenchV2JsonDraftImporter({
 
           if (blk.expectedCategory === "read_only_or_parked") {
             rejectionReasons.push(
-              `[${blkDestKey}] Expected block category mismatch: field is a Batch 1 writable contract currently held/blocked (${blkTypeCheck.code}), not read_only_or_parked.`
+              `[${blkDestKey}] Expected block category mismatch: field is an active writable contract currently held/blocked (${blkTypeCheck.code}), not read_only_or_parked.`
             );
             continue;
           }
@@ -852,8 +1261,11 @@ export function useBenchV2JsonDraftImporter({
           }
         }
 
+        // Do NOT allow an actively unlocked & ready field (including any of the 10
+        // clone policy-held fields when `effectiveImportPolicyContext` is active)
+        // to masquerade as blocked in `expectedBlocks`.
         rejectionReasons.push(
-          `[${blkDestKey}] Unexpected writable & ready destination in expectedBlocks: field is eligible and ready on ${liveProductId} and cannot be classified as blocked.`
+          `[${blkDestKey}] Unexpected writable & ready destination in expectedBlocks: field is eligible and ready in the current Bench context on ${liveProductId} and cannot be classified as blocked.`
         );
       }
 
@@ -867,16 +1279,24 @@ export function useBenchV2JsonDraftImporter({
         );
       }
 
-      // Final live state recheck right before committing state
+      // Final live state & policy recheck right before committing state
+      const commitPolicySig = buildImportPolicySignatureSnapshot({
+        liveProductId: activeProductIdRef.current,
+        rawActiveTestExecutionContext: resolvedActiveTestExecutionContextRef.current,
+        rawBenchPolicyContext: resolvedPolicyContextRef.current,
+        rawBenchAllowClonePolicyHeldFields: resolvedAllowClonePolicyHeldFieldsRef.current
+      });
+
       if (
         activeProductIdRef.current !== liveProductId ||
         benchSessionIdRef.current !== liveSessionId ||
         buildStandardizedBaselineContextSignature(
           baselineByProductRef.current[liveProductId] || rawCurrentBaselineRef.current
-        ) !== liveContextSig
+        ) !== liveContextSig ||
+        commitPolicySig !== livePolicySig
       ) {
         return recordRejectedImport(
-          "Aborted JSON draft import because live product/session/baseline state changed during validation.",
+          "Aborted JSON draft import because live product, session, baseline, or Clone Test policy state changed during validation.",
           ["State changed before commit; 0 drafts were staged."],
           rawPacketId
         );
@@ -887,6 +1307,7 @@ export function useBenchV2JsonDraftImporter({
         ...(proposedByProductRef.current[liveProductId] || {})
       };
       const stagedDetails = [];
+      let stagedMediaAltWarning = false;
 
       for (const item of validatedEntriesToStage) {
         nextProposalsForProduct[item.destinationKey] = {
@@ -899,8 +1320,17 @@ export function useBenchV2JsonDraftImporter({
           item.baselinePresence === "present"
             ? `"${String(item.baselineRawValue ?? "")}"`
             : `[${item.baselinePresence}]`;
+        const mediaIsolationNote =
+          item.destinationKey === "native_image_alt"
+            ? " [Draft staged for review/no-write preflight only — actual photo alt write remains fail-closed until server-verified safe media isolation]"
+            : item.isClonePolicyExceptionEntry
+              ? " [Clone policy-held exception]"
+              : "";
+        if (item.destinationKey === "native_image_alt") {
+          stagedMediaAltWarning = true;
+        }
         stagedDetails.push(
-          `[${item.destinationKey}] (${item.owner}, ${item.verifiedActualType}) Staged unapproved draft ${fromSummary} -> "${item.normalizedValue}"`
+          `[${item.destinationKey}] (${item.owner}, ${item.verifiedActualType}) Staged unapproved draft ${fromSummary} -> "${item.normalizedValue}"${mediaIsolationNote}`
         );
       }
 
@@ -926,6 +1356,9 @@ export function useBenchV2JsonDraftImporter({
               confirmedExpectedBlocks.length === 1 ? "" : "s"
             } confirmed and not staged`
           : "";
+      const mediaHoldSummaryNote = stagedMediaAltWarning
+        ? " Note: native_image_alt draft staging is NOT permission to write; actual media alt writes remain fail-closed until server-side media isolation is verified."
+        : "";
 
       setLastJsonImportReportByProduct((prev) => ({
         ...prev,
@@ -938,7 +1371,7 @@ export function useBenchV2JsonDraftImporter({
           stagedCount: validatedEntriesToStage.length,
           summary: `Staged ${validatedEntriesToStage.length} changed unapproved draft${
             validatedEntriesToStage.length === 1 ? "" : "s"
-          } from packet "${rawPacketId}" (${sourceName})${expectedBlocksNote}. Review and check Approve on the fields you want to save.`,
+          } from packet "${rawPacketId}" (${sourceName})${expectedBlocksNote}. Review and check Approve on the fields you want to save.${mediaHoldSummaryNote}`,
           rejectionReasons: [],
           stagedDetails,
           confirmedExpectedBlocks
@@ -961,7 +1394,10 @@ export function useBenchV2JsonDraftImporter({
       setProposedByProduct,
       approvalsByProductRef,
       keepOriginalByProductRef,
-      setClientPrevalidationBanner
+      setClientPrevalidationBanner,
+      resolvedActiveTestExecutionContextRef,
+      resolvedPolicyContextRef,
+      resolvedAllowClonePolicyHeldFieldsRef
     ]
   );
 
@@ -994,6 +1430,12 @@ export function useBenchV2JsonDraftImporter({
       const startRawBaseline =
         baselineByProductRef.current[startProductId] || rawCurrentBaselineRef.current || null;
       const startContextSig = buildStandardizedBaselineContextSignature(startRawBaseline);
+      const startPolicySig = buildImportPolicySignatureSnapshot({
+        liveProductId: startProductId,
+        rawActiveTestExecutionContext: resolvedActiveTestExecutionContextRef.current,
+        rawBenchPolicyContext: resolvedPolicyContextRef.current,
+        rawBenchAllowClonePolicyHeldFields: resolvedAllowClonePolicyHeldFieldsRef.current
+      });
 
       if (fileSize > BENCH_V2_JSON_DRAFT_MAX_BYTES) {
         setLastJsonImportReportByProduct((prev) => ({
@@ -1039,7 +1481,8 @@ export function useBenchV2JsonDraftImporter({
           sourceName: `File: ${fileName}`,
           expectedProductIdAtStart: startProductId,
           expectedSessionIdAtStart: startSessionId,
-          expectedContextSigAtStart: startContextSig
+          expectedContextSigAtStart: startContextSig,
+          expectedPolicySigAtStart: startPolicySig
         });
       };
 
@@ -1079,7 +1522,10 @@ export function useBenchV2JsonDraftImporter({
       rawCurrentBaselineRef,
       isAnyOperationBusyRef,
       setClientPrevalidationBanner,
-      validateAndApplyBenchV2JsonDraftPacket
+      validateAndApplyBenchV2JsonDraftPacket,
+      resolvedActiveTestExecutionContextRef,
+      resolvedPolicyContextRef,
+      resolvedAllowClonePolicyHeldFieldsRef
     ]
   );
 
@@ -1092,13 +1538,20 @@ export function useBenchV2JsonDraftImporter({
     const startRawBaseline =
       baselineByProductRef.current[startProductId] || rawCurrentBaselineRef.current || null;
     const startContextSig = buildStandardizedBaselineContextSignature(startRawBaseline);
+    const startPolicySig = buildImportPolicySignatureSnapshot({
+      liveProductId: startProductId,
+      rawActiveTestExecutionContext: resolvedActiveTestExecutionContextRef.current,
+      rawBenchPolicyContext: resolvedPolicyContextRef.current,
+      rawBenchAllowClonePolicyHeldFields: resolvedAllowClonePolicyHeldFieldsRef.current
+    });
 
     validateAndApplyBenchV2JsonDraftPacket({
       rawJsonText: jsonImportPasteText,
       sourceName: "Pasted JSON",
       expectedProductIdAtStart: startProductId,
       expectedSessionIdAtStart: startSessionId,
-      expectedContextSigAtStart: startContextSig
+      expectedContextSigAtStart: startContextSig,
+      expectedPolicySigAtStart: startPolicySig
     });
   }, [
     activeProductIdRef,
@@ -1107,7 +1560,10 @@ export function useBenchV2JsonDraftImporter({
     rawCurrentBaselineRef,
     isAnyOperationBusyRef,
     jsonImportPasteText,
-    validateAndApplyBenchV2JsonDraftPacket
+    validateAndApplyBenchV2JsonDraftPacket,
+    resolvedActiveTestExecutionContextRef,
+    resolvedPolicyContextRef,
+    resolvedAllowClonePolicyHeldFieldsRef
   ]);
 
   const handleClearJsonImportPasteText = useCallback(() => {

@@ -5,8 +5,14 @@
 
 import React from "react";
 import {
+  BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID,
+  BENCH_V2_CLONE_TEST_UNLOCKABLE_POLICY_DESTINATIONS,
+  buildContractPolicyContext,
+  resolveEffectiveFieldContract,
+  isDestinationWritableForContext,
   isManualOnlyNoAiDestination,
-  inspectStoredReferenceListRawValue
+  inspectStoredReferenceListRawValue,
+  isExactValueApprovalValid
 } from "./bench-v2.contract.jsx";
 import {
   formatRawBaselineValueForInspection,
@@ -69,6 +75,50 @@ function formatCardCategoryIneligibleDisplayText(row, candidateText) {
     return candidateText;
   }
   return stripPermittedCategoryConstraintsFromNotice(candidateText);
+}
+
+function resolveValidatedCardPolicyContext({
+  row,
+  rawPolicyContext = null,
+  rawAllowClonePolicyHeldFields = undefined
+}) {
+  if (
+    rawAllowClonePolicyHeldFields !== undefined &&
+    typeof rawAllowClonePolicyHeldFields !== "boolean"
+  ) {
+    return null;
+  }
+
+  if (rawPolicyContext !== null && rawPolicyContext !== undefined) {
+    if (typeof rawPolicyContext !== "object" || Array.isArray(rawPolicyContext)) {
+      return null;
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(
+        rawPolicyContext,
+        "allowClonePolicyHeldFields"
+      ) &&
+      rawPolicyContext.allowClonePolicyHeldFields !== undefined &&
+      typeof rawPolicyContext.allowClonePolicyHeldFields !== "boolean"
+    ) {
+      return null;
+    }
+  }
+
+  const candidateProductId =
+    typeof rawPolicyContext?.productId === "string" &&
+    rawPolicyContext.productId.trim() !== ""
+      ? rawPolicyContext.productId
+      : row?.contract?.clonePolicyExceptionProductId ===
+          BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID
+        ? BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID
+        : null;
+
+  return buildContractPolicyContext(
+    candidateProductId,
+    rawPolicyContext,
+    rawAllowClonePolicyHeldFields
+  );
 }
 
 export function inspectActiveReferenceSelectionForCard({
@@ -233,10 +283,53 @@ export function BenchV2FieldCard({
   handleAcceptAiAlternative,
   handleDismissAiAlternative,
   handleToggleApproval,
-  handleToggleKeepOriginal
+  handleToggleKeepOriginal,
+  // Optional policy context props passed by drawers-view (safe backward-compatible defaults)
+  policyContext = null,
+  allowClonePolicyHeldFields = undefined
 }) {
-  const {
+  const effectivePolicyContext = resolveValidatedCardPolicyContext({
+    row,
+    rawPolicyContext: policyContext,
+    rawAllowClonePolicyHeldFields: allowClonePolicyHeldFields
+  });
+
+  const baseContract = row.contract;
+  const destKey = baseContract.destinationKey;
+
+  const contract = React.useMemo(() => {
+    const resolved = effectivePolicyContext
+      ? resolveEffectiveFieldContract(destKey, effectivePolicyContext)
+      : resolveEffectiveFieldContract(destKey, null);
+    if (!resolved) {
+      return baseContract;
+    }
+    // If `row.contract` was a clone-policy projection but the current policy
+    // context is inactive/mismatched, never carry active clone-exception flags
+    // from a prior evaluation onto the rendered card contract.
+    if (
+      baseContract.isClonePolicyExceptionActive === true &&
+      !effectivePolicyContext &&
+      resolved.isClonePolicyExceptionActive !== true
+    ) {
+      return resolved;
+    }
+    return resolved;
+  }, [baseContract, destKey, effectivePolicyContext]);
+
+  const isContractWritable = isDestinationWritableForContext(
     contract,
+    effectivePolicyContext
+  );
+
+  const isClonePolicyExceptionActiveForRow = Boolean(
+    effectivePolicyContext &&
+      contract.isClonePolicyExceptionActive === true &&
+      isContractWritable &&
+      BENCH_V2_CLONE_TEST_UNLOCKABLE_POLICY_DESTINATIONS.has(destKey)
+  );
+
+  const {
     baselineObservation: obs,
     typeAndCompleteness,
     referenceEvidence,
@@ -250,7 +343,6 @@ export function BenchV2FieldCard({
     scanProposalMeta,
     actionableScanMeta,
     validation,
-    isApproved,
     isKeepOriginal,
     fidelityCheck,
     effectiveConnectionStatus,
@@ -261,6 +353,50 @@ export function BenchV2FieldCard({
     canSelectKeepOriginal
   } = row;
 
+  // Fail closed on stale/mismatched approvals: if a clone policy exception was
+  // required or the baseline observation no longer matches `effectivePolicyContext`,
+  // do not visually render an invalid approval as approved.
+  const isApproved = React.useMemo(() => {
+    if (row.isApproved !== true) return false;
+    if (
+      row.approvalRecord &&
+      typeof row.approvalRecord === "object" &&
+      typeof effectivePolicyContext?.productId === "string"
+    ) {
+      const approvalValidInContext = isExactValueApprovalValid({
+        approvalRecord: row.approvalRecord,
+        productId: effectivePolicyContext.productId,
+        destinationKey: destKey,
+        currentProposedValue: proposedValue,
+        baselineSnapshot: row.baselineSnapshot || null,
+        allowExplicitReferenceListReplacement: Boolean(
+          row.allowExplicitReferenceListReplacement
+        ),
+        policyContext: effectivePolicyContext
+      });
+      if (!approvalValidInContext && row.baselineSnapshot) {
+        return false;
+      }
+    }
+    if (
+      baseContract.isClonePolicyExceptionActive === true &&
+      !isClonePolicyExceptionActiveForRow
+    ) {
+      return false;
+    }
+    return true;
+  }, [
+    row.isApproved,
+    row.approvalRecord,
+    row.baselineSnapshot,
+    row.allowExplicitReferenceListReplacement,
+    baseContract.isClonePolicyExceptionActive,
+    isClonePolicyExceptionActiveForRow,
+    effectivePolicyContext,
+    destKey,
+    proposedValue
+  ]);
+
   const isShopifyReference = contract.namespace === "shopify";
   const isListReferenceContract =
     isShopifyReference &&
@@ -269,13 +405,22 @@ export function BenchV2FieldCard({
     contract.owner === "PRODUCTVARIANT" &&
     contract.namespace === "native" &&
     contract.destinationKey === "native_price";
+  const isNativeShippingWeight =
+    contract.owner === "INVENTORYITEM" &&
+    contract.namespace === "native" &&
+    contract.destinationKey === "native_shipping_weight";
+  const isNativeImageAltCollection =
+    contract.owner === "MEDIAIMAGE" &&
+    contract.namespace === "native" &&
+    contract.destinationKey === "native_image_alt";
   const isProductChainCordLength =
     contract.owner === "PRODUCT" &&
     contract.namespace === "custom" &&
     contract.destinationKey === "custom.chain_cord_length_in";
   const isDecimalInputModeField =
     isNativeVariantPrice ||
-    contract.expectedType === "number_decimal";
+    contract.expectedType === "number_decimal" ||
+    isNativeShippingWeight;
   const usesMeaningDisplay = Boolean(
     contract.usesYesNoMeaningDisplay || isShopifyReference
   );
@@ -286,14 +431,14 @@ export function BenchV2FieldCard({
   const isMultilineField = contract.control === "multiline";
 
   const canEditDraftInBatch1 =
-    contract.isWritableInBatch1 &&
+    isContractWritable &&
     obs.evidenceAvailable &&
     (!isShopifyReference || typeAndCompleteness?.ready === true);
 
   const hasAvailableOptions =
     Array.isArray(options) && options.length > 0;
   const shouldRenderPresetSelect =
-    contract.isWritableInBatch1 &&
+    isContractWritable &&
     (isShopifyReference || hasAvailableOptions);
 
   const isRefEvidenceCompleteForRow = Boolean(
@@ -328,14 +473,14 @@ export function BenchV2FieldCard({
     : canEditDraftInBatch1;
 
   const canApproveForSave =
-    contract.isWritableInBatch1 &&
+    isContractWritable &&
     hasProposalKey &&
     Boolean(validation?.valid && !validation?.isUnchangedFromStored) &&
     fidelityCheck.faithful;
 
   const isCategoryIneligibleRow = Boolean(
     isShopifyReference &&
-      contract.isWritableInBatch1 &&
+      isContractWritable &&
       obs.evidenceAvailable &&
       typeAndCompleteness?.ready !== true &&
       (row.isConfirmedCategoryIneligible === true ||
@@ -349,11 +494,17 @@ export function BenchV2FieldCard({
   let rowHeaderStatusLabel = "Unchanged";
   let rowHeaderStatusColor = "#334155";
   if (isApproved) {
-    rowHeaderStatusLabel =
-      proposalOrigin === "Manual"
-        ? "Approved to save (exact manual replacement)"
-        : "Approved to save";
-    rowHeaderStatusColor = "#15803d";
+    if (isNativeImageAltCollection && isClonePolicyExceptionActiveForRow) {
+      rowHeaderStatusLabel =
+        "Approved for preflight only (media write held pending server isolation)";
+      rowHeaderStatusColor = "#9a3412";
+    } else {
+      rowHeaderStatusLabel =
+        proposalOrigin === "Manual"
+          ? "Approved to save (exact manual replacement)"
+          : "Approved to save";
+      rowHeaderStatusColor = "#15803d";
+    }
   } else if (isKeepOriginal) {
     rowHeaderStatusLabel = "Keeping original";
   } else if (hasProposalKey) {
@@ -362,6 +513,10 @@ export function BenchV2FieldCard({
     } else if (!validation?.valid || !fidelityCheck.faithful) {
       rowHeaderStatusLabel = "Blocked draft (cannot approve)";
       rowHeaderStatusColor = "#991b1b";
+    } else if (isNativeImageAltCollection && isClonePolicyExceptionActiveForRow) {
+      rowHeaderStatusLabel =
+        "Clone media collection draft staged (write held — isolation unverified)";
+      rowHeaderStatusColor = "#9a3412";
     } else if (proposalOrigin === "AI") {
       rowHeaderStatusLabel = "AI suggestion (unapproved)";
       rowHeaderStatusColor = "#1e3a8a";
@@ -380,11 +535,32 @@ export function BenchV2FieldCard({
         : actionableScanMeta.tone === "warning"
           ? "#9a3412"
           : "#334155";
-  } else if (obs.evidenceAvailable && obs.presence === "present") {
+  } else if (
+    isNativeImageAltCollection &&
+    isClonePolicyExceptionActiveForRow &&
+    obs.evidenceAvailable &&
+    typeAndCompleteness?.ready === true
+  ) {
+    rowHeaderStatusLabel =
+      "Clone policy exception unlocked for draft/preflight (media write held)";
+    rowHeaderStatusColor = "#9a3412";
+  } else if (
+    obs.evidenceAvailable &&
+    obs.presence === "present" &&
+    !(isNativeImageAltCollection && obs.allMediaAltsBlank === true)
+  ) {
     rowHeaderStatusLabel = "Already saved on product (no change to approve)";
   }
 
-  const shortNotice = getShortPlainNotice(row, isRefChoicesBusy);
+  const rowForNotice = React.useMemo(
+    () => ({
+      ...row,
+      contract
+    }),
+    [row, contract]
+  );
+
+  const shortNotice = getShortPlainNotice(rowForNotice, isRefChoicesBusy);
   const displayActionableScanMeta = React.useMemo(() => {
     if (!actionableScanMeta || !isShopifyReference) {
       return actionableScanMeta;
@@ -404,7 +580,7 @@ export function BenchV2FieldCard({
   }, [actionableScanMeta, isShopifyReference, row]);
 
   const showSeparateActionableScanNotice = Boolean(
-    contract.isWritableInBatch1 &&
+    isContractWritable &&
       displayActionableScanMeta &&
       displayActionableScanMeta.summaryText &&
       (!shortNotice ||
@@ -413,7 +589,7 @@ export function BenchV2FieldCard({
 
   const activeReferenceSelection = isListReferenceContract
     ? inspectActiveReferenceSelectionForCard({
-        row,
+        row: rowForNotice,
         isShopifyReference,
         isRefEvidenceCompleteForRow
       })
@@ -473,11 +649,21 @@ export function BenchV2FieldCard({
   let inputPlaceholder = "Type proposed value...";
   if (!canEditDraftInBatch1) {
     inputPlaceholder =
-      contract.owner === "PRODUCTVARIANT"
-        ? "Editing locked until single-variant baseline loads"
-        : isShopifyReference
-          ? "Blocked by category or definition constraint on this product"
-          : "Editing locked until baseline loads";
+      isNativeShippingWeight
+        ? obs.presence === "multiple_variants_hold"
+          ? "Held read-only: product has multiple variants"
+          : obs.presence === "zero_variants_hold"
+            ? "Held read-only: product has zero variants"
+            : "Editing locked until single-variant shipping weight baseline loads"
+        : isNativeImageAltCollection
+          ? obs.isEmptyMediaCollection
+            ? "0 verified MediaImage nodes on product — no photo alt collection to edit"
+            : "Editing locked until complete MediaImage baseline loads"
+          : contract.owner === "PRODUCTVARIANT"
+            ? "Editing locked until single-variant baseline loads"
+            : isShopifyReference
+              ? "Blocked by category or definition constraint on this product"
+              : "Editing locked until baseline loads";
   } else if (isShopifyReference) {
     if (isRefChoicesBusy) {
       inputPlaceholder =
@@ -492,6 +678,12 @@ export function BenchV2FieldCard({
       inputPlaceholder =
         'Select a verified reference choice above or enter canonical JSON GID array (e.g. ["gid://shopify/Metaobject/..."])...';
     }
+  } else if (isNativeShippingWeight && isClonePolicyExceptionActiveForRow) {
+    inputPlaceholder =
+      'Enter canonical OUNCES decimal string for single-variant shipping weight, e.g. "1" or "1.5"';
+  } else if (isNativeImageAltCollection && isClonePolicyExceptionActiveForRow) {
+    inputPlaceholder =
+      'Enter canonical JSON array [{"imageId":"gid://shopify/MediaImage/...","altText":"..."}] (preflight/draft only — media write held)';
   } else if (isNativeVariantPrice) {
     inputPlaceholder = "Enter price in USD, e.g. 45.00";
   } else if (isProductChainCordLength) {
@@ -505,7 +697,7 @@ export function BenchV2FieldCard({
 
   const showReferenceDraftHelper = Boolean(
     isShopifyReference &&
-      contract.isWritableInBatch1 &&
+      isContractWritable &&
       canEditDraftInBatch1 &&
       isRefEvidenceCompleteForRow &&
       hasAvailableOptions &&
@@ -515,8 +707,13 @@ export function BenchV2FieldCard({
   let cardBorder = "1px solid #cbd5e1";
   let cardBg = "#ffffff";
   if (isApproved) {
-    cardBorder = "2px solid #15803d";
-    cardBg = "#f0fdf4";
+    if (isNativeImageAltCollection && isClonePolicyExceptionActiveForRow) {
+      cardBorder = "2px solid #d97706";
+      cardBg = "#fffbeb";
+    } else {
+      cardBorder = "2px solid #15803d";
+      cardBg = "#f0fdf4";
+    }
   } else if (
     hasProposalKey &&
     (!validation?.valid || !fidelityCheck.faithful)
@@ -573,8 +770,46 @@ export function BenchV2FieldCard({
               (Primary OOAK field — custom.is_one_of_a_kind)
             </span>
           )}
+          {isNativeShippingWeight && isClonePolicyExceptionActiveForRow && (
+            <span
+              style={{
+                fontSize: "13px",
+                fontWeight: 600,
+                color: "#1e3a8a",
+                marginLeft: "8px"
+              }}
+            >
+              (Clone Policy Exception — Single-Variant OUNCES shipping weight)
+            </span>
+          )}
+          {isNativeImageAltCollection && isClonePolicyExceptionActiveForRow && (
+            <span
+              style={{
+                fontSize: "13px",
+                fontWeight: 600,
+                color: "#9a3412",
+                marginLeft: "8px"
+              }}
+            >
+              (Clone Policy Exception — MediaImage collection JSON; write held pending server isolation)
+            </span>
+          )}
+          {isClonePolicyExceptionActiveForRow &&
+            !isNativeShippingWeight &&
+            !isNativeImageAltCollection && (
+              <span
+                style={{
+                  fontSize: "13px",
+                  fontWeight: 600,
+                  color: "#0f766e",
+                  marginLeft: "8px"
+                }}
+              >
+                (Clone Policy Exception — {contract.destinationKey})
+              </span>
+            )}
           {contract.owner === "PRODUCTVARIANT" &&
-            contract.isWritableInBatch1 && (
+            isContractWritable && (
               <span
                 style={{
                   fontSize: "13px",
@@ -588,7 +823,7 @@ export function BenchV2FieldCard({
                   : `(Single-Variant ${contract.destinationKey} — manual/preset)`}
               </span>
             )}
-          {isShopifyReference && contract.isWritableInBatch1 && (
+          {isShopifyReference && isContractWritable && (
             <span
               style={{
                 fontSize: "13px",
@@ -601,7 +836,7 @@ export function BenchV2FieldCard({
             </span>
           )}
           {isManualOnlyField &&
-            contract.isWritableInBatch1 &&
+            isContractWritable &&
             contract.owner !== "PRODUCTVARIANT" &&
             !isShopifyReference && (
               <span
@@ -685,11 +920,26 @@ export function BenchV2FieldCard({
                 Raw JSON: <code>{obs.rawValue}</code>
               </div>
             )}
+          {isNativeImageAltCollection &&
+            isClonePolicyExceptionActiveForRow &&
+            obs.evidenceAvailable &&
+            typeof obs.rawValue === "string" && (
+              <div
+                style={{
+                  marginTop: "6px",
+                  fontSize: "13px",
+                  color: "#475569",
+                  wordBreak: "break-all"
+                }}
+              >
+                Verified Collection JSON: <code>{obs.rawValue}</code>
+              </div>
+            )}
         </div>
 
         {/* PROPOSED BOX + NEARBY APPROVAL CONTROLS */}
         <BenchV2FieldProposedEditorBox
-          row={row}
+          row={rowForNotice}
           contract={contract}
           options={options}
           hasProposalKey={hasProposalKey}
@@ -732,6 +982,10 @@ export function BenchV2FieldCard({
           handleDismissAiAlternative={handleDismissAiAlternative}
           handleToggleApproval={handleToggleApproval}
           handleToggleKeepOriginal={handleToggleKeepOriginal}
+          policyContext={effectivePolicyContext}
+          allowClonePolicyHeldFields={
+            effectivePolicyContext ? true : undefined
+          }
         />
       </div>
 
@@ -751,7 +1005,8 @@ export function BenchV2FieldCard({
           <div>
             <strong>Destination Key:</strong>{" "}
             <code>{contract.destinationKey}</code> ({contract.owner})
-            {contract.owner === "PRODUCTVARIANT" && (
+            {(contract.owner === "PRODUCTVARIANT" ||
+              isNativeShippingWeight) && (
               <>
                 {" "}
                 | <strong>Observed Variant GID:</strong>{" "}
@@ -759,6 +1014,13 @@ export function BenchV2FieldCard({
                 {obs.variantTargetStatus
                   ? ` (${obs.variantTargetStatus})`
                   : ""}
+              </>
+            )}
+            {isNativeImageAltCollection && isClonePolicyExceptionActiveForRow && (
+              <>
+                {" "}
+                | <strong>Media Isolation Status:</strong>{" "}
+                <code>unverified_server_isolation_write_held</code>
               </>
             )}
             {isShopifyReference && (

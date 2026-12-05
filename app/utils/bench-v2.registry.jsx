@@ -398,9 +398,9 @@ const UNMATCHED_STUDIO_HARDWARE_LENGTH_RESULT = Object.freeze({
 });
 
 /**
- * Recognizes ONLY exact trimmed case-insensitive generic `"Cord"` (`/^cord$/i`).
- * Rejects substring/compound strings such as `"Custom Hemp"`, `"Leather Cord 24"`,
- * or color-specific picklist cords.
+- Recognizes ONLY exact trimmed case-insensitive generic `"Cord"` (`/^cord$/i`).
+- Rejects substring/compound strings such as `"Custom Hemp"`, `"Leather Cord 24"`,
+- or color-specific picklist cords.
  */
 export function isLegacyGenericStudioCordLabel(rawValue) {
   if (typeof rawValue !== "string") return false;
@@ -408,13 +408,13 @@ export function isLegacyGenericStudioCordLabel(rawValue) {
 }
 
 /**
- * Resolves whether a raw `chain_material` string matches one of the confirmed
- * 18-inch studio stock options in `DROPDOWN_OPTIONS.chain_material`
- * (`"Silver Plated Snake Chain"`, canonical generic `"Cord"`, or one of the 11
- * supported `"<Color> Cord"` options, each retaining its own picklist `canonicalOption`).
+- Resolves whether a raw `chain_material` string matches one of the confirmed
+- 18-inch studio stock options in `DROPDOWN_OPTIONS.chain_material`
+- (`"Silver Plated Snake Chain"`, canonical generic `"Cord"`, or one of the 11
+- supported `"<Color> Cord"` options, each retaining its own picklist `canonicalOption`).
  *
- * `"Gold Plated Snake Chain"`, `"Sterling Silver Chain"`, `"None"`, and any
- * arbitrary non-picklist string return `matched: false`.
+- `"Gold Plated Snake Chain"`, `"Sterling Silver Chain"`, `"None"`, and any
+- arbitrary non-picklist string return `matched: false`.
  */
 export function resolveKnownStudioHardwareOptionLength(rawChainMaterial) {
   if (typeof rawChainMaterial !== "string") {
@@ -429,26 +429,26 @@ export function resolveKnownStudioHardwareOptionLength(rawChainMaterial) {
 }
 
 /**
- * Pure compatibility check between a canonical known studio hardware option label
- * string (`matchedOption`, e.g. `"Cord"`, `"Black Cord"`, or `"Silver Plated Snake Chain"`)
- * and a saved or candidate `chain_material` string (`candidateOrSavedChainMaterial`).
+- Pure compatibility check between a canonical known studio hardware option label
+- string (`matchedOption`, e.g. `"Cord"`, `"Black Cord"`, or `"Silver Plated Snake Chain"`)
+- and a saved or candidate `chain_material` string (`candidateOrSavedChainMaterial`).
  *
- * - `matchedOption` MUST be a canonical label string that resolves via
- *   `resolveKnownStudioHardwareOptionLength(matchedOption)` (`matched === true`).
- * - Blank/null/undefined `candidateOrSavedChainMaterial` is compatible (`true`)
- *   so callers can explicitly control when blank baseline or Keep-Original-on-blank
- *   is allowed vs. held.
- * - Exact canonical picklist match (case-insensitive trimmed equality to
- *   `resolvedMatched.canonicalOption`) is compatible (`true`).
- * - Any two recognized `studio_cord_stock` options in `DROPDOWN_OPTIONS.chain_material`
- *   (canonical `"Cord"` and the 11 supported `"<Color> Cord"` options) are mutually
- *   compatible (`true`) when `resolvedMatched.category === "studio_cord_stock"` and
- *   either `candidateOrSavedChainMaterial` is not bare `"Cord"` or
- *   `allowLegacyGenericCord === true` (or `resolvedMatched.canonicalOption === "Cord"`).
- *   Arbitrary non-picklist strings ending in `"Cord"` are rejected (`false`).
- * - Cross-category hardware (`"Silver Plated Snake Chain"` vs. any studio cord),
- *   `"None"`, `"Gold Plated Snake Chain"`, `"Sterling Silver Chain"`, and arbitrary
- *   non-picklist strings return `false`.
+- - `matchedOption` MUST be a canonical label string that resolves via
+-   `resolveKnownStudioHardwareOptionLength(matchedOption)` (`matched === true`).
+- - Blank/null/undefined `candidateOrSavedChainMaterial` is compatible (`true`)
+-   so callers can explicitly control when blank baseline or Keep-Original-on-blank
+-   is allowed vs. held.
+- - Exact canonical picklist match (case-insensitive trimmed equality to
+-   `resolvedMatched.canonicalOption`) is compatible (`true`).
+- - Any two recognized `studio_cord_stock` options in `DROPDOWN_OPTIONS.chain_material`
+-   (canonical `"Cord"` and the 11 supported `"<Color> Cord"` options) are mutually
+-   compatible (`true`) when `resolvedMatched.category === "studio_cord_stock"` and
+-   either `candidateOrSavedChainMaterial` is not bare `"Cord"` or
+-   `allowLegacyGenericCord === true` (or `resolvedMatched.canonicalOption === "Cord"`).
+-   Arbitrary non-picklist strings ending in `"Cord"` are rejected (`false`).
+- - Cross-category hardware (`"Silver Plated Snake Chain"` vs. any studio cord),
+-   `"None"`, `"Gold Plated Snake Chain"`, `"Sterling Silver Chain"`, and arbitrary
+-   non-picklist strings return `false`.
  */
 export function areHardwareOptionsCompatibleForKnownStudioLength({
   matchedOption,
@@ -1836,4 +1836,325 @@ export function getFieldContractByDestination(destinationKey) {
   if (CANCELLED_INERT_DESTINATIONS.has(destinationKey)) return null;
   if (REMOVED_PARKED_DESTINATIONS.has(destinationKey)) return null;
   return BENCH_V2_CONTRACTS_BY_DESTINATION[destinationKey] || null;
+}
+
+// ==========================================================================
+// CLONE-ONLY 10-POLICY-HELD-FIELD EFFECTIVE CONTRACT RESOLVER
+//
+// Scope & Honest Boundaries:
+// - Base contracts (`BENCH_V2_FIELD_CONTRACTS`, `BENCH_V2_CONTRACTS_BY_DESTINATION`,
+//   `BENCH_V2_BATCH_1_WRITABLE_DESTINATIONS`, `REVIEWED_EXACT_DESTINATION_TYPE_CONTRACTS`,
+//   and `BENCH_V2_DRAWER_GROUPS`) remain 100% immutable and unchanged for all
+//   ordinary catalog products and default callers.
+// - Effective policy exceptions activate ONLY when BOTH:
+//     1. `productId === "gid://shopify/Product/15455045550331"` (exact untrimmed GID), AND
+//     2. `allowClonePolicyHeldFields === true` (strict boolean `true`).
+//   Any missing, malformed, truthy non-boolean, or other-product context fails closed
+//   and returns the unchanged base contract.
+// - Restricted strictly to the 10 authorized policy-held destinations below.
+//   Protected third-party app fields (`app--3890849--eligibility.*`, `judgeme.*`),
+//   unverified variant aliases (`google.*`), and `mm-google-shopping.custom_product`
+//   remain locked/held and are NEVER unlocked here.
+// - `native_image_alt` remains a `MEDIAIMAGE` `media_alt_collection` contract
+//   requiring downstream per-photo `MediaImage` GID verification and verified
+//   media isolation — never a scalar blanket unlock.
+// - Registry resolution alone does NOT implement observation serialization,
+//   contract validation, JSON draft import, UI controls, approvals, preflight,
+//   server writer staging, or readback; those require downstream owner wiring.
+// ==========================================================================
+
+export const BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID =
+  "gid://shopify/Product/15455045550331";
+
+export const BENCH_V2_CLONE_POLICY_EXCEPTION_FLAG_FIELD =
+  "allowClonePolicyHeldFields";
+
+export const BENCH_V2_PROTECTED_ONLY_DRAWER_IDS = Object.freeze(
+  new Set(["parked_variant_and_protected_apps"])
+);
+
+export const BENCH_V2_CLONE_TEST_UNLOCKABLE_POLICY_DESTINATION_LIST = Object.freeze([
+  "custom.shipping_weight_oz",
+  "custom.primary_medium",
+  "custom.cut_type",
+  "custom.origin_handle",
+  "custom.alt_text",
+  "custom.target_gender",
+  "custom.origin_story",
+  "custom.honest_flaws_and_character",
+  "native_shipping_weight",
+  "native_image_alt"
+]);
+
+export const BENCH_V2_CLONE_TEST_UNLOCKABLE_POLICY_DESTINATIONS = Object.freeze(
+  new Set(BENCH_V2_CLONE_TEST_UNLOCKABLE_POLICY_DESTINATION_LIST)
+);
+
+// Exact reviewed Shopify metafield types for the 8 PRODUCT `custom.*` destinations
+// within `BENCH_V2_CLONE_TEST_UNLOCKABLE_POLICY_DESTINATIONS`, grounded in
+// `FIELD_CATALOG` (`meta-injector.field-catalog.jsx`), `REVIEWED_EXACT_DESTINATION_TYPE_CONTRACTS`,
+// and verified Stage Test clone storage (`custom.shipping_weight_oz` stored as `number_decimal` 1.0).
+// Kept separate from `REVIEWED_EXACT_DESTINATION_TYPE_CONTRACTS` so ordinary-product
+// contract maps remain untouched.
+export const BENCH_V2_CLONE_POLICY_HELD_CUSTOM_TYPE_CONTRACTS = Object.freeze({
+  "custom.shipping_weight_oz": "number_decimal",
+  "custom.primary_medium": "single_line_text_field",
+  "custom.cut_type": "single_line_text_field",
+  "custom.origin_handle": "single_line_text_field",
+  "custom.alt_text": "single_line_text_field",
+  "custom.target_gender": "single_line_text_field",
+  "custom.origin_story": "multi_line_text_field",
+  "custom.honest_flaws_and_character": "multi_line_text_field"
+});
+
+export function isProtectedOnlyDrawerId(drawerId) {
+  if (typeof drawerId !== "string" || !drawerId.trim()) return false;
+  return BENCH_V2_PROTECTED_ONLY_DRAWER_IDS.has(drawerId.trim());
+}
+
+export function isClonePolicyHeldUnlockableDestination(destinationKey) {
+  if (typeof destinationKey !== "string" || destinationKey.trim() !== destinationKey) {
+    return false;
+  }
+  return BENCH_V2_CLONE_TEST_UNLOCKABLE_POLICY_DESTINATIONS.has(destinationKey);
+}
+
+/**
+- Fail-closed context check for the Stage Test clone policy-held field exception.
+- Requires BOTH:
+-   1. `context.productId === "gid://shopify/Product/15455045550331"` (exact string), AND
+-   2. `context.allowClonePolicyHeldFields === true` (strict boolean `true`).
+ */
+export function isClonePolicyHeldExceptionContextActive(context = null) {
+  if (context === null || typeof context !== "object" || Array.isArray(context)) {
+    return false;
+  }
+  if (typeof context.productId !== "string") {
+    return false;
+  }
+  if (context.productId !== BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID) {
+    return false;
+  }
+  return context.allowClonePolicyHeldFields === true;
+}
+
+export function isDrawerLockedInContext(drawerId, context = null) {
+  if (typeof drawerId !== "string" || !drawerId.trim()) return false;
+  const trimmed = drawerId.trim();
+  if (BENCH_V2_PROTECTED_ONLY_DRAWER_IDS.has(trimmed)) {
+    return true;
+  }
+  if (!BENCH_V2_PARKED_AND_PROTECTED_DRAWER_IDS.has(trimmed)) {
+    return false;
+  }
+  if (
+    trimmed === "parked_story_and_bench_notes" &&
+    isClonePolicyHeldExceptionContextActive(context)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function buildClonePolicyExceptionContractProjection(baseContract) {
+  const destKey = baseContract.destinationKey;
+
+  if (
+    baseContract.batchStage === BENCH_V2_BATCH_STAGE.PROTECTED_READ_ONLY ||
+    baseContract.writeCapability === BENCH_V2_WRITE_CAPABILITY.PROTECTED_NO_WRITE ||
+    isProtectedOnlyDrawerId(baseContract.drawerId)
+  ) {
+    throw new Error(
+      `BENCH_V2_CONTRACT_ERROR: Protected destination "${destKey}" can never be unlocked in clone test projections.`
+    );
+  }
+
+  if (destKey === "native_shipping_weight") {
+    return Object.freeze({
+      ...baseContract,
+      baseBatchStage: baseContract.batchStage,
+      baseWriteCapability: baseContract.writeCapability,
+      batchStage: BENCH_V2_BATCH_STAGE.BATCH_1_IMPLEMENTED,
+      writeCapability: BENCH_V2_WRITE_CAPABILITY.BATCH_1_WRITABLE_WITH_EXACT_APPROVAL,
+      isWritableInBatch1: true,
+      isManualOnlyNoAi: true,
+      expectedType: "weight_ounces",
+      allowedTypes: Object.freeze(["native", "weight_ounces"]),
+      reviewedExactContractType: null,
+      maxLength: null,
+      control: "text",
+      isClonePolicyExceptionActive: true,
+      clonePolicyExceptionProductId: BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID,
+      purposeNote:
+        "Clone-only policy exception active on Stage Test clone (15455045550331): INVENTORYITEM shipping weight in OUNCES. Requires verified single-variant inventory item baseline, downstream canonical OUNCES string serialization, exact-value approval, and readback; remains task-restricted read-only on all catalog products."
+    });
+  }
+
+  if (destKey === "native_image_alt") {
+    return Object.freeze({
+      ...baseContract,
+      baseBatchStage: baseContract.batchStage,
+      baseWriteCapability: baseContract.writeCapability,
+      batchStage: BENCH_V2_BATCH_STAGE.BATCH_1_IMPLEMENTED,
+      writeCapability: BENCH_V2_WRITE_CAPABILITY.BATCH_1_WRITABLE_WITH_EXACT_APPROVAL,
+      isWritableInBatch1: true,
+      isManualOnlyNoAi: true,
+      expectedType: "media_alt_collection",
+      allowedTypes: Object.freeze(["native", "media_alt_collection"]),
+      reviewedExactContractType: null,
+      maxLength: null,
+      control: "multiline",
+      isCollectionContractRequiringPerPhotoVerification: true,
+      requiresVerifiedMediaIsolation: true,
+      isClonePolicyExceptionActive: true,
+      clonePolicyExceptionProductId: BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID,
+      purposeNote:
+        "Clone-only policy exception active on Stage Test clone (15455045550331): MEDIAIMAGE per-photo alt collection contract (media_alt_collection, never a scalar blanket field). Requires verified complete media baseline, exact per-photo MediaImage GID ownership on 15455045550331, verified media isolation from source product photos, exact-value approval, and per-photo readback."
+    });
+  }
+
+  const reviewedCustomType = Object.prototype.hasOwnProperty.call(
+    BENCH_V2_CLONE_POLICY_HELD_CUSTOM_TYPE_CONTRACTS,
+    destKey
+  )
+    ? BENCH_V2_CLONE_POLICY_HELD_CUSTOM_TYPE_CONTRACTS[destKey]
+    : null;
+
+  if (
+    baseContract.owner !== "PRODUCT" ||
+    baseContract.namespace !== "custom" ||
+    !reviewedCustomType ||
+    !ALLOWED_REVIEWED_CUSTOM_CONTRACT_TYPES.has(reviewedCustomType) ||
+    baseContract.expectedType !== reviewedCustomType
+  ) {
+    throw new Error(
+      `BENCH_V2_CONTRACT_ERROR: Missing or inconsistent reviewed custom type evidence for clone policy exception "${destKey}".`
+    );
+  }
+
+  const effectiveMaxLength =
+    reviewedCustomType === "single_line_text_field"
+      ? typeof baseContract.maxLength === "number"
+        ? baseContract.maxLength
+        : 255
+      : reviewedCustomType === "multi_line_text_field"
+        ? typeof baseContract.maxLength === "number"
+          ? baseContract.maxLength
+          : 10000
+        : null;
+
+  const effectiveControl =
+    reviewedCustomType === "multi_line_text_field"
+      ? "multiline"
+      : baseContract.control || "text";
+
+  return Object.freeze({
+    ...baseContract,
+    baseBatchStage: baseContract.batchStage,
+    baseWriteCapability: baseContract.writeCapability,
+    batchStage: BENCH_V2_BATCH_STAGE.BATCH_1_IMPLEMENTED,
+    writeCapability: BENCH_V2_WRITE_CAPABILITY.BATCH_1_WRITABLE_WITH_EXACT_APPROVAL,
+    isWritableInBatch1: true,
+    isManualOnlyNoAi: true,
+    expectedType: reviewedCustomType,
+    allowedTypes: Object.freeze([reviewedCustomType]),
+    reviewedExactContractType: reviewedCustomType,
+    maxLength: effectiveMaxLength,
+    control: effectiveControl,
+    isClonePolicyExceptionActive: true,
+    clonePolicyExceptionProductId: BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID,
+    purposeNote: `Clone-only policy exception active on Stage Test clone (${BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID}): unlocked for manual/JSON draft staging, exact-value approval, and verified readback (${reviewedCustomType}); remains ${baseContract.writeCapability} on all catalog products.`
+  });
+}
+
+const CLONE_POLICY_EFFECTIVE_CONTRACTS_BY_DESTINATION = Object.freeze(
+  (() => {
+    const map = {};
+    for (const destKey of BENCH_V2_CLONE_TEST_UNLOCKABLE_POLICY_DESTINATION_LIST) {
+      const baseContract = BENCH_V2_CONTRACTS_BY_DESTINATION[destKey];
+      if (!baseContract) {
+        throw new Error(
+          `BENCH_V2_CONTRACT_ERROR: Clone policy-held destination "${destKey}" is not registered in BENCH_V2_CONTRACTS_BY_DESTINATION.`
+        );
+      }
+      if (baseContract.isWritableInBatch1 === true) {
+        throw new Error(
+          `BENCH_V2_CONTRACT_ERROR: Base contract "${destKey}" is already writable on ordinary products and should not be listed as a policy-held exception.`
+        );
+      }
+      map[destKey] = buildClonePolicyExceptionContractProjection(baseContract);
+    }
+    return map;
+  })()
+);
+
+const CLONE_POLICY_EFFECTIVE_DRAWER_GROUPS = Object.freeze(
+  BENCH_V2_DRAWERS.map((drawer) =>
+    Object.freeze({
+      ...drawer,
+      fields: Object.freeze(
+        BENCH_V2_FIELD_CONTRACTS
+          .filter((c) => c.drawerId === drawer.drawerId)
+          .map(
+            (c) =>
+              CLONE_POLICY_EFFECTIVE_CONTRACTS_BY_DESTINATION[c.destinationKey] || c
+          )
+      )
+    })
+  )
+);
+
+/**
+- Resolves the effective field contract for a destination key (or registered contract object)
+- under an optional execution/UI context without mutating base contracts.
+ *
+- - Returns the unchanged base contract from `BENCH_V2_CONTRACTS_BY_DESTINATION` whenever
+-   `context` is omitted, invalid, targets any product other than
+-   `gid://shopify/Product/15455045550331`, or does not pass strict boolean
+-   `allowClonePolicyHeldFields === true`.
+- - Returns the pre-frozen clone-scoped contract projection ONLY for the 10 allowlisted
+-   policy-held destinations when `isClonePolicyHeldExceptionContextActive(context) === true`.
+ */
+export function resolveEffectiveFieldContract(destinationKeyOrContract, context = null) {
+  const destKey =
+    typeof destinationKeyOrContract === "string"
+      ? destinationKeyOrContract
+      : destinationKeyOrContract &&
+          typeof destinationKeyOrContract === "object" &&
+          typeof destinationKeyOrContract.destinationKey === "string"
+        ? destinationKeyOrContract.destinationKey
+        : "";
+
+  const baseContract = getFieldContractByDestination(destKey);
+  if (!baseContract) {
+    return null;
+  }
+
+  if (!isClonePolicyHeldExceptionContextActive(context)) {
+    return baseContract;
+  }
+
+  if (!BENCH_V2_CLONE_TEST_UNLOCKABLE_POLICY_DESTINATIONS.has(baseContract.destinationKey)) {
+    return baseContract;
+  }
+
+  return (
+    CLONE_POLICY_EFFECTIVE_CONTRACTS_BY_DESTINATION[baseContract.destinationKey] ||
+    baseContract
+  );
+}
+
+export function isDestinationWritableForContext(destinationKeyOrContract, context = null) {
+  const effectiveContract = resolveEffectiveFieldContract(
+    destinationKeyOrContract,
+    context
+  );
+  return Boolean(effectiveContract && effectiveContract.isWritableInBatch1 === true);
+}
+
+export function getEffectiveDrawerGroups(context = null) {
+  if (!isClonePolicyHeldExceptionContextActive(context)) {
+    return BENCH_V2_DRAWER_GROUPS;
+  }
+  return CLONE_POLICY_EFFECTIVE_DRAWER_GROUPS;
 }

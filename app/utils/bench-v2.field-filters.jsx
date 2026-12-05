@@ -8,6 +8,10 @@ import {
   BENCH_V2_DRAWER_GROUPS,
   isExactProductGid,
   isParkedOrProtectedDrawerId,
+  isProtectedOnlyDrawerId,
+  isDrawerLockedInContext,
+  getEffectiveDrawerGroups,
+  buildContractPolicyContext,
   isManualOnlyNoAiDestination,
   checkExistingWriterStringFidelity,
   evaluateDestinationTypeAndCompleteness,
@@ -50,6 +54,30 @@ const PERMITTED_CATEGORY_CONSTRAINTS_SUFFIX_REGEX =
   /\s*\(permitted category constraints:[^)]*\)/gi;
 const DEFINITION_CONSTRAINTS_BRACKET_LIST_REGEX =
   /(\bCategory constraint mismatch on\s+[^\s:]+\s*:\s*product category\s+(?:"[^"]*"|\S+)\s+is not permitted)\s+by definition constraints\s*\[[^\]]*\]/gi;
+
+function isContractRowLockedByParkedOrProtectedPolicy(
+  contract,
+  effectivePolicyContext = null
+) {
+  if (!contract || typeof contract !== "object") return false;
+  if (
+    isProtectedOnlyDrawerId(contract.drawerId) ||
+    contract.batchStage === "PROTECTED_READ_ONLY" ||
+    contract.writeCapability === "PROTECTED_NO_WRITE"
+  ) {
+    return true;
+  }
+  if (!isParkedOrProtectedDrawerId(contract.drawerId)) {
+    return false;
+  }
+  if (
+    contract.isClonePolicyExceptionActive === true &&
+    contract.isWritableInBatch1 === true
+  ) {
+    return false;
+  }
+  return isDrawerLockedInContext(contract.drawerId, effectivePolicyContext);
+}
 
 function normalizeCategoryIdOrNull(catObj) {
   if (!catObj || typeof catObj !== "object" || Array.isArray(catObj)) {
@@ -386,9 +414,28 @@ export function evaluateActionableScanProposalMeta({
   heldAiAlternative = null,
   isApproved = false,
   isKeepOriginal = false,
-  hasSaveErrorOrConflict = false
+  hasSaveErrorOrConflict = false,
+  policyContext = null,
+  allowClonePolicyHeldFields = undefined
 }) {
-  if (!contract || isParkedOrProtectedDrawerId(contract.drawerId)) {
+  const resolvedProductIdForContext =
+    typeof activeProductId === "string" && activeProductId.trim() !== ""
+      ? activeProductId
+      : typeof currentBaseline?.productId === "string"
+        ? currentBaseline.productId
+        : typeof policyContext?.productId === "string"
+          ? policyContext.productId
+          : null;
+  const effectivePolicyContext = buildContractPolicyContext(
+    resolvedProductIdForContext,
+    policyContext,
+    allowClonePolicyHeldFields
+  );
+
+  if (
+    !contract ||
+    isContractRowLockedByParkedOrProtectedPolicy(contract, effectivePolicyContext)
+  ) {
     return null;
   }
   if (isManualOnlyNoAiDestination(contract.destinationKey, contract)) {
@@ -508,9 +555,22 @@ export function formatRawBaselineValueForInspection(baselineObs) {
     if (baselineObs.presence === "zero_variants_hold") {
       return "[HELD — ZERO VARIANTS]";
     }
+    if (baselineObs.presence === "unsupported_shipping_weight_unit") {
+      return `[UNAVAILABLE — UNSUPPORTED SHIPPING WEIGHT UNIT${
+        baselineObs.destinationDefError ? ` (${baselineObs.destinationDefError})` : ""
+      }]`;
+    }
+    if (baselineObs.presence === "invalid_shipping_weight_baseline") {
+      return `[UNAVAILABLE — INVALID SHIPPING WEIGHT BASELINE${
+        baselineObs.destinationDefError ? ` (${baselineObs.destinationDefError})` : ""
+      }]`;
+    }
     return `[UNAVAILABLE — ${baselineObs.presence}]`;
   }
   if (baselineObs.presence === "absent") {
+    if (baselineObs.isEmptyMediaCollection === true && baselineObs.mediaCount === 0) {
+      return "[ABSENT — Verified 0 MediaImage Nodes on Product]";
+    }
     return "[ABSENT — Verified Not Set on Owner]";
   }
   if (baselineObs.presence === "null") {
@@ -538,13 +598,42 @@ export function formatReadableSavedValue(baselineObs, usesMeaningDisplay, baseli
     if (baselineObs.presence === "zero_variants_hold") {
       return "Held (zero variants on product)";
     }
+    if (baselineObs.presence === "unsupported_shipping_weight_unit") {
+      return "Unsupported shipping weight unit (OUNCES required)";
+    }
+    if (baselineObs.presence === "invalid_shipping_weight_baseline") {
+      return "Invalid shipping weight baseline";
+    }
     return "Not available";
   }
   if (baselineObs.presence === "absent") {
+    if (baselineObs.isEmptyMediaCollection === true && baselineObs.mediaCount === 0) {
+      return "0 photos on product";
+    }
     return "Not set";
   }
   if (baselineObs.presence === "null" || baselineObs.presence === "empty_string") {
     return "Empty";
+  }
+  if (
+    baselineObs.destinationKey === "native_shipping_weight" &&
+    baselineObs.shippingWeightUnit === "OUNCES" &&
+    typeof baselineObs.rawValue === "string"
+  ) {
+    return `${baselineObs.rawValue} oz (OUNCES)`;
+  }
+  if (
+    baselineObs.destinationKey === "native_image_alt" &&
+    Array.isArray(baselineObs.mediaAltEntries) &&
+    baselineObs.mediaAltEntries.length > 0
+  ) {
+    const populatedCount = baselineObs.mediaAltEntries.filter(
+      (entry) => typeof entry?.altText === "string" && entry.altText !== ""
+    ).length;
+    const totalCount = baselineObs.mediaAltEntries.length;
+    return `${totalCount} verified photo${totalCount === 1 ? "" : "s"} (${populatedCount} with saved alt text, ${
+      totalCount - populatedCount
+    } blank) — ${String(baselineObs.rawValue ?? "")}`;
   }
   if (usesMeaningDisplay && typeof baselineDisplayValue === "string" && baselineDisplayValue !== "") {
     return baselineDisplayValue;
@@ -641,6 +730,13 @@ export function getShortPlainNotice(row, isRefChoicesBusy = false) {
     isConfirmedCategoryIneligible
   } = row;
 
+  const isNativeShippingWeight =
+    contract.owner === "INVENTORYITEM" &&
+    contract.destinationKey === "native_shipping_weight";
+  const isNativeImageAltCollection =
+    contract.owner === "MEDIAIMAGE" &&
+    contract.destinationKey === "native_image_alt";
+
   const resolvedActionableScanMeta =
     actionableScanMeta !== undefined
       ? actionableScanMeta
@@ -665,10 +761,13 @@ export function getShortPlainNotice(row, isRefChoicesBusy = false) {
     if (obs.presence === "unknown_incomplete_read") {
       return {
         tone: "error",
-        text:
-          contract.owner === "PRODUCTVARIANT"
-            ? "Variant read incomplete — reload before editing."
-            : "Read incomplete — reload before editing."
+        text: isNativeShippingWeight
+          ? "Shipping weight read incomplete — reload before editing."
+          : isNativeImageAltCollection
+            ? "Photo media read incomplete — reload before editing."
+            : contract.owner === "PRODUCTVARIANT"
+              ? "Variant read incomplete — reload before editing."
+              : "Read incomplete — reload before editing."
       };
     }
     if (obs.presence === "multiple_variants_hold") {
@@ -683,12 +782,26 @@ export function getShortPlainNotice(row, isRefChoicesBusy = false) {
         text: "Held read-only: product has zero variants."
       };
     }
+    if (
+      obs.presence === "unsupported_shipping_weight_unit" ||
+      obs.presence === "invalid_shipping_weight_baseline"
+    ) {
+      return {
+        tone: "error",
+        text:
+          obs.destinationDefError ||
+          "Inventory shipping weight baseline must be a verified non-negative OUNCES value."
+      };
+    }
     return {
       tone: "error",
-      text:
-        contract.owner === "PRODUCTVARIANT"
-          ? "Variant baseline not loaded."
-          : "Baseline not loaded."
+      text: isNativeShippingWeight
+        ? "Shipping weight baseline not loaded."
+        : isNativeImageAltCollection
+          ? "Photo media baseline not loaded."
+          : contract.owner === "PRODUCTVARIANT"
+            ? "Variant baseline not loaded."
+            : "Baseline not loaded."
     };
   }
 
@@ -719,7 +832,9 @@ export function getShortPlainNotice(row, isRefChoicesBusy = false) {
       resolvedTypeCheck.code === "definitions_read_not_complete" ||
       resolvedTypeCheck.code === "variant_definitions_read_not_complete" ||
       resolvedTypeCheck.code === "product_category_read_not_complete" ||
-      resolvedTypeCheck.code === "category_eligibility_incomplete"
+      resolvedTypeCheck.code === "category_eligibility_incomplete" ||
+      resolvedTypeCheck.code === "incomplete_native_shipping_weight_read" ||
+      resolvedTypeCheck.code === "incomplete_media_alt_collection_read"
     ) {
       return {
         tone: "error",
@@ -812,6 +927,14 @@ export function getShortPlainNotice(row, isRefChoicesBusy = false) {
         text: "Already saved on product — no changed value to approve."
       };
     }
+    if (isNativeImageAltCollection && contract.isClonePolicyExceptionActive === true) {
+      return {
+        tone: "warning",
+        text: isApproved
+          ? "Approved for no-write preflight only — actual photo alt write remains blocked until server-side media isolation is verified."
+          : "Clone test draft only — actual photo alt write remains blocked until server-side media isolation is verified."
+      };
+    }
     return null;
   }
 
@@ -900,10 +1023,22 @@ export function getShortPlainNotice(row, isRefChoicesBusy = false) {
     };
   }
 
+  if (isNativeImageAltCollection && contract.isClonePolicyExceptionActive === true) {
+    return {
+      tone: "warning",
+      text: "Clone policy exception unlocked for JSON/manual draft & no-write preflight only — actual photo alt writes remain blocked until server media isolation is verified."
+    };
+  }
+
   return null;
 }
 
-export function matchesBenchV2Filter(row, activeFilter) {
+export function matchesBenchV2Filter(
+  row,
+  activeFilter,
+  policyContext = null,
+  allowClonePolicyHeldFields = undefined
+) {
   if (!row || typeof row !== "object") return false;
   if (!activeFilter || activeFilter === "All") return true;
 
@@ -935,10 +1070,38 @@ export function matchesBenchV2Filter(row, activeFilter) {
     isConfirmedCategoryIneligible
   } = row;
 
+  const candidateProductId =
+    typeof policyContext?.productId === "string" && policyContext.productId.trim() !== ""
+      ? policyContext.productId
+      : typeof contract?.clonePolicyExceptionProductId === "string" &&
+          contract.isClonePolicyExceptionActive === true
+        ? contract.clonePolicyExceptionProductId
+        : null;
+  const effectivePolicyContext = buildContractPolicyContext(
+    candidateProductId,
+    policyContext,
+    allowClonePolicyHeldFields
+  );
+
+  const isLockedParkedOrProtectedRow = isContractRowLockedByParkedOrProtectedPolicy(
+    contract,
+    effectivePolicyContext
+  );
+
   const isBlankBaseline =
     obs.evidenceAvailable &&
-    (obs.presence === "absent" || obs.presence === "null" || obs.presence === "empty_string");
-  const isSavedPresent = obs.evidenceAvailable && obs.presence === "present";
+    (obs.presence === "absent" ||
+      obs.presence === "null" ||
+      obs.presence === "empty_string" ||
+      (contract.destinationKey === "native_image_alt" &&
+        obs.allMediaAltsBlank === true));
+  const isSavedPresent =
+    obs.evidenceAvailable &&
+    obs.presence === "present" &&
+    !(
+      contract.destinationKey === "native_image_alt" &&
+      obs.allMediaAltsBlank === true
+    );
   const isRequiredMissing =
     isBlankBaseline &&
     (contract.destinationKey === "shopify_title" || contract.destinationKey === "native_price");
@@ -976,7 +1139,8 @@ export function matchesBenchV2Filter(row, activeFilter) {
           heldAiAlternative,
           isApproved,
           isKeepOriginal,
-          hasSaveErrorOrConflict
+          hasSaveErrorOrConflict,
+          policyContext: effectivePolicyContext
         });
 
   if (activeFilter === "Blank") {
@@ -1004,7 +1168,11 @@ export function matchesBenchV2Filter(row, activeFilter) {
 
   if (activeFilter === "Needs review") {
     if (hasSaveErrorOrConflict) return true;
-    if (isParkedOrProtectedDrawerId(contract.drawerId)) return false;
+    // Exclude locked parked rows (ordinary products) and permanently protected Drawer 15 rows,
+    // while allowing clone-unlocked Drawer 14 rows (`custom.origin_story`,
+    // `custom.honest_flaws_and_character`) through ONLY when they genuinely have an unapproved
+    // changed proposal, cleared manual edit, held alternative, or unresolved scan candidate.
+    if (isLockedParkedOrProtectedRow) return false;
     if (isRequiredMissing) return true;
     if (Boolean(heldAiAlternative)) return true;
     if (isKeepOriginal) return false;
@@ -1062,12 +1230,47 @@ export function matchesBenchV2Filter(row, activeFilter) {
   return activeSourceStr === activeFilter;
 }
 
-export function getDrawerConnectionSubtitle(drawer) {
+export function getDrawerConnectionSubtitle(
+  drawer,
+  policyContext = null,
+  allowClonePolicyHeldFields = undefined
+) {
   if (!drawer) return "Read-only in Batch 1";
 
   const rows = Array.isArray(drawer.evaluatedRows) ? drawer.evaluatedRows : [];
 
-  if (isParkedOrProtectedDrawerId(drawer.drawerId)) {
+  const inferredCloneProductIdFromRows =
+    rows.find(
+      (r) =>
+        r?.contract?.isClonePolicyExceptionActive === true &&
+        typeof r.contract.clonePolicyExceptionProductId === "string"
+    )?.contract.clonePolicyExceptionProductId || null;
+
+  const candidateProductId =
+    typeof policyContext?.productId === "string" && policyContext.productId.trim() !== ""
+      ? policyContext.productId
+      : inferredCloneProductIdFromRows;
+
+  const effectivePolicyContext = buildContractPolicyContext(
+    candidateProductId,
+    policyContext,
+    allowClonePolicyHeldFields !== undefined
+      ? allowClonePolicyHeldFields
+      : inferredCloneProductIdFromRows !== null
+        ? true
+        : undefined
+  );
+
+  const hasWritableRowsInDrawer = rows.some(
+    (r) => r?.contract?.isWritableInBatch1 === true
+  );
+  const isDrawerCurrentlyLocked =
+    isProtectedOnlyDrawerId(drawer.drawerId) ||
+    (isParkedOrProtectedDrawerId(drawer.drawerId) &&
+      !hasWritableRowsInDrawer &&
+      isDrawerLockedInContext(drawer.drawerId, effectivePolicyContext));
+
+  if (isDrawerCurrentlyLocked) {
     const parkedCount = rows.filter(
       (r) =>
         r.contract.batchStage === "PARKED_EXCLUDED_READ_ONLY" ||
@@ -1102,6 +1305,19 @@ export function getDrawerConnectionSubtitle(drawer) {
   ).length;
   const variantWritableCount = nonRefWritableRows.filter(
     (r) => r.contract.owner === "PRODUCTVARIANT"
+  ).length;
+  const inventoryShippingWritableCount = nonRefWritableRows.filter(
+    (r) =>
+      r.contract.owner === "INVENTORYITEM" &&
+      r.contract.destinationKey === "native_shipping_weight"
+  ).length;
+  const mediaAltCollectionWritableCount = nonRefWritableRows.filter(
+    (r) =>
+      r.contract.owner === "MEDIAIMAGE" &&
+      r.contract.destinationKey === "native_image_alt"
+  ).length;
+  const clonePolicyExceptionWritableCount = nonRefWritableRows.filter(
+    (r) => r.contract.isClonePolicyExceptionActive === true
   ).length;
 
   const refEligibleRows = refWritableRows.filter(
@@ -1139,6 +1355,16 @@ export function getDrawerConnectionSubtitle(drawer) {
       r.contract.batchStage === "FUTURE_BATCH_2_DESCRIPTOR" ||
       r.contract.batchStage === "FUTURE_BATCH_3_DESCRIPTOR"
   );
+  const parkedReadOnlyRows = readOnlyRows.filter(
+    (r) =>
+      r.contract.batchStage === "PARKED_EXCLUDED_READ_ONLY" ||
+      r.contract.writeCapability === "PARKED_EXCLUDED_NO_WRITE"
+  );
+  const protectedReadOnlyRows = readOnlyRows.filter(
+    (r) =>
+      r.contract.batchStage === "PROTECTED_READ_ONLY" ||
+      r.contract.writeCapability === "PROTECTED_NO_WRITE"
+  );
 
   const segments = [];
 
@@ -1149,10 +1375,27 @@ export function getDrawerConnectionSubtitle(drawer) {
       : nonRefManualOnlyCount > 0
         ? `direct (${nonRefManualOnlyCount} manual-only)`
         : "direct";
-    const variantNote =
-      variantWritableCount > 0 ? `, ${variantWritableCount} single-variant` : "";
+    const ownerAndPolicyNotes = [];
+    if (variantWritableCount > 0) {
+      ownerAndPolicyNotes.push(`${variantWritableCount} single-variant`);
+    }
+    if (inventoryShippingWritableCount > 0) {
+      ownerAndPolicyNotes.push(`${inventoryShippingWritableCount} inventory-shipping oz`);
+    }
+    if (mediaAltCollectionWritableCount > 0) {
+      ownerAndPolicyNotes.push(
+        `${mediaAltCollectionWritableCount} media-alt preflight-only (write held pending media isolation)`
+      );
+    }
+    if (clonePolicyExceptionWritableCount > 0) {
+      ownerAndPolicyNotes.push(
+        `${clonePolicyExceptionWritableCount} clone policy exception`
+      );
+    }
+    const extraNote =
+      ownerAndPolicyNotes.length > 0 ? `, ${ownerAndPolicyNotes.join(", ")}` : "";
     segments.push(
-      `${nonRefReadyCount}/${nonRefWritableRows.length} ${modeLabel} ready${variantNote}`
+      `${nonRefReadyCount}/${nonRefWritableRows.length} ${modeLabel} ready${extraNote}`
     );
   }
 
@@ -1177,6 +1420,12 @@ export function getDrawerConnectionSubtitle(drawer) {
   if (futureDescriptorRows.length > 0) {
     roNotes.push(`${futureDescriptorRows.length} photo-alt descriptor read-only`);
   }
+  if (parkedReadOnlyRows.length > 0) {
+    roNotes.push(`${parkedReadOnlyRows.length} parked read-only`);
+  }
+  if (protectedReadOnlyRows.length > 0) {
+    roNotes.push(`${protectedReadOnlyRows.length} protected read-only`);
+  }
 
   if (roNotes.length > 0) {
     segments.push(roNotes.join(", "));
@@ -1192,6 +1441,27 @@ export function getDrawerConnectionSubtitle(drawer) {
   return "Read-only in Batch 1";
 }
 
+function hasMediaAltSubkeyMatchInMap(mapObj, destKey) {
+  if (
+    destKey !== "native_image_alt" ||
+    !mapObj ||
+    typeof mapObj !== "object" ||
+    Array.isArray(mapObj)
+  ) {
+    return false;
+  }
+  return Object.keys(mapObj).some((k) => k.startsWith("native_image_alts_"));
+}
+
+function hasMediaAltSubkeyMatchInList(listArr, destKey) {
+  if (destKey !== "native_image_alt" || !Array.isArray(listArr)) {
+    return false;
+  }
+  return listArr.some(
+    (k) => typeof k === "string" && k.startsWith("native_image_alts_")
+  );
+}
+
 export function evaluateAndFilterBenchV2Drawers({
   activeProductId,
   currentBaseline,
@@ -1204,24 +1474,45 @@ export function evaluateAndFilterBenchV2Drawers({
   lastSaveReport,
   activeFilter,
   isRefChoicesBusy,
-  drawerGroups = BENCH_V2_DRAWER_GROUPS
+  drawerGroups = undefined,
+  policyContext = null,
+  allowClonePolicyHeldFields = undefined
 }) {
+  const effectivePolicyContext = buildContractPolicyContext(
+    activeProductId,
+    policyContext,
+    allowClonePolicyHeldFields
+  );
+
+  // When callers omit `drawerGroups` or pass the default `BENCH_V2_DRAWER_GROUPS`
+  // alongside an active clone policy exception context, resolve through
+  // `getEffectiveDrawerGroups(effectivePolicyContext)` so the 10 authorized
+  // clone fields use their effective projections while ordinary products use
+  // the immutable `BENCH_V2_DRAWER_GROUPS`.
+  const resolvedDrawerGroups =
+    drawerGroups === undefined ||
+    (effectivePolicyContext && drawerGroups === BENCH_V2_DRAWER_GROUPS)
+      ? getEffectiveDrawerGroups(effectivePolicyContext)
+      : drawerGroups;
+
   const activeRetainedEditorsMap = retainedFieldEditorsByProduct[activeProductId] || {};
   const activeSaveReportForCurrentProduct =
     lastSaveReport && lastSaveReport.productId === activeProductId ? lastSaveReport : null;
 
-  const evaluatedDrawerGroups = drawerGroups.map((drawer) => {
-    const evaluatedRows = drawer.fields.map((fieldContract) => {
-      const destKey = fieldContract.destinationKey;
+  const evaluatedDrawerGroups = resolvedDrawerGroups.map((drawer) => {
+    const evaluatedRows = drawer.fields.map((rawFieldContract) => {
+      const destKey = rawFieldContract.destinationKey;
       const baseEval = evaluateBenchV2FieldRow({
         productId: activeProductId,
         destinationKey: destKey,
         baselineSnapshot: currentBaseline,
         proposedMapForProduct: currentProposedMap,
         approvalsMapForProduct: currentApprovalsMap,
-        keepOriginalMapForProduct: currentKeepOriginalMap
+        keepOriginalMapForProduct: currentKeepOriginalMap,
+        policyContext: effectivePolicyContext
       });
 
+      const fieldContract = baseEval.contract;
       const obs = baseEval.baselineObservation;
       const rawPropEntry = currentProposedMap[destKey];
       const proposalOrigin =
@@ -1245,21 +1536,41 @@ export function evaluateAndFilterBenchV2Drawers({
             activeSaveReportForCurrentProduct.blockedFields || {},
             destKey
           ) ||
+            hasMediaAltSubkeyMatchInMap(
+              activeSaveReportForCurrentProduct.blockedFields,
+              destKey
+            ) ||
             Object.prototype.hasOwnProperty.call(
               activeSaveReportForCurrentProduct.unresolvedChanges || {},
+              destKey
+            ) ||
+            hasMediaAltSubkeyMatchInMap(
+              activeSaveReportForCurrentProduct.unresolvedChanges,
               destKey
             ) ||
             Object.prototype.hasOwnProperty.call(
               activeSaveReportForCurrentProduct.conflicts || {},
               destKey
             ) ||
+            hasMediaAltSubkeyMatchInMap(
+              activeSaveReportForCurrentProduct.conflicts,
+              destKey
+            ) ||
             (Array.isArray(activeSaveReportForCurrentProduct.unconfirmedDestinations) &&
-              activeSaveReportForCurrentProduct.unconfirmedDestinations.includes(destKey)))
+              (activeSaveReportForCurrentProduct.unconfirmedDestinations.includes(destKey) ||
+                hasMediaAltSubkeyMatchInList(
+                  activeSaveReportForCurrentProduct.unconfirmedDestinations,
+                  destKey
+                ))))
       );
 
+      // Never label `native_image_alt` as verified-saved if any blocked/unresolved/unconfirmed
+      // media outcome exists on the report.
       const verifiedInLastSave = Boolean(
         !baseEval.hasProposalKey &&
+          !hasSaveErrorOrConflict &&
           activeSaveReportForCurrentProduct &&
+          activeSaveReportForCurrentProduct.writesExecuted !== false &&
           Array.isArray(activeSaveReportForCurrentProduct.verifiedDestinations) &&
           activeSaveReportForCurrentProduct.verifiedDestinations.includes(destKey)
       );
@@ -1289,7 +1600,8 @@ export function evaluateAndFilterBenchV2Drawers({
             productId: activeProductId,
             destinationKey: destKey,
             currentProposedValue: rawUnstagedScanCandidateValue,
-            baselineSnapshot: currentBaseline
+            baselineSnapshot: currentBaseline,
+            policyContext: effectivePolicyContext
           })
       );
 
@@ -1310,7 +1622,8 @@ export function evaluateAndFilterBenchV2Drawers({
         heldAiAlternative,
         isApproved: baseEval.isApproved,
         isKeepOriginal: hasAnyKeepOriginalDecision,
-        hasSaveErrorOrConflict
+        hasSaveErrorOrConflict,
+        policyContext: effectivePolicyContext
       });
 
       const unstagedCandidateValue =
@@ -1424,12 +1737,19 @@ export function evaluateAndFilterBenchV2Drawers({
         baseEval.baselineDisplayValue
       );
 
+      const isAlreadyIdenticalToStored = Boolean(
+        obs.evidenceAvailable &&
+          obs.presence === "present" &&
+          (obs.rawValue === baseEval.proposedValue ||
+            baseEval.validation?.isUnchangedFromStored === true)
+      );
+
       const canSelectKeepOriginalForStagedDraft = Boolean(
         fieldContract.isWritableInBatch1 &&
           baseEval.hasProposalKey &&
           obs.evidenceAvailable &&
           baseEval.proposedValue.trim() !== "" &&
-          !(obs.presence === "present" && obs.rawValue === baseEval.proposedValue)
+          !isAlreadyIdenticalToStored
       );
 
       const canSelectKeepOriginalForUnstagedCandidate = Boolean(
@@ -1466,7 +1786,7 @@ export function evaluateAndFilterBenchV2Drawers({
       const matchesCurrentFilter =
         activeFilter === "All" ||
         isEditorRetained ||
-        matchesBenchV2Filter(enrichedRow, activeFilter);
+        matchesBenchV2Filter(enrichedRow, activeFilter, effectivePolicyContext);
 
       return {
         ...enrichedRow,
@@ -1482,6 +1802,10 @@ export function evaluateAndFilterBenchV2Drawers({
 
     return {
       ...drawer,
+      isLockedInContext: isDrawerLockedInContext(
+        drawer.drawerId,
+        effectivePolicyContext
+      ),
       evaluatedRows,
       visibleRows
     };
