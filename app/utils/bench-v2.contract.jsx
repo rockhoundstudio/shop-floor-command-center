@@ -2513,3 +2513,2033 @@ export function evaluateBenchV2FieldRow({
     statusReason
   });
 }
+
+// ==========================================================================
+// MULTI TOOL STEP 1 ADDITIVE CONTRACTS (PURE DETERMINISTIC POLICY ONLY)
+// Note: Pure helpers below define deterministic validation, precondition,
+// dirty-draft reconciliation, and outcome/cancellation classification rules.
+// They do NOT establish server enforcement or runtime completion until wired
+// into app/routes/app.meta-injector-api.jsx and client callers.
+// ==========================================================================
+
+export const BENCH_V2_CANYON_RED_SOURCE_PRODUCT_GID =
+  "gid://shopify/Product/9226849616123";
+
+export const BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID =
+  "gid://shopify/Product/15455045550331";
+
+export const BENCH_V2_CLONE_FIXTURE_REMNANT_LIST = Object.freeze([
+  "custom.whole_product_weight_grams",
+  "custom.accessory_dimensions_mm",
+  "custom.fitting_opening_mm",
+  "custom.wire_material",
+  "shopify.condition"
+]);
+
+export const BENCH_V2_CLONE_FIXTURE_REMNANT_DESTINATIONS = Object.freeze(
+  new Set(BENCH_V2_CLONE_FIXTURE_REMNANT_LIST)
+);
+
+export const BENCH_V2_CLONE_LINKED_LIVE_PATHS = Object.freeze([
+  "/pages/the-shop-lore-chert-road-detour-yakima-river-jasper",
+  "/collections/yakima-canyon",
+  "/pages/rockhound-logbook-hub",
+  "/collections/all"
+]);
+
+export const BENCH_V2_TEST_CONTEXT_FIELD = "testExecutionContext";
+export const BENCH_V2_APPROVAL_PRECONDITIONS_FIELD = "approvalPreconditions";
+export const BENCH_V2_EXECUTION_MODE_FIELD = "executionMode";
+
+export const BENCH_V2_EXECUTION_MODES = Object.freeze({
+  EXECUTE_WRITE: "execute_write",
+  NO_WRITE_PREFLIGHT: "no_write_preflight"
+});
+
+export const BENCH_V2_REPAIR_RECEIPT_TELEMETRY_MODE = "bench_v2_repair_receipt";
+export const BENCH_V2_CHANNEL_FLOW_TELEMETRY_MODE = "channel_flow_inspection";
+
+export const BENCH_V2_OUTCOME_CLASSES = Object.freeze({
+  SAVED: "SAVED",
+  NO_CHANGES_REQUIRED: "NO_CHANGES_REQUIRED",
+  NO_WRITE_PREFLIGHT_PASSED: "NO_WRITE_PREFLIGHT_PASSED",
+  FENCE_REJECTED_NO_WRITE: "FENCE_REJECTED_NO_WRITE",
+  PRECONDITION_BLOCKED_NO_WRITE: "PRECONDITION_BLOCKED_NO_WRITE",
+  FAILED: "FAILED",
+  PARTIAL: "PARTIAL",
+  UNCONFIRMED: "UNCONFIRMED"
+});
+
+const CONTRACT_CREDENTIAL_PATTERNS = Object.freeze([
+  /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/i,
+  /\bshpat_[a-fA-F0-9]{32,}\b/,
+  /\bshpca_[a-fA-F0-9]{32,}\b/,
+  /\bshpss_[a-fA-F0-9]{32,}\b/,
+  /\bshpua_[a-fA-F0-9]{32,}\b/,
+  /\bshprt_[a-fA-F0-9]{32,}\b/,
+  /\bgh[pousr]_[A-Za-z0-9_]{36,}\b/,
+  /\bsk-[A-Za-z0-9_-]{20,}\b/,
+  /\bAIza[0-9A-Za-z_-]{35}\b/,
+  /\bAKIA[0-9A-Z]{16,}\b/,
+  /\bxox[baprs]-[0-9A-Za-z-]{10,}\b/,
+  /\bBearer\s+[A-Za-z0-9._~+/=-]{20,}/i
+]);
+
+const ALLOWED_NATIVE_CHANGES_KEYS = Object.freeze(
+  new Set([
+    "title",
+    "description",
+    "seoTitle",
+    "seoDescription",
+    "shippingWeight",
+    "imageAlts"
+  ])
+);
+
+const FORBIDDEN_ISOLATION_OR_CHANNEL_KEYS = Object.freeze(
+  new Set([
+    "status",
+    "productStatus",
+    "handle",
+    "productHandle",
+    "published",
+    "publishedAt",
+    "publications",
+    "publish",
+    "unpublish",
+    "templateSuffix",
+    "collections",
+    "collectionsToJoin",
+    "collectionsToLeave",
+    "redirectNewHandle",
+    "inventory",
+    "inventoryQuantity",
+    "tracksInventory"
+  ])
+);
+
+const NON_PRODUCT_SHOPIFY_GID_REGEX =
+  /^gid:\/\/shopify\/(?!Product\/\d+$)[A-Za-z0-9_]+\/.+$/i;
+
+function isPlainRecordObject(val) {
+  if (val === null || typeof val !== "object" || Array.isArray(val)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(val);
+  return proto === Object.prototype || proto === null;
+}
+
+export function isCloneFixtureRemnantDestination(destinationKey) {
+  if (typeof destinationKey !== "string") return false;
+  return BENCH_V2_CLONE_FIXTURE_REMNANT_DESTINATIONS.has(destinationKey.trim());
+}
+
+export function containsRecognizableCredentialPattern(rawValue) {
+  if (rawValue === null || rawValue === undefined) return false;
+  const text =
+    typeof rawValue === "string"
+      ? rawValue
+      : (() => {
+          try {
+            return JSON.stringify(rawValue);
+          } catch {
+            return String(rawValue);
+          }
+        })();
+  if (!text) return false;
+  for (let i = 0; i < CONTRACT_CREDENTIAL_PATTERNS.length; i += 1) {
+    if (CONTRACT_CREDENTIAL_PATTERNS[i].test(text)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function canonicalizeSubmittedRepairKey(rawKey) {
+  if (typeof rawKey !== "string") return "";
+  const trimmed = rawKey.trim();
+  if (!trimmed) return "";
+  if (trimmed === "shopify_title") return "native_title";
+  if (
+    trimmed === "native_title" ||
+    trimmed === "native_description" ||
+    trimmed === "native_seo_title" ||
+    trimmed === "native_seo_description" ||
+    trimmed === "native_price" ||
+    trimmed === "price" ||
+    trimmed === "native_shipping_weight" ||
+    trimmed === "native_image_alt" ||
+    trimmed.startsWith("native_image_alts_")
+  ) {
+    return trimmed;
+  }
+  if (trimmed.includes(".")) {
+    return trimmed;
+  }
+  return `custom.${trimmed}`;
+}
+
+/**
+ * Normalizes and inspects all destinations submitted across `repairPlan`,
+ * `nativeChanges`, and `legacyKeysToRemove` so neither fence checks nor
+ * server approval-precondition checks can be bypassed via `nativeChanges`.
+ */
+export function collectSubmittedRepairDestinations({
+  repairPlan = null,
+  nativeChanges = null,
+  legacyKeysToRemove = null
+} = {}) {
+  const submittedValuesByDestination = {};
+  const rawPlanKeysByDestination = {};
+  const conflictingNativeEntries = {};
+  const unsupportedNativeChangeKeys = [];
+  const shippingWeightDestinations = [];
+  const isolationOrChannelMutationKeys = [];
+  const mediaAltDestinations = [];
+  const normalizedDeleteDestinations = [];
+
+  if (isPlainRecordObject(repairPlan)) {
+    for (const [rawKey, rawVal] of Object.entries(repairPlan)) {
+      const trimmedRawKey = typeof rawKey === "string" ? rawKey.trim() : "";
+      if (!trimmedRawKey) continue;
+      if (FORBIDDEN_ISOLATION_OR_CHANNEL_KEYS.has(trimmedRawKey)) {
+        isolationOrChannelMutationKeys.push(trimmedRawKey);
+      }
+      const canonicalKey = canonicalizeSubmittedRepairKey(trimmedRawKey);
+      if (!canonicalKey) continue;
+
+      if (
+        canonicalKey === "native_shipping_weight" ||
+        canonicalKey === "custom.shipping_weight_oz"
+      ) {
+        shippingWeightDestinations.push(canonicalKey);
+      }
+      if (
+        canonicalKey === "native_image_alt" ||
+        canonicalKey.startsWith("native_image_alts_")
+      ) {
+        mediaAltDestinations.push(canonicalKey);
+      }
+
+      if (
+        Object.prototype.hasOwnProperty.call(submittedValuesByDestination, canonicalKey) &&
+        submittedValuesByDestination[canonicalKey] !== rawVal
+      ) {
+        conflictingNativeEntries[canonicalKey] =
+          `Conflicting values submitted for "${canonicalKey}" across duplicate keys.`;
+      } else {
+        submittedValuesByDestination[canonicalKey] = rawVal;
+        rawPlanKeysByDestination[canonicalKey] = trimmedRawKey;
+      }
+    }
+  }
+
+  if (isPlainRecordObject(nativeChanges)) {
+    for (const [nativeKey, nativeVal] of Object.entries(nativeChanges)) {
+      if (nativeVal === undefined) continue;
+      if (!ALLOWED_NATIVE_CHANGES_KEYS.has(nativeKey)) {
+        unsupportedNativeChangeKeys.push(nativeKey);
+        if (FORBIDDEN_ISOLATION_OR_CHANNEL_KEYS.has(nativeKey)) {
+          isolationOrChannelMutationKeys.push(nativeKey);
+        }
+        continue;
+      }
+
+      if (nativeKey === "shippingWeight" && nativeVal !== null) {
+        shippingWeightDestinations.push("native_shipping_weight");
+        submittedValuesByDestination["native_shipping_weight"] =
+          typeof nativeVal === "string" ? nativeVal : JSON.stringify(nativeVal);
+        continue;
+      }
+
+      if (nativeKey === "imageAlts" && Array.isArray(nativeVal) && nativeVal.length > 0) {
+        for (let i = 0; i < nativeVal.length; i += 1) {
+          const imgItem = nativeVal[i];
+          const imgId =
+            imgItem && typeof imgItem.imageId === "string"
+              ? imgItem.imageId.trim()
+              : `index_${i}`;
+          const mediaKey = `native_image_alts_${imgId}`;
+          mediaAltDestinations.push(mediaKey);
+          submittedValuesByDestination[mediaKey] =
+            imgItem && typeof imgItem.altText === "string" ? imgItem.altText : "";
+        }
+        continue;
+      }
+
+      const mappedNativeDest =
+        nativeKey === "title"
+          ? "native_title"
+          : nativeKey === "description"
+            ? "native_description"
+            : nativeKey === "seoTitle"
+              ? "native_seo_title"
+              : nativeKey === "seoDescription"
+                ? "native_seo_description"
+                : null;
+
+      if (mappedNativeDest && nativeVal !== null) {
+        if (
+          Object.prototype.hasOwnProperty.call(
+            submittedValuesByDestination,
+            mappedNativeDest
+          ) &&
+          submittedValuesByDestination[mappedNativeDest] !== nativeVal
+        ) {
+          conflictingNativeEntries[mappedNativeDest] =
+            `Conflicting values submitted between repairPlan["${rawPlanKeysByDestination[mappedNativeDest] || mappedNativeDest}"] and nativeChanges.${nativeKey}.`;
+        } else {
+          submittedValuesByDestination[mappedNativeDest] = nativeVal;
+        }
+      }
+    }
+  }
+
+  if (Array.isArray(legacyKeysToRemove)) {
+    for (let i = 0; i < legacyKeysToRemove.length; i += 1) {
+      const rawDelKey = legacyKeysToRemove[i];
+      if (typeof rawDelKey !== "string" || !rawDelKey.trim()) continue;
+      const canonDel = canonicalizeSubmittedRepairKey(rawDelKey);
+      if (canonDel && !normalizedDeleteDestinations.includes(canonDel)) {
+        normalizedDeleteDestinations.push(canonDel);
+      }
+    }
+  }
+
+  return Object.freeze({
+    submittedValuesByDestination,
+    submittedDestinations: Object.freeze(Object.keys(submittedValuesByDestination)),
+    rawPlanKeysByDestination,
+    conflictingNativeEntries,
+    unsupportedNativeChangeKeys: Object.freeze(unsupportedNativeChangeKeys),
+    shippingWeightDestinations: Object.freeze(
+      Array.from(new Set(shippingWeightDestinations))
+    ),
+    isolationOrChannelMutationKeys: Object.freeze(
+      Array.from(new Set(isolationOrChannelMutationKeys))
+    ),
+    mediaAltDestinations: Object.freeze(Array.from(new Set(mediaAltDestinations))),
+    normalizedDeleteDestinations: Object.freeze(normalizedDeleteDestinations)
+  });
+}
+
+/**
+ * Parses `testExecutionContext` and `executionMode` fail-closed.
+ * - Omitted / false `testExecutionContext` returns `isTestContextActive: false`
+ *   so ordinary Bench2 catalog operations remain completely unrestricted.
+ * - Any non-empty malformed `testExecutionContext` or unrecognized `executionMode`
+ *   returns `contextValid: false` (and `isTestContextActive: true` when test input
+ *   was supplied) so callers fail closed instead of falling through unfenced.
+ */
+export function parseTestExecutionContext(
+  rawTestExecutionContext,
+  rawExecutionMode = null
+) {
+  let executionMode = BENCH_V2_EXECUTION_MODES.EXECUTE_WRITE;
+  if (rawExecutionMode !== null && rawExecutionMode !== undefined) {
+    const trimmedMode = String(rawExecutionMode).trim();
+    if (trimmedMode !== "") {
+      if (
+        trimmedMode === BENCH_V2_EXECUTION_MODES.EXECUTE_WRITE ||
+        trimmedMode === BENCH_V2_EXECUTION_MODES.NO_WRITE_PREFLIGHT
+      ) {
+        executionMode = trimmedMode;
+      } else {
+        return Object.freeze({
+          isTestContextActive: Boolean(
+            rawTestExecutionContext !== null &&
+              rawTestExecutionContext !== undefined &&
+              rawTestExecutionContext !== false &&
+              String(rawTestExecutionContext).trim() !== "" &&
+              String(rawTestExecutionContext).trim().toLowerCase() !== "false"
+          ),
+          contextValid: false,
+          executionMode: trimmedMode,
+          errorCode: "invalid_execution_mode",
+          errorMessage: `Unsupported executionMode "${trimmedMode}". Expected "${BENCH_V2_EXECUTION_MODES.EXECUTE_WRITE}" or "${BENCH_V2_EXECUTION_MODES.NO_WRITE_PREFLIGHT}".`,
+          context: null
+        });
+      }
+    }
+  }
+
+  if (
+    rawTestExecutionContext === undefined ||
+    rawTestExecutionContext === null ||
+    rawTestExecutionContext === false
+  ) {
+    return Object.freeze({
+      isTestContextActive: false,
+      contextValid: true,
+      executionMode,
+      errorCode: null,
+      errorMessage: null,
+      context: null
+    });
+  }
+
+  if (typeof rawTestExecutionContext === "string") {
+    const trimmed = rawTestExecutionContext.trim();
+    if (trimmed === "" || trimmed.toLowerCase() === "false") {
+      return Object.freeze({
+        isTestContextActive: false,
+        contextValid: true,
+        executionMode,
+        errorCode: null,
+        errorMessage: null,
+        context: null
+      });
+    }
+    if (trimmed.toLowerCase() === "true") {
+      return Object.freeze({
+        isTestContextActive: true,
+        contextValid: true,
+        executionMode,
+        errorCode: null,
+        errorMessage: null,
+        context: Object.freeze({
+          enabled: true,
+          mode: "clone_stage_test",
+          allowedProductId: BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID,
+          allowedDestinations: null,
+          allowCloneTitleUpdate: false,
+          allowExplicitFixtureRemnantRemoval: false,
+          approvedFixtureRemnantRemovals: Object.freeze([]),
+          jobId: null
+        })
+      });
+    }
+    try {
+      const parsed = JSON.parse(trimmed);
+      return parseTestExecutionContext(parsed, executionMode);
+    } catch (err) {
+      return Object.freeze({
+        isTestContextActive: true,
+        contextValid: false,
+        executionMode,
+        errorCode: "malformed_test_execution_context",
+        errorMessage: `Malformed testExecutionContext JSON: ${err.message}`,
+        context: null
+      });
+    }
+  }
+
+  if (rawTestExecutionContext === true) {
+    return Object.freeze({
+      isTestContextActive: true,
+      contextValid: true,
+      executionMode,
+      errorCode: null,
+      errorMessage: null,
+      context: Object.freeze({
+        enabled: true,
+        mode: "clone_stage_test",
+        allowedProductId: BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID,
+        allowedDestinations: null,
+        allowCloneTitleUpdate: false,
+        allowExplicitFixtureRemnantRemoval: false,
+        approvedFixtureRemnantRemovals: Object.freeze([]),
+        jobId: null
+      })
+    });
+  }
+
+  if (!isPlainRecordObject(rawTestExecutionContext)) {
+    return Object.freeze({
+      isTestContextActive: true,
+      contextValid: false,
+      executionMode,
+      errorCode: "invalid_test_execution_context_type",
+      errorMessage: "testExecutionContext must be a plain JSON object or boolean.",
+      context: null
+    });
+  }
+
+  if (containsRecognizableCredentialPattern(rawTestExecutionContext)) {
+    return Object.freeze({
+      isTestContextActive: true,
+      contextValid: false,
+      executionMode,
+      errorCode: "credential_material_forbidden",
+      errorMessage: "testExecutionContext contains recognizable credential material.",
+      context: null
+    });
+  }
+
+  if (
+    rawTestExecutionContext.executionMode !== undefined &&
+    rawTestExecutionContext.executionMode !== null &&
+    String(rawTestExecutionContext.executionMode).trim() !== ""
+  ) {
+    const nestedMode = String(rawTestExecutionContext.executionMode).trim();
+    if (
+      nestedMode !== BENCH_V2_EXECUTION_MODES.EXECUTE_WRITE &&
+      nestedMode !== BENCH_V2_EXECUTION_MODES.NO_WRITE_PREFLIGHT
+    ) {
+      return Object.freeze({
+        isTestContextActive: true,
+        contextValid: false,
+        executionMode: nestedMode,
+        errorCode: "invalid_execution_mode",
+        errorMessage: `Unsupported testExecutionContext.executionMode "${nestedMode}".`,
+        context: null
+      });
+    }
+    if (
+      rawExecutionMode !== null &&
+      rawExecutionMode !== undefined &&
+      String(rawExecutionMode).trim() !== "" &&
+      String(rawExecutionMode).trim() !== nestedMode
+    ) {
+      return Object.freeze({
+        isTestContextActive: true,
+        contextValid: false,
+        executionMode,
+        errorCode: "conflicting_execution_mode",
+        errorMessage:
+          "Top-level executionMode conflicts with testExecutionContext.executionMode.",
+        context: null
+      });
+    }
+    executionMode = nestedMode;
+  }
+
+  if (rawTestExecutionContext.enabled === false) {
+    return Object.freeze({
+      isTestContextActive: false,
+      contextValid: true,
+      executionMode,
+      errorCode: null,
+      errorMessage: null,
+      context: null
+    });
+  }
+
+  const requestedAllowedProductId =
+    typeof rawTestExecutionContext.allowedProductId === "string" &&
+    rawTestExecutionContext.allowedProductId.trim() !== ""
+      ? rawTestExecutionContext.allowedProductId.trim()
+      : BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID;
+
+  if (requestedAllowedProductId !== BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID) {
+    return Object.freeze({
+      isTestContextActive: true,
+      contextValid: false,
+      executionMode,
+      errorCode: "unauthorized_test_allowlist_override",
+      errorMessage: `testExecutionContext.allowedProductId ("${requestedAllowedProductId}") cannot override the authorized Stage Test clone (${BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID}).`,
+      context: null
+    });
+  }
+
+  let allowedDestinations = null;
+  if (rawTestExecutionContext.allowedDestinations !== undefined && rawTestExecutionContext.allowedDestinations !== null) {
+    if (!Array.isArray(rawTestExecutionContext.allowedDestinations) || rawTestExecutionContext.allowedDestinations.length === 0) {
+      return Object.freeze({
+        isTestContextActive: true,
+        contextValid: false,
+        executionMode,
+        errorCode: "invalid_test_allowed_destinations",
+        errorMessage:
+          "testExecutionContext.allowedDestinations must be a non-empty array of canonical destination keys when provided.",
+        context: null
+      });
+    }
+    const cleanAllowed = [];
+    for (let i = 0; i < rawTestExecutionContext.allowedDestinations.length; i += 1) {
+      const item = rawTestExecutionContext.allowedDestinations[i];
+      if (typeof item !== "string" || !item.trim()) {
+        return Object.freeze({
+          isTestContextActive: true,
+          contextValid: false,
+          executionMode,
+          errorCode: "invalid_test_allowed_destinations",
+          errorMessage:
+            "Every entry in testExecutionContext.allowedDestinations must be a non-empty string.",
+          context: null
+        });
+      }
+      const canon = canonicalizeSubmittedRepairKey(item);
+      if (!cleanAllowed.includes(canon)) {
+        cleanAllowed.push(canon);
+      }
+    }
+    allowedDestinations = Object.freeze(cleanAllowed);
+  }
+
+  const approvedFixtureRemnantRemovals = Array.isArray(
+    rawTestExecutionContext.approvedFixtureRemnantRemovals
+  )
+    ? Object.freeze(
+        rawTestExecutionContext.approvedFixtureRemnantRemovals
+          .filter((k) => typeof k === "string" && k.trim() !== "")
+          .map((k) => canonicalizeSubmittedRepairKey(k))
+      )
+    : Object.freeze([]);
+
+  return Object.freeze({
+    isTestContextActive: true,
+    contextValid: true,
+    executionMode,
+    errorCode: null,
+    errorMessage: null,
+    context: Object.freeze({
+      enabled: true,
+      mode:
+        typeof rawTestExecutionContext.mode === "string" &&
+        rawTestExecutionContext.mode.trim() !== ""
+          ? rawTestExecutionContext.mode.trim()
+          : "clone_stage_test",
+      allowedProductId: BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID,
+      allowedDestinations,
+      allowCloneTitleUpdate: rawTestExecutionContext.allowCloneTitleUpdate === true,
+      allowExplicitFixtureRemnantRemoval:
+        rawTestExecutionContext.allowExplicitFixtureRemnantRemoval === true,
+      approvedFixtureRemnantRemovals,
+      jobId:
+        typeof rawTestExecutionContext.jobId === "string" &&
+        rawTestExecutionContext.jobId.trim() !== ""
+          ? rawTestExecutionContext.jobId.trim().slice(0, 120)
+          : null
+    })
+  });
+}
+
+function resolveComparableProductGidCandidate(rawId) {
+  if (typeof rawId !== "string") return "";
+  const trimmed = rawId.trim();
+  if (!trimmed) return "";
+  if (isExactProductGid(trimmed)) return trimmed;
+  if (/^\d+$/.test(trimmed)) return `gid://shopify/Product/${trimmed}`;
+  return trimmed;
+}
+
+function hasRequiredCloneTestTitleMarkers(candidateTitle) {
+  if (typeof candidateTitle !== "string") return false;
+  const trimmed = candidateTitle.trim();
+  if (!trimmed) return false;
+  return (
+    /\btest\b/i.test(trimmed) &&
+    /not\s+for\s+sale/i.test(trimmed) &&
+    /\[stage\s+test\]/i.test(trimmed)
+  );
+}
+
+/**
+ * Pure context-scoped protective fence around the Stage Test clone
+ * (`gid://shopify/Product/15455045550331`).
+ *
+ * - Inactive when `testExecutionContext` is omitted/false, preserving normal
+ *   merchant Bench2 writes on Canyon Red (`9226849616123`) and all catalog products.
+ * - Supports genuine no-write rejection validation (`executionMode: "no_write_preflight"`
+ *   or `requireLiveServerProductRead: false` in isolated policy tests) so rejecting
+ *   the original Canyon Red product or shared live pages never requires a real write attempt.
+ */
+export function evaluateBoundedCloneTestFence({
+  rawTestExecutionContext = null,
+  rawExecutionMode = null,
+  intent = "executeRepairPlan",
+  isBenchV2OptIn = false,
+  targetOwnerType = "PRODUCT",
+  rawPieceId = null,
+  resolvedProductGid = null,
+  productLookupComplete = false,
+  resolvedServerProductId = null,
+  liveProductStatus = null,
+  repairPlan = null,
+  nativeChanges = null,
+  legacyKeysToRemove = null,
+  rawApprovalPreconditions = null,
+  requireLiveServerProductRead = true
+} = {}) {
+  const parsed = parseTestExecutionContext(rawTestExecutionContext, rawExecutionMode);
+  const isNoWritePreflight =
+    parsed.executionMode === BENCH_V2_EXECUTION_MODES.NO_WRITE_PREFLIGHT;
+
+  const candidateTarget =
+    typeof rawPieceId === "string" && rawPieceId.trim() !== ""
+      ? rawPieceId.trim()
+      : typeof resolvedProductGid === "string" && resolvedProductGid.trim() !== ""
+        ? resolvedProductGid.trim()
+        : "";
+  const comparableProductGid = resolveComparableProductGidCandidate(candidateTarget);
+
+  if (!parsed.isTestContextActive) {
+    if (!parsed.contextValid) {
+      return Object.freeze({
+        isTestContextActive: false,
+        executionMode: parsed.executionMode,
+        isNoWritePreflight: false,
+        allowed: false,
+        status: "INVALID_EXECUTION_MODE",
+        code: parsed.errorCode,
+        reason: parsed.errorMessage,
+        targetProductId: isExactProductGid(comparableProductGid)
+          ? comparableProductGid
+          : null,
+        allowlistedCloneProductId: BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID,
+        protectedSourceProductId: BENCH_V2_CANYON_RED_SOURCE_PRODUCT_GID,
+        requireApprovalPreconditions: false,
+        violations: Object.freeze([
+          Object.freeze({ code: parsed.errorCode, message: parsed.errorMessage })
+        ])
+      });
+    }
+
+    return Object.freeze({
+      isTestContextActive: false,
+      executionMode: parsed.executionMode,
+      isNoWritePreflight,
+      allowed: true,
+      status: isNoWritePreflight
+        ? "ORDINARY_NO_WRITE_PREFLIGHT"
+        : "ORDINARY_BENCH_CONTEXT",
+      code: null,
+      reason: null,
+      targetProductId: isExactProductGid(comparableProductGid)
+        ? comparableProductGid
+        : null,
+      allowlistedCloneProductId: BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID,
+      protectedSourceProductId: BENCH_V2_CANYON_RED_SOURCE_PRODUCT_GID,
+      requireApprovalPreconditions: false,
+      violations: Object.freeze([])
+    });
+  }
+
+  const violations = [];
+  const pushViolation = (code, message) => {
+    violations.push(Object.freeze({ code, message }));
+  };
+
+  if (!parsed.contextValid || !parsed.context) {
+    pushViolation(
+      parsed.errorCode || "invalid_test_execution_context",
+      parsed.errorMessage || "Invalid testExecutionContext payload."
+    );
+    return Object.freeze({
+      isTestContextActive: true,
+      executionMode: parsed.executionMode,
+      isNoWritePreflight,
+      allowed: false,
+      status: "FENCE_REJECTED",
+      code: violations[0].code,
+      reason: violations[0].message,
+      targetProductId: null,
+      allowlistedCloneProductId: BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID,
+      protectedSourceProductId: BENCH_V2_CANYON_RED_SOURCE_PRODUCT_GID,
+      requireApprovalPreconditions: true,
+      violations: Object.freeze(violations)
+    });
+  }
+
+  const testCtx = parsed.context;
+
+  // 1. Reject credentials anywhere in submitted payloads
+  if (
+    containsRecognizableCredentialPattern(repairPlan) ||
+    containsRecognizableCredentialPattern(nativeChanges) ||
+    containsRecognizableCredentialPattern(rawApprovalPreconditions)
+  ) {
+    pushViolation(
+      "credential_material_forbidden",
+      "Blocked by Clone Test Fence: submitted payload contains recognizable credential or secret material."
+    );
+  }
+
+  // 2. Reject non-repair or paid-provider / asset-mutation intents under a test label
+  if (intent !== "executeRepairPlan") {
+    pushViolation(
+      "test_intent_forbidden",
+      `Blocked by Clone Test Fence: intent "${String(intent ?? "")}" is not permitted in bounded clone test context (only "executeRepairPlan" is allowed; paid AI/provider runs, publishing, and theme/page mutations are forbidden).`
+    );
+  }
+
+  if (isBenchV2OptIn !== true) {
+    pushViolation(
+      "bench_v2_opt_in_required_for_test",
+      'Blocked by Clone Test Fence: bounded clone test execution requires explicit Bench V2 contract opt-in (benchV2OptIn="true").'
+    );
+  }
+
+  // 3. Reject non-product owners, linked live pages, collections, themes, or channel paths
+  const normalizedOwnerType =
+    typeof targetOwnerType === "string" && targetOwnerType.trim() !== ""
+      ? targetOwnerType.trim().toUpperCase()
+      : "PRODUCT";
+
+  const isLinkedLivePathTarget =
+    candidateTarget.startsWith("/") ||
+    BENCH_V2_CLONE_LINKED_LIVE_PATHS.includes(candidateTarget);
+
+  if (
+    normalizedOwnerType !== "PRODUCT" ||
+    isLinkedLivePathTarget ||
+    NON_PRODUCT_SHOPIFY_GID_REGEX.test(candidateTarget)
+  ) {
+    pushViolation(
+      "non_product_or_shared_resource_forbidden",
+      `Blocked by Clone Test Fence: target "${candidateTarget || normalizedOwnerType}" is outside product test scope. Linked live story/origin pages, collections, themes, and channel settings are read-only context and never writable test objects.`
+    );
+  } else if (comparableProductGid === BENCH_V2_CANYON_RED_SOURCE_PRODUCT_GID) {
+    // 4. Explicitly reject the protected original Canyon Red sale product
+    pushViolation(
+      "protected_original_sale_product_rejected",
+      `Blocked by Clone Test Fence: target "${BENCH_V2_CANYON_RED_SOURCE_PRODUCT_GID}" is the protected original Canyon Red sale product and cannot be modified in test execution context.`
+    );
+  } else if (!isExactProductGid(candidateTarget)) {
+    pushViolation(
+      "invalid_test_target_gid_format",
+      `Blocked by Clone Test Fence: exact Shopify Product GID "${BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID}" is required (received "${candidateTarget || "empty"}").`
+    );
+  } else if (candidateTarget !== BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID) {
+    pushViolation(
+      "target_outside_clone_allowlist",
+      `Blocked by Clone Test Fence: target product "${candidateTarget}" is not in the clone test allowlist (only "${BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID}" is permitted).`
+    );
+  }
+
+  // 5. Verify live server lookup & Draft isolation status when live read is required or supplied
+  if (
+    candidateTarget === BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID &&
+    requireLiveServerProductRead === true
+  ) {
+    if (
+      productLookupComplete !== true ||
+      resolvedServerProductId !== BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID
+    ) {
+      pushViolation(
+        "clone_server_lookup_incomplete",
+        `Blocked by Clone Test Fence: live Shopify lookup for "${BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID}" did not complete cleanly; refusing to stage writes.`
+      );
+    } else if (typeof liveProductStatus !== "string" || liveProductStatus.trim() === "") {
+      pushViolation(
+        "clone_draft_status_unverified",
+        `Blocked by Clone Test Fence: live Shopify status for "${BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID}" was not read; Draft status isolation must be verified before writing.`
+      );
+    } else if (liveProductStatus.trim().toUpperCase() !== "DRAFT") {
+      pushViolation(
+        "clone_not_in_draft_status",
+        `Blocked by Clone Test Fence: test product "${BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID}" has live status "${liveProductStatus}" instead of required "DRAFT" isolation.`
+      );
+    }
+  } else if (
+    typeof liveProductStatus === "string" &&
+    liveProductStatus.trim() !== "" &&
+    liveProductStatus.trim().toUpperCase() !== "DRAFT"
+  ) {
+    pushViolation(
+      "clone_not_in_draft_status",
+      `Blocked by Clone Test Fence: test product has status "${liveProductStatus}" instead of required "DRAFT" isolation.`
+    );
+  }
+
+  // 6. Inspect submitted repairPlan, nativeChanges, and deletions
+  const collected = collectSubmittedRepairDestinations({
+    repairPlan,
+    nativeChanges,
+    legacyKeysToRemove
+  });
+
+  if (
+    collected.unsupportedNativeChangeKeys.length > 0 ||
+    collected.isolationOrChannelMutationKeys.length > 0
+  ) {
+    const badKeys = Array.from(
+      new Set([
+        ...collected.unsupportedNativeChangeKeys,
+        ...collected.isolationOrChannelMutationKeys
+      ])
+    );
+    pushViolation(
+      "clone_isolation_or_publication_mutation_forbidden",
+      `Blocked by Clone Test Fence: handle, status, publication, template, collection, or unsupported native keys [${badKeys.join(", ")}] cannot be modified in test context.`
+    );
+  }
+
+  for (const [conflictDest, conflictMsg] of Object.entries(
+    collected.conflictingNativeEntries
+  )) {
+    pushViolation("conflicting_native_submission", `[${conflictDest}] ${conflictMsg}`);
+  }
+
+  if (collected.shippingWeightDestinations.length > 0) {
+    pushViolation(
+      "clone_shipping_weight_write_forbidden",
+      `Blocked by Clone Test Fence: shipping weight destinations [${collected.shippingWeightDestinations.join(", ")}] are task-restricted read-only.`
+    );
+  }
+
+  if (collected.mediaAltDestinations.length > 0) {
+    pushViolation(
+      "clone_media_alt_batch_hold",
+      `Blocked by Clone Test Fence: per-image media alt writes [${collected.mediaAltDestinations.join(", ")}] are held outside Batch 1 writable clone scope.`
+    );
+  }
+
+  // 7. Protect clone's "[Stage Test]" / "Not for Sale" title identity
+  if (
+    Object.prototype.hasOwnProperty.call(
+      collected.submittedValuesByDestination,
+      "native_title"
+    )
+  ) {
+    const proposedTitle = collected.submittedValuesByDestination["native_title"];
+    if (!testCtx.allowCloneTitleUpdate) {
+      pushViolation(
+        "clone_test_title_identity_protected",
+        'Blocked by Clone Test Fence: native_title on "TEST — Bench2 Harness — Not for Sale [Stage Test]" is protected unless allowCloneTitleUpdate=true is explicitly authorized.'
+      );
+    } else if (!hasRequiredCloneTestTitleMarkers(proposedTitle)) {
+      pushViolation(
+        "clone_test_title_markers_missing",
+        'Blocked by Clone Test Fence: proposed native_title must preserve "TEST", "Not for Sale", and "[Stage Test]" harness markers and may never copy a live sale title.'
+      );
+    }
+  }
+
+  // 8. Protect against deletions & unapproved fixture-remnant removal
+  if (collected.normalizedDeleteDestinations.length > 0) {
+    if (!testCtx.allowExplicitFixtureRemnantRemoval) {
+      pushViolation(
+        "clone_deletion_forbidden",
+        `Blocked by Clone Test Fence: metafield deletions [${collected.normalizedDeleteDestinations.join(", ")}] are forbidden without explicit owner removal authorization.`
+      );
+    } else {
+      const approvedSet = new Set(testCtx.approvedFixtureRemnantRemovals);
+      const unauthorizedDeletes = collected.normalizedDeleteDestinations.filter(
+        (dKey) =>
+          !BENCH_V2_CLONE_FIXTURE_REMNANT_DESTINATIONS.has(dKey) ||
+          !approvedSet.has(dKey)
+      );
+      if (unauthorizedDeletes.length > 0) {
+        pushViolation(
+          "unapproved_fixture_remnant_deletion_forbidden",
+          `Blocked by Clone Test Fence: deletion of [${unauthorizedDeletes.join(", ")}] is outside the explicitly approved 5-field fixture-remnant removal list.`
+        );
+      }
+    }
+  }
+
+  // 9. Enforce Batch 1 writable contract membership and optional per-job destination allowlist
+  const scopedDestSet = Array.isArray(testCtx.allowedDestinations)
+    ? new Set(testCtx.allowedDestinations)
+    : null;
+
+  for (let i = 0; i < collected.submittedDestinations.length; i += 1) {
+    const destKey = collected.submittedDestinations[i];
+    if (
+      destKey === "native_shipping_weight" ||
+      destKey === "custom.shipping_weight_oz" ||
+      destKey === "native_image_alt" ||
+      destKey.startsWith("native_image_alts_")
+    ) {
+      continue;
+    }
+
+    const contract = getFieldContractByDestination(destKey);
+    if (
+      !contract ||
+      !contract.isWritableInBatch1 ||
+      !BENCH_V2_BATCH_1_WRITABLE_DESTINATIONS.has(destKey)
+    ) {
+      pushViolation(
+        "destination_not_writable_in_clone_contract",
+        `Blocked by Clone Test Fence: destination "${destKey}" is not an eligible Batch 1 writable Bench V2 contract field.`
+      );
+      continue;
+    }
+
+    if (scopedDestSet && !scopedDestSet.has(destKey)) {
+      pushViolation(
+        "destination_outside_scoped_job_allowlist",
+        `Blocked by Clone Test Fence: destination "${destKey}" is outside testExecutionContext.allowedDestinations.`
+      );
+    }
+  }
+
+  // 10. Require non-empty approvalPreconditions whenever test destinations are submitted
+  const hasAnySubmittedWrite =
+    collected.submittedDestinations.length > 0 ||
+    collected.normalizedDeleteDestinations.length > 0;
+  const hasSuppliedPreconditions =
+    rawApprovalPreconditions !== undefined &&
+    rawApprovalPreconditions !== null &&
+    !(
+      typeof rawApprovalPreconditions === "string" &&
+      rawApprovalPreconditions.trim() === ""
+    );
+
+  if (hasAnySubmittedWrite && collected.submittedDestinations.length > 0 && !hasSuppliedPreconditions) {
+    pushViolation(
+      "missing_required_approval_preconditions",
+      "Blocked by Clone Test Fence: precondition-bound approval records (approvalPreconditions) are required for every submitted destination in test context."
+    );
+  }
+
+  const allowed = violations.length === 0;
+  return Object.freeze({
+    isTestContextActive: true,
+    executionMode: parsed.executionMode,
+    isNoWritePreflight,
+    allowed,
+    status: allowed
+      ? isNoWritePreflight
+        ? "FENCE_PASSED_NO_WRITE_PREFLIGHT"
+        : "FENCE_PASSED"
+      : "FENCE_REJECTED",
+    code: allowed ? null : violations[0].code,
+    reason: allowed ? null : violations[0].message,
+    jobId: testCtx.jobId,
+    targetProductId:
+      candidateTarget === BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID
+        ? BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID
+        : null,
+    allowlistedCloneProductId: BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID,
+    protectedSourceProductId: BENCH_V2_CANYON_RED_SOURCE_PRODUCT_GID,
+    requireApprovalPreconditions: true,
+    submittedDestinations: collected.submittedDestinations,
+    normalizedDeleteDestinations: collected.normalizedDeleteDestinations,
+    violations: Object.freeze(violations)
+  });
+}
+
+/**
+ * Builds the serializable `approvalPreconditions` map from verified client
+ * `approvalsMapForProduct` records for every destination in `submittedValuesByDestination`.
+ */
+export function buildApprovalPreconditionsPayload({
+  productId,
+  submittedValuesByDestination = {},
+  approvalsMapForProduct = {}
+} = {}) {
+  if (
+    !isExactProductGid(productId) ||
+    !isPlainRecordObject(submittedValuesByDestination) ||
+    !isPlainRecordObject(approvalsMapForProduct)
+  ) {
+    return Object.freeze({});
+  }
+
+  const payload = {};
+  for (const [rawDestKey, submittedVal] of Object.entries(
+    submittedValuesByDestination
+  )) {
+    const destKey = canonicalizeSubmittedRepairKey(rawDestKey);
+    const approvalRec = approvalsMapForProduct[destKey];
+    if (!approvalRec || typeof approvalRec !== "object") continue;
+
+    payload[destKey] = Object.freeze({
+      kind: "exact_value_approval",
+      productId: approvalRec.productId,
+      destinationKey: approvalRec.destinationKey || destKey,
+      owner: approvalRec.owner || null,
+      variantId: approvalRec.variantId || null,
+      approvedValue:
+        typeof submittedVal === "string"
+          ? submittedVal
+          : approvalRec.approvedValue,
+      verifiedType: approvalRec.verifiedType || null,
+      baselineSignature: approvalRec.baselineSignature || null,
+      restrictedMetaobjectDefinitionId:
+        approvalRec.restrictedMetaobjectDefinitionId || null,
+      productCategoryId: approvalRec.productCategoryId || null,
+      categoryEligibilityStatus: approvalRec.categoryEligibilityStatus || null,
+      allowExplicitReferenceListReplacement: Boolean(
+        approvalRec.allowExplicitReferenceListReplacement
+      ),
+      removedStoredReferenceGids: Array.isArray(
+        approvalRec.removedStoredReferenceGids
+      )
+        ? Object.freeze([...approvalRec.removedStoredReferenceGids])
+        : Object.freeze([]),
+      aiHardwareBasisSignature: approvalRec.aiHardwareBasisSignature || null,
+      approvedAt: approvalRec.approvedAt || null
+    });
+  }
+
+  return Object.freeze(payload);
+}
+
+/**
+ * Assembles a canonical baseline snapshot object on the server matching the
+ * exact property and null-vs-empty-string semantics of `loadSingleProductBaselineSnapshot`
+ * so `buildBaselineObservation` produces byte-identical `obs.signature` strings
+ * across PRODUCT `custom.*`, `shopify.*`, `native_*`, and PRODUCTVARIANT targets.
+ */
+export function buildServerBaselineSnapshotForPreconditions({
+  productId,
+  productLookupComplete = false,
+  hasNativeTitleBaseline = false,
+  rawNativeTitle = undefined,
+  hasNativeBodyBaseline = false,
+  rawNativeDescriptionHtml = undefined,
+  hasNativeSeoTitleBaseline = false,
+  rawNativeSeoTitle = undefined,
+  hasNativeSeoDescriptionBaseline = false,
+  rawNativeSeoDescription = undefined,
+  productCategory = null,
+  productCategoryReadComplete = false,
+  hasMetafieldsBaseline = false,
+  currentMetafields = null,
+  currentMetafieldTypes = {},
+  defsReadComplete = false,
+  defs = null,
+  defReadErrors = [],
+  defConstraintErrorsByDestination = {},
+  categoryEligibilityByDestination = {},
+  variantsEnumerationComplete = false,
+  variantCount = null,
+  variantTargetStatus = "unknown",
+  verifiedSingleVariantGid = null,
+  rawPrimaryVariantPrice = undefined,
+  variantMetafieldsReadComplete = false,
+  variantMetafieldsReadError = null,
+  currentVariantMetafields = null,
+  currentVariantMetafieldTypes = {},
+  variantDefsReadComplete = false,
+  variantDefs = null,
+  variantDefReadErrors = [],
+  variantConstraintErrorsByDestination = {}
+} = {}) {
+  const unverifiedNativeFields = [];
+  if (!hasNativeTitleBaseline) unverifiedNativeFields.push("productTitle");
+  if (!hasNativeBodyBaseline) unverifiedNativeFields.push("descriptionHtml");
+  if (!(hasNativeSeoTitleBaseline && hasNativeSeoDescriptionBaseline)) {
+    unverifiedNativeFields.push("seo");
+  }
+  if (!variantsEnumerationComplete) {
+    unverifiedNativeFields.push("variants");
+  } else if (variantCount === 1 && typeof rawPrimaryVariantPrice !== "string") {
+    unverifiedNativeFields.push("price");
+  }
+
+  const nativeIsComplete =
+    Boolean(productLookupComplete) && unverifiedNativeFields.length === 0;
+
+  const variantEdges =
+    variantsEnumerationComplete &&
+    variantCount === 1 &&
+    isExactProductVariantGid(verifiedSingleVariantGid)
+      ? [
+          {
+            node: {
+              id: verifiedSingleVariantGid,
+              price: rawPrimaryVariantPrice
+            }
+          }
+        ]
+      : [];
+
+  return Object.freeze({
+    productId: typeof productId === "string" ? productId.trim() : null,
+    productTitle: hasNativeTitleBaseline ? rawNativeTitle : "",
+    productCategory: productCategory || null,
+    productCategoryReadComplete: Boolean(productCategoryReadComplete),
+    nativeTargets: Object.freeze({
+      productId: typeof productId === "string" ? productId.trim() : null,
+      productTitle: hasNativeTitleBaseline ? rawNativeTitle : undefined,
+      descriptionHtml: hasNativeBodyBaseline ? rawNativeDescriptionHtml : undefined,
+      seo:
+        hasNativeSeoTitleBaseline && hasNativeSeoDescriptionBaseline
+          ? Object.freeze({
+              title: rawNativeSeoTitle,
+              description: rawNativeSeoDescription
+            })
+          : undefined,
+      price:
+        variantsEnumerationComplete &&
+        variantCount === 1 &&
+        typeof rawPrimaryVariantPrice === "string"
+          ? rawPrimaryVariantPrice
+          : undefined,
+      category: productCategory || null,
+      isComplete: nativeIsComplete,
+      loadError: null,
+      unverifiedFields: Object.freeze(unverifiedNativeFields),
+      variants: Object.freeze({
+        edges: Object.freeze(variantEdges),
+        pageInfo: Object.freeze({ hasNextPage: !variantsEnumerationComplete })
+      })
+    }),
+    currentMetafields:
+      currentMetafields && typeof currentMetafields === "object"
+        ? currentMetafields
+        : null,
+    currentMetafieldTypes:
+      currentMetafieldTypes && typeof currentMetafieldTypes === "object"
+        ? currentMetafieldTypes
+        : {},
+    metafieldsReadComplete: Boolean(hasMetafieldsBaseline),
+    variantsReadComplete: Boolean(variantsEnumerationComplete),
+    primaryVariantId: isExactProductVariantGid(verifiedSingleVariantGid)
+      ? verifiedSingleVariantGid
+      : null,
+    variantCount: typeof variantCount === "number" ? variantCount : null,
+    variantTargetStatus: variantTargetStatus || "unknown",
+    currentVariantMetafields:
+      currentVariantMetafields && typeof currentVariantMetafields === "object"
+        ? currentVariantMetafields
+        : null,
+    currentVariantMetafieldTypes:
+      currentVariantMetafieldTypes &&
+      typeof currentVariantMetafieldTypes === "object"
+        ? currentVariantMetafieldTypes
+        : {},
+    variantMetafieldsReadComplete: Boolean(variantMetafieldsReadComplete),
+    variantMetafieldsReadError: variantMetafieldsReadError || null,
+    liveDefinitions: defs && typeof defs === "object" ? defs : null,
+    defsReadComplete: Boolean(defsReadComplete),
+    defReadErrors: Array.isArray(defReadErrors) ? defReadErrors : [],
+    constraintErrorsByDestination:
+      defConstraintErrorsByDestination &&
+      typeof defConstraintErrorsByDestination === "object"
+        ? defConstraintErrorsByDestination
+        : {},
+    categoryEligibilityByDestination:
+      categoryEligibilityByDestination &&
+      typeof categoryEligibilityByDestination === "object"
+        ? categoryEligibilityByDestination
+        : {},
+    liveVariantDefinitions:
+      variantDefs && typeof variantDefs === "object" ? variantDefs : null,
+    variantDefsReadComplete: Boolean(variantDefsReadComplete),
+    variantDefReadErrors: Array.isArray(variantDefReadErrors)
+      ? variantDefReadErrors
+      : [],
+    variantConstraintErrorsByDestination:
+      variantConstraintErrorsByDestination &&
+      typeof variantConstraintErrorsByDestination === "object"
+        ? variantConstraintErrorsByDestination
+        : {}
+  });
+}
+
+function extractSavedChainMaterialFromAiHardwareSignature(sigStr) {
+  if (typeof sigStr !== "string" || !sigStr.startsWith("ai_hw_basis::")) {
+    return null;
+  }
+  const savedIdx = sigStr.indexOf("::saved:");
+  if (savedIdx !== -1) {
+    return sigStr.slice(savedIdx + "::saved:".length);
+  }
+  if (sigStr.startsWith("ai_hw_basis::saved_only:")) {
+    return sigStr.slice("ai_hw_basis::saved_only:".length);
+  }
+  return null;
+}
+
+/**
+ * Caller-safe server approval-precondition validator.
+ *
+ * Compatibility Rules:
+ * - Legacy non-opt-in callers (`isBenchV2OptIn === false`, `requirePreconditions === false`,
+ *   no `rawApprovalPreconditions`) pass through (`enforced: false`) with zero breakage.
+ * - Unupgraded `benchV2OptIn` callers outside test mode (`requirePreconditions === false`,
+ *   no `rawApprovalPreconditions`) pass through (`enforced: false`) with zero breakage.
+ * - Whenever `requirePreconditions === true` (Clone Test Mode) OR `rawApprovalPreconditions`
+ *   is supplied, every submitted destination MUST carry a valid precondition record whose
+ *   `approvedValue`, `verifiedType`, `variantId` (when variant-owned), `shopify.*`
+ *   definition/category metadata, and `baselineSignature` match live server state.
+ */
+export function validateServerApprovalPreconditions({
+  isBenchV2OptIn = false,
+  requirePreconditions = false,
+  productId,
+  submittedValuesByDestination = {},
+  rawApprovalPreconditions = null,
+  serverBaselineSnapshot = null
+} = {}) {
+  const safeSubmittedMap = isPlainRecordObject(submittedValuesByDestination)
+    ? submittedValuesByDestination
+    : {};
+  const submittedDestKeys = Object.keys(safeSubmittedMap);
+
+  const hasSuppliedPreconditions =
+    rawApprovalPreconditions !== undefined &&
+    rawApprovalPreconditions !== null &&
+    !(
+      typeof rawApprovalPreconditions === "string" &&
+      rawApprovalPreconditions.trim() === ""
+    );
+
+  if (!hasSuppliedPreconditions && !requirePreconditions) {
+    return Object.freeze({
+      ok: true,
+      enforced: false,
+      mode: isBenchV2OptIn
+        ? "opt_in_without_preconditions_compat"
+        : "legacy_non_opt_in_passthrough",
+      verifiedDestinations: Object.freeze([]),
+      blockedByDestination: Object.freeze({}),
+      categoryBypassDestinations: Object.freeze([]),
+      globalErrorCode: null,
+      globalErrorMessage: null
+    });
+  }
+
+  const blockedByDestination = {};
+  const verifiedDestinations = [];
+  const categoryBypassDestinations = [];
+
+  const blockAllSubmitted = (code, message) => {
+    for (let i = 0; i < submittedDestKeys.length; i += 1) {
+      blockedByDestination[submittedDestKeys[i]] = message;
+    }
+    return Object.freeze({
+      ok: false,
+      enforced: true,
+      mode: code,
+      verifiedDestinations: Object.freeze([]),
+      blockedByDestination: Object.freeze({ ...blockedByDestination }),
+      categoryBypassDestinations: Object.freeze([]),
+      globalErrorCode: code,
+      globalErrorMessage: message
+    });
+  };
+
+  if (submittedDestKeys.length === 0) {
+    return Object.freeze({
+      ok: true,
+      enforced: true,
+      mode: "verified_empty_submission",
+      verifiedDestinations: Object.freeze([]),
+      blockedByDestination: Object.freeze({}),
+      categoryBypassDestinations: Object.freeze([]),
+      globalErrorCode: null,
+      globalErrorMessage: null
+    });
+  }
+
+  if (!hasSuppliedPreconditions && requirePreconditions) {
+    return blockAllSubmitted(
+      "missing_required_approval_preconditions",
+      "Approval preconditions are required for every submitted destination in this execution context, but none were supplied."
+    );
+  }
+
+  let parsedPreconditions = rawApprovalPreconditions;
+  if (typeof rawApprovalPreconditions === "string") {
+    try {
+      parsedPreconditions = JSON.parse(rawApprovalPreconditions);
+    } catch (err) {
+      return blockAllSubmitted(
+        "malformed_approval_preconditions",
+        `Malformed approvalPreconditions JSON: ${err.message}`
+      );
+    }
+  }
+
+  if (!isPlainRecordObject(parsedPreconditions)) {
+    return blockAllSubmitted(
+      "invalid_approval_preconditions_object",
+      "approvalPreconditions must be a plain JSON object keyed by canonical destination."
+    );
+  }
+
+  if (!isExactProductGid(productId)) {
+    return blockAllSubmitted(
+      "invalid_product_gid",
+      "Exact Shopify Product GID is required to verify server approval preconditions."
+    );
+  }
+
+  if (!serverBaselineSnapshot || serverBaselineSnapshot.productId !== productId) {
+    return blockAllSubmitted(
+      "missing_server_baseline_snapshot",
+      `Server baseline snapshot is unavailable or mismatched for ${productId}; cannot verify approval preconditions.`
+    );
+  }
+
+  for (let i = 0; i < submittedDestKeys.length; i += 1) {
+    const rawDestKey = submittedDestKeys[i];
+    const destKey = canonicalizeSubmittedRepairKey(rawDestKey);
+    const submittedVal = safeSubmittedMap[rawDestKey];
+
+    const precond =
+      parsedPreconditions[destKey] ?? parsedPreconditions[rawDestKey] ?? null;
+
+    if (!isPlainRecordObject(precond)) {
+      blockedByDestination[rawDestKey] =
+        `Missing approval precondition record for "${destKey}". Review and check Approve before saving.`;
+      continue;
+    }
+
+    if (precond.productId !== productId) {
+      blockedByDestination[rawDestKey] =
+        `Approval precondition for "${destKey}" is bound to product "${String(precond.productId ?? "")}", not "${productId}".`;
+      continue;
+    }
+
+    const precondDestKey = canonicalizeSubmittedRepairKey(
+      precond.destinationKey || ""
+    );
+    if (precondDestKey !== destKey) {
+      blockedByDestination[rawDestKey] =
+        `Approval precondition destination mismatch for "${destKey}" (received "${String(precond.destinationKey ?? "")}").`;
+      continue;
+    }
+
+    if (typeof submittedVal !== "string" || precond.approvedValue !== submittedVal) {
+      blockedByDestination[rawDestKey] =
+        `Submitted value for "${destKey}" does not match the exact approved value bound in approvalPreconditions.`;
+      continue;
+    }
+
+    const contract = getFieldContractByDestination(destKey);
+    if (!contract || !contract.isWritableInBatch1) {
+      blockedByDestination[rawDestKey] =
+        `Destination "${destKey}" is not an eligible Batch 1 writable Bench V2 field.`;
+      continue;
+    }
+
+    const serverObs = buildBaselineObservation(
+      serverBaselineSnapshot,
+      contract.destinationKey
+    );
+    const serverTypeCheck = evaluateDestinationTypeAndCompleteness({
+      contract,
+      baselineObs: serverObs
+    });
+
+    if (!serverObs.evidenceAvailable || !serverTypeCheck.ready) {
+      blockedByDestination[rawDestKey] =
+        serverTypeCheck.reason ||
+        `Live Shopify baseline evidence is incomplete for "${destKey}"; reload product data and re-approve.`;
+      continue;
+    }
+
+    if (
+      typeof precond.baselineSignature !== "string" ||
+      precond.baselineSignature.trim() === ""
+    ) {
+      blockedByDestination[rawDestKey] =
+        `Approval precondition for "${destKey}" is missing a baselineSignature.`;
+      continue;
+    }
+
+    if (precond.baselineSignature !== serverObs.signature) {
+      blockedByDestination[rawDestKey] =
+        `Precondition drift on "${destKey}": live Shopify value or definition changed since approval. Reload product data, review the current saved value, and check Approve again.`;
+      continue;
+    }
+
+    if (precond.verifiedType !== serverTypeCheck.verifiedActualType) {
+      blockedByDestination[rawDestKey] =
+        `Verified type mismatch on "${destKey}": approval bound "${String(precond.verifiedType ?? "none")}" but live Shopify reports "${serverTypeCheck.verifiedActualType}".`;
+      continue;
+    }
+
+    if (contract.owner === "PRODUCTVARIANT") {
+      if (
+        !isExactProductVariantGid(precond.variantId) ||
+        precond.variantId !== serverObs.variantId
+      ) {
+        blockedByDestination[rawDestKey] =
+          `Variant target mismatch on "${destKey}": approval bound "${String(precond.variantId ?? "none")}" vs. live single variant "${String(serverObs.variantId ?? "none")}".`;
+        continue;
+      }
+    }
+
+    if (contract.namespace === "shopify") {
+      if (
+        !isExactMetaobjectDefinitionGid(precond.restrictedMetaobjectDefinitionId) ||
+        precond.restrictedMetaobjectDefinitionId !==
+          serverObs.restrictedMetaobjectDefinitionId
+      ) {
+        blockedByDestination[rawDestKey] =
+          `Restricted MetaobjectDefinition mismatch on "${destKey}" between approval precondition and live Shopify definition.`;
+        continue;
+      }
+      if ((precond.productCategoryId || null) !== (serverObs.productCategoryId || null)) {
+        blockedByDestination[rawDestKey] =
+          `Product taxonomy category changed since "${destKey}" was approved; reload and re-approve.`;
+        continue;
+      }
+      if (
+        (precond.categoryEligibilityStatus || null) !==
+        (serverObs.categoryEligibility?.status || null)
+      ) {
+        blockedByDestination[rawDestKey] =
+          `Category constraint eligibility status changed on "${destKey}" since approval; reload and re-approve.`;
+        continue;
+      }
+    }
+
+    if (
+      contract.destinationKey === "custom.chain_cord_length_in" &&
+      precond.aiHardwareBasisSignature !== null &&
+      precond.aiHardwareBasisSignature !== undefined &&
+      String(precond.aiHardwareBasisSignature).trim() !== ""
+    ) {
+      const expectedSavedChainMat = extractSavedChainMaterialFromAiHardwareSignature(
+        precond.aiHardwareBasisSignature
+      );
+      const chainMatObs = buildBaselineObservation(
+        serverBaselineSnapshot,
+        "custom.chain_material"
+      );
+      const liveSavedChainMat =
+        chainMatObs.evidenceAvailable &&
+        chainMatObs.presence === "present" &&
+        typeof chainMatObs.rawValue === "string"
+          ? chainMatObs.rawValue.trim()
+          : "";
+
+      if (!chainMatObs.evidenceAvailable) {
+        blockedByDestination[rawDestKey] =
+          "Cannot verify AI 18 in hardware basis on server because custom.chain_material baseline is incomplete.";
+        continue;
+      }
+      if (expectedSavedChainMat !== null && liveSavedChainMat !== expectedSavedChainMat) {
+        blockedByDestination[rawDestKey] =
+          "Saved custom.chain_material changed on Shopify since AI 18 in chain/cord length was approved; reload and re-approve.";
+        continue;
+      }
+      if (Object.prototype.hasOwnProperty.call(safeSubmittedMap, "custom.chain_material")) {
+        const submittedHw = resolveKnownStudioHardwareOptionLength(
+          String(safeSubmittedMap["custom.chain_material"] ?? "")
+        );
+        if (!submittedHw.matched) {
+          blockedByDestination[rawDestKey] =
+            "Submitted custom.chain_material is not a confirmed 18 in studio hardware stock option for AI-derived custom.chain_cord_length_in.";
+          continue;
+        }
+      }
+    }
+
+    const catEligForDest =
+      serverBaselineSnapshot.categoryEligibilityByDestination?.[destKey] ||
+      serverObs.categoryEligibility ||
+      null;
+    if (
+      catEligForDest?.status === "category_mismatch_test_bypass" ||
+      precond.categoryEligibilityStatus === "category_mismatch_test_bypass"
+    ) {
+      if (!categoryBypassDestinations.includes(destKey)) {
+        categoryBypassDestinations.push(destKey);
+      }
+    }
+
+    verifiedDestinations.push(destKey);
+  }
+
+  const blockedKeys = Object.keys(blockedByDestination);
+  return Object.freeze({
+    ok: blockedKeys.length === 0,
+    enforced: true,
+    mode: "verified_preconditions",
+    verifiedDestinations: Object.freeze(verifiedDestinations),
+    blockedByDestination: Object.freeze({ ...blockedByDestination }),
+    categoryBypassDestinations: Object.freeze(categoryBypassDestinations),
+    globalErrorCode:
+      blockedKeys.length > 0 ? "approval_precondition_mismatch" : null,
+    globalErrorMessage:
+      blockedKeys.length > 0
+        ? `${blockedKeys.length} submitted destination${blockedKeys.length === 1 ? " failed" : "s failed"} server approval-precondition verification (${blockedKeys.join(", ")}).`
+        : null
+  });
+}
+
+/**
+ * Honest stage-aware cancellation descriptor.
+ * Never promises universal Undo or rollback of already-dispatched/committed writes.
+ */
+export function describeRepairCancellationBounds(stage = "pre_submit") {
+  const normalizedStage =
+    typeof stage === "string" && stage.trim() !== ""
+      ? stage.trim()
+      : "pre_submit";
+
+  if (normalizedStage === "pre_submit" || normalizedStage === "draft_or_pre_approval") {
+    return Object.freeze({
+      stage: normalizedStage,
+      canStopStoreWrites: true,
+      universalUndoAvailable: false,
+      canStop: Object.freeze([
+        "Unsaved local Bench2 draft edits and approvals before Save is dispatched",
+        "Pending client prevalidation before HTTP POST leaves the browser"
+      ]),
+      cannotStop: Object.freeze([
+        "Changes already saved to Shopify in an earlier completed submission"
+      ]),
+      summary:
+        "Before Save is sent, Reset to Saved or unchecking Approve stops any store write. Previously saved Shopify changes are unaffected."
+    });
+  }
+
+  if (normalizedStage === "request_in_flight") {
+    return Object.freeze({
+      stage: normalizedStage,
+      canStopStoreWrites: false,
+      universalUndoAvailable: false,
+      canStop: Object.freeze([
+        "Subsequent unsubmitted follow-up edits or queued client actions"
+      ]),
+      cannotStop: Object.freeze([
+        "An HTTP POST already sent to /app/meta-injector-api",
+        "Any Shopify Admin mutation already executing or committed on Shopify servers"
+      ]),
+      summary:
+        "Once Save is in flight, closing or cancelling in the browser cannot roll back mutations already received by the server or Shopify (no universal Undo). Reload the product baseline to confirm what was saved."
+    });
+  }
+
+  return Object.freeze({
+    stage: normalizedStage,
+    canStopStoreWrites: false,
+    universalUndoAvailable: false,
+    canStop: Object.freeze([
+      "Remaining unapproved or blocked local drafts that were not written"
+    ]),
+    cannotStop: Object.freeze([
+      "Destinations already committed to Shopify during this execution (restoring a prior value requires a separate reviewed and approved save)"
+    ]),
+    summary:
+      "Committed Shopify writes are permanent until explicitly edited and saved again; universal Undo is not supported."
+  });
+}
+
+function formatBoundedReceiptValuePreview(rawVal, maxChars = 96) {
+  if (rawVal === undefined) {
+    return Object.freeze({ presence: "unknown", preview: null, length: null });
+  }
+  if (rawVal === null) {
+    return Object.freeze({ presence: "null", preview: null, length: 0 });
+  }
+  const str = typeof rawVal === "string" ? rawVal : JSON.stringify(rawVal);
+  if (str === "") {
+    return Object.freeze({ presence: "empty_string", preview: "", length: 0 });
+  }
+  const preview =
+    str.length > maxChars ? `${str.slice(0, maxChars)}...` : str;
+  return Object.freeze({
+    presence: "present",
+    preview,
+    length: str.length
+  });
+}
+
+/**
+ * Honest before/after outcome & receipt classifier shared by server write receipts
+ * and client save reports. Explicitly separates SAVED, FAILED, PARTIAL, UNCONFIRMED,
+ * NO_CHANGES_REQUIRED, NO_WRITE_PREFLIGHT_PASSED, FENCE_REJECTED_NO_WRITE, and
+ * PRECONDITION_BLOCKED_NO_WRITE, and surfaces `15455045550331` category-bypass
+ * and fixture-remnant metadata instead of masking them.
+ */
+export function buildRepairOutcomeReceiptSummary({
+  productId = null,
+  variantTargetId = null,
+  executionMode = BENCH_V2_EXECUTION_MODES.EXECUTE_WRITE,
+  isTestContextActive = false,
+  fenceEvaluation = null,
+  preconditionEvaluation = null,
+  submittedDestinations = [],
+  beforeValuesByDestination = {},
+  afterValuesByDestination = {},
+  submittedValuesByDestination = {},
+  verifiedDestinations = [],
+  unchangedDestinations = [],
+  blockedFields = {},
+  skippedKeys = [],
+  unsupportedKeys = [],
+  unresolvedChanges = {},
+  conflicts = {},
+  unconfirmedDestinations = [],
+  readBackVerified = false,
+  networkOrResponseMissing = false,
+  categoryBypassDestinations = [],
+  completedAt = null
+} = {}) {
+  const ts =
+    typeof completedAt === "string" && completedAt.trim() !== ""
+      ? completedAt.trim()
+      : new Date().toISOString();
+
+  const isFenceRejected = Boolean(fenceEvaluation && fenceEvaluation.allowed === false);
+  const isPreconditionRejectedBeforeWrite = Boolean(
+    !isFenceRejected &&
+      preconditionEvaluation &&
+      preconditionEvaluation.enforced === true &&
+      preconditionEvaluation.ok === false &&
+      (!Array.isArray(verifiedDestinations) || verifiedDestinations.length === 0)
+  );
+  const isNoWritePreflight =
+    executionMode === BENCH_V2_EXECUTION_MODES.NO_WRITE_PREFLIGHT;
+
+  const verifiedSet = new Set(
+    Array.isArray(verifiedDestinations) ? verifiedDestinations : []
+  );
+  const unchangedSet = new Set(
+    Array.isArray(unchangedDestinations) ? unchangedDestinations : []
+  );
+  const skippedSet = new Set(Array.isArray(skippedKeys) ? skippedKeys : []);
+  const unsupportedSet = new Set(
+    Array.isArray(unsupportedKeys) ? unsupportedKeys : []
+  );
+  const safeBlocked = isPlainRecordObject(blockedFields) ? blockedFields : {};
+  const safeUnresolved = isPlainRecordObject(unresolvedChanges)
+    ? unresolvedChanges
+    : {};
+  const safeConflicts = isPlainRecordObject(conflicts) ? conflicts : {};
+
+  const explicitUnconfirmedList = Array.isArray(unconfirmedDestinations)
+    ? unconfirmedDestinations
+    : [];
+  const computedUnconfirmed = new Set(explicitUnconfirmedList);
+
+  const allTrackedDestSet = new Set([
+    ...(Array.isArray(submittedDestinations) ? submittedDestinations : []),
+    ...Object.keys(isPlainRecordObject(submittedValuesByDestination) ? submittedValuesByDestination : {}),
+    ...verifiedSet,
+    ...unchangedSet,
+    ...skippedSet,
+    ...unsupportedSet,
+    ...Object.keys(safeBlocked),
+    ...Object.keys(safeUnresolved),
+    ...Object.keys(safeConflicts),
+    ...computedUnconfirmed
+  ]);
+
+  if (
+    !isFenceRejected &&
+    !isPreconditionRejectedBeforeWrite &&
+    !isNoWritePreflight &&
+    networkOrResponseMissing
+  ) {
+    for (const dKey of allTrackedDestSet) {
+      if (!verifiedSet.has(dKey) && !Object.prototype.hasOwnProperty.call(safeBlocked, dKey)) {
+        computedUnconfirmed.add(dKey);
+      }
+    }
+  }
+
+  const bypassSet = new Set([
+    ...(Array.isArray(categoryBypassDestinations) ? categoryBypassDestinations : []),
+    ...(Array.isArray(preconditionEvaluation?.categoryBypassDestinations)
+      ? preconditionEvaluation.categoryBypassDestinations
+      : [])
+  ]);
+
+  const fieldReceipts = [];
+  let savedCount = 0;
+  let unchangedCount = 0;
+  let blockedOrFailedCount = 0;
+  let unconfirmedCount = 0;
+  let preflightValidCount = 0;
+
+  for (const rawKey of allTrackedDestSet) {
+    const destKey = canonicalizeSubmittedRepairKey(rawKey);
+    const beforePreview = formatBoundedReceiptValuePreview(
+      beforeValuesByDestination?.[destKey] ?? beforeValuesByDestination?.[rawKey]
+    );
+    const proposedPreview = formatBoundedReceiptValuePreview(
+      submittedValuesByDestination?.[destKey] ?? submittedValuesByDestination?.[rawKey]
+    );
+    const afterRaw =
+      afterValuesByDestination?.[destKey] ?? afterValuesByDestination?.[rawKey];
+
+    let disposition = "unconfirmed";
+    let detail = null;
+
+    if (isFenceRejected) {
+      disposition = "fence_rejected_no_write";
+      detail = fenceEvaluation.reason || "Rejected by Clone Test Fence; not written.";
+      blockedOrFailedCount += 1;
+    } else if (
+      Object.prototype.hasOwnProperty.call(safeBlocked, rawKey) ||
+      Object.prototype.hasOwnProperty.call(safeBlocked, destKey)
+    ) {
+      disposition = "blocked";
+      detail = String(safeBlocked[destKey] ?? safeBlocked[rawKey]);
+      blockedOrFailedCount += 1;
+    } else if (unsupportedSet.has(rawKey) || unsupportedSet.has(destKey)) {
+      disposition = "failed";
+      detail = "Unsupported destination.";
+      blockedOrFailedCount += 1;
+    } else if (isNoWritePreflight) {
+      disposition = "preflight_valid_no_write";
+      detail = "Validated in no-write preflight; zero store mutations executed.";
+      preflightValidCount += 1;
+    } else if (verifiedSet.has(rawKey) || verifiedSet.has(destKey)) {
+      disposition = "saved";
+      detail = "Saved and verified on Shopify readback.";
+      savedCount += 1;
+    } else if (unchangedSet.has(rawKey) || unchangedSet.has(destKey)) {
+      disposition = "unchanged";
+      detail = "Already matched saved Shopify value; no write needed.";
+      unchangedCount += 1;
+    } else if (
+      computedUnconfirmed.has(rawKey) ||
+      computedUnconfirmed.has(destKey) ||
+      networkOrResponseMissing
+    ) {
+      disposition = "unconfirmed";
+      detail =
+        "Write completion or post-write readback could not be confirmed; reload baseline to verify.";
+      unconfirmedCount += 1;
+    } else if (
+      Object.prototype.hasOwnProperty.call(safeConflicts, rawKey) ||
+      Object.prototype.hasOwnProperty.call(safeConflicts, destKey) ||
+      Object.prototype.hasOwnProperty.call(safeUnresolved, rawKey) ||
+      Object.prototype.hasOwnProperty.call(safeUnresolved, destKey)
+    ) {
+      const unresEntry =
+        safeUnresolved[destKey] ??
+        safeUnresolved[rawKey] ??
+        safeConflicts[destKey] ??
+        safeConflicts[rawKey];
+      const unresReason =
+        unresEntry && typeof unresEntry === "object" && typeof unresEntry.reason === "string"
+          ? unresEntry.reason
+          : JSON.stringify(unresEntry);
+      if (/unverified|missing from read-back|unknown|transport error/i.test(unresReason)) {
+        disposition = "unconfirmed";
+        detail = unresReason;
+        unconfirmedCount += 1;
+      } else {
+        disposition = "failed";
+        detail = unresReason;
+        blockedOrFailedCount += 1;
+      }
+    } else if (skippedSet.has(rawKey) || skippedSet.has(destKey)) {
+      disposition = "failed";
+      detail = "Skipped without writing.";
+      blockedOrFailedCount += 1;
+    } else {
+      disposition = "unconfirmed";
+      detail = "Outcome not confirmed in response.";
+      unconfirmedCount += 1;
+    }
+
+    const afterPreview =
+      disposition === "saved" || disposition === "unchanged"
+        ? formatBoundedReceiptValuePreview(
+            afterRaw !== undefined
+              ? afterRaw
+              : submittedValuesByDestination?.[destKey] ??
+                  submittedValuesByDestination?.[rawKey]
+          )
+        : disposition === "unconfirmed"
+          ? Object.freeze({ presence: "unconfirmed", preview: null, length: null })
+          : beforePreview;
+
+    fieldReceipts.push(
+      Object.freeze({
+        destinationKey: destKey,
+        disposition,
+        before: beforePreview,
+        proposed: proposedPreview,
+        after: afterPreview,
+        categoryBypassActive: bypassSet.has(destKey),
+        isCloneFixtureRemnant:
+          productId === BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID &&
+          isCloneFixtureRemnantDestination(destKey),
+        detail
+      })
+    );
+  }
+
+  let outcomeClass = BENCH_V2_OUTCOME_CLASSES.FAILED;
+  let primaryBucket = "failed";
+
+  if (isFenceRejected) {
+    outcomeClass = BENCH_V2_OUTCOME_CLASSES.FENCE_REJECTED_NO_WRITE;
+    primaryBucket = "no_write";
+  } else if (isPreconditionRejectedBeforeWrite) {
+    outcomeClass = BENCH_V2_OUTCOME_CLASSES.PRECONDITION_BLOCKED_NO_WRITE;
+    primaryBucket = "no_write";
+  } else if (isNoWritePreflight) {
+    if (blockedOrFailedCount > 0) {
+      outcomeClass = BENCH_V2_OUTCOME_CLASSES.FAILED;
+      primaryBucket = "no_write";
+    } else {
+      outcomeClass = BENCH_V2_OUTCOME_CLASSES.NO_WRITE_PREFLIGHT_PASSED;
+      primaryBucket = "no_write";
+    }
+  } else if (savedCount > 0 && blockedOrFailedCount === 0 && unconfirmedCount === 0 && readBackVerified === true) {
+    outcomeClass = BENCH_V2_OUTCOME_CLASSES.SAVED;
+    primaryBucket = "saved";
+  } else if (savedCount === 0 && unchangedCount > 0 && blockedOrFailedCount === 0 && unconfirmedCount === 0) {
+    outcomeClass = BENCH_V2_OUTCOME_CLASSES.NO_CHANGES_REQUIRED;
+    primaryBucket = "no_write";
+  } else if (savedCount > 0 && (blockedOrFailedCount > 0 || unconfirmedCount > 0 || !readBackVerified)) {
+    outcomeClass = BENCH_V2_OUTCOME_CLASSES.PARTIAL;
+    primaryBucket = "partial";
+  } else if (unconfirmedCount > 0 || networkOrResponseMissing) {
+    outcomeClass = BENCH_V2_OUTCOME_CLASSES.UNCONFIRMED;
+    primaryBucket = "unconfirmed";
+  } else {
+    outcomeClass = BENCH_V2_OUTCOME_CLASSES.FAILED;
+    primaryBucket = "failed";
+  }
+
+  const cancellationStage =
+    primaryBucket === "no_write"
+      ? "pre_submit"
+      : primaryBucket === "unconfirmed"
+        ? "request_in_flight"
+        : "post_save_completed";
+
+  return Object.freeze({
+    schemaVersion: 1,
+    completedAt: ts,
+    productId: typeof productId === "string" ? productId : null,
+    variantTargetId: typeof variantTargetId === "string" ? variantTargetId : null,
+    isTestContextActive: Boolean(isTestContextActive),
+    executionMode,
+    outcomeClass,
+    primaryBucket,
+    readBackVerified: Boolean(readBackVerified && unconfirmedCount === 0 && !isNoWritePreflight),
+    counts: Object.freeze({
+      totalTracked: fieldReceipts.length,
+      saved: savedCount,
+      unchanged: unchangedCount,
+      blockedOrFailed: blockedOrFailedCount,
+      unconfirmed: unconfirmedCount,
+      preflightValidatedNoWrite: preflightValidCount
+    }),
+    categoryBypassDisclosure:
+      bypassSet.size > 0
+        ? Object.freeze({
+            active: true,
+            destinations: Object.freeze(Array.from(bypassSet)),
+            note: `Test-fixture category-mismatch bypass was active on ${BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID}; this does not prove category eligibility on live catalog stones.`
+          })
+        : Object.freeze({
+            active: false,
+            destinations: Object.freeze([]),
+            note: null
+          }),
+    cancellationBounds: describeRepairCancellationBounds(cancellationStage),
+    fieldReceipts: Object.freeze(fieldReceipts)
+  });
+}
+
+/**
+ * Pure dirty-draft-preserving working-state reconciler for external baseline reloads.
+ * - NEVER deletes or overwrites non-empty dirty drafts in `proposedMapForProduct`.
+ * - Re-validates existing `approvalsMapForProduct` and `keepOriginalMapForProduct`
+ *   entries against `nextBaselineSnapshot` so only stale approvals/decisions whose
+ *   underlying Shopify field signature drifted are retired for re-review.
+ */
+export function reconcileWorkingStateAcrossBaselineRefresh({
+  productId,
+  previousBaselineSnapshot = null,
+  nextBaselineSnapshot,
+  proposedMapForProduct = {},
+  approvalsMapForProduct = {},
+  keepOriginalMapForProduct = {}
+} = {}) {
+  const safeProposed = isPlainRecordObject(proposedMapForProduct)
+    ? { ...proposedMapForProduct }
+    : {};
+  const safeApprovals = isPlainRecordObject(approvalsMapForProduct)
+    ? approvalsMapForProduct
+    : {};
+  const safeKeepOrig = isPlainRecordObject(keepOriginalMapForProduct)
+    ? keepOriginalMapForProduct
+    : {};
+
+  if (!isExactProductGid(productId) || !isPlainRecordObject(nextBaselineSnapshot)) {
+    return Object.freeze({
+      preservedProposedMap: safeProposed,
+      nextApprovalsMap: { ...safeApprovals },
+      nextKeepOriginalMap: { ...safeKeepOrig },
+      invalidatedApprovalDestinations: Object.freeze([]),
+      invalidatedKeepOriginalDestinations: Object.freeze([]),
+      externallyChangedDestinations: Object.freeze([]),
+      draftsNowMatchingSavedDestinations: Object.freeze([])
+    });
+  }
+
+  const externallyChangedDestinations = [];
+  if (isPlainRecordObject(previousBaselineSnapshot)) {
+    for (let i = 0; i < BENCH_V2_FIELD_CONTRACTS.length; i += 1) {
+      const destKey = BENCH_V2_FIELD_CONTRACTS[i].destinationKey;
+      const prevObs = buildBaselineObservation(previousBaselineSnapshot, destKey);
+      const nextObs = buildBaselineObservation(nextBaselineSnapshot, destKey);
+      if (prevObs.signature !== nextObs.signature) {
+        externallyChangedDestinations.push(destKey);
+      }
+    }
+  }
+
+  const nextKeepOriginalMap = {};
+  const invalidatedKeepOriginalDestinations = [];
+  for (const [destKey, keepRec] of Object.entries(safeKeepOrig)) {
+    const currentPropVal = getProposalValueString(safeProposed[destKey]);
+    if (
+      isKeepOriginalRecordValid({
+        keepOriginalRecord: keepRec,
+        productId,
+        destinationKey: destKey,
+        currentProposedValue: currentPropVal,
+        baselineSnapshot: nextBaselineSnapshot
+      })
+    ) {
+      nextKeepOriginalMap[destKey] = keepRec;
+    } else {
+      invalidatedKeepOriginalDestinations.push(destKey);
+    }
+  }
+
+  const nextApprovalsMap = {};
+  const invalidatedApprovalDestinations = [];
+  for (const [destKey, approvalRec] of Object.entries(safeApprovals)) {
+    const rawPropEntry = safeProposed[destKey];
+    const currentPropVal = getProposalValueString(rawPropEntry);
+    const allowExplicitReplacement = hasExplicitReferenceReplacementFlag(
+      rawPropEntry,
+      destKey,
+      currentPropVal
+    );
+    if (
+      isExactValueApprovalValid({
+        approvalRecord: approvalRec,
+        productId,
+        destinationKey: destKey,
+        currentProposedValue: currentPropVal,
+        baselineSnapshot: nextBaselineSnapshot,
+        allowExplicitReferenceListReplacement: allowExplicitReplacement,
+        rawProposalEntry: rawPropEntry,
+        proposedMapForProduct: safeProposed,
+        keepOriginalMapForProduct: nextKeepOriginalMap
+      })
+    ) {
+      nextApprovalsMap[destKey] = approvalRec;
+    } else {
+      invalidatedApprovalDestinations.push(destKey);
+    }
+  }
+
+  const draftsNowMatchingSavedDestinations = [];
+  for (const [destKey, rawPropEntry] of Object.entries(safeProposed)) {
+    const propVal = getProposalValueString(rawPropEntry);
+    if (isBlankOrWhitespaceOnly(propVal)) continue;
+    const nextObs = buildBaselineObservation(nextBaselineSnapshot, destKey);
+    if (
+      nextObs.evidenceAvailable &&
+      nextObs.presence === "present" &&
+      typeof nextObs.rawValue === "string" &&
+      nextObs.rawValue === propVal
+    ) {
+      draftsNowMatchingSavedDestinations.push(destKey);
+    }
+  }
+
+  return Object.freeze({
+    preservedProposedMap: safeProposed,
+    nextApprovalsMap,
+    nextKeepOriginalMap,
+    invalidatedApprovalDestinations: Object.freeze(
+      invalidatedApprovalDestinations
+    ),
+    invalidatedKeepOriginalDestinations: Object.freeze(
+      invalidatedKeepOriginalDestinations
+    ),
+    externallyChangedDestinations: Object.freeze(externallyChangedDestinations),
+    draftsNowMatchingSavedDestinations: Object.freeze(
+      draftsNowMatchingSavedDestinations
+    )
+  });
+}

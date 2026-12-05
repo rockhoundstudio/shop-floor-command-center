@@ -4,11 +4,19 @@
 //
 // Shared server-only read module for single-product baseline snapshots,
 // category constraint eligibility, live PRODUCT / PRODUCTVARIANT metafield
-// definition enumeration, owner metafield pagination, and single-variant
-// metafield reads. Zero GraphQL mutations, zero AI calls, zero DB writes.
+// definition enumeration, owner metafield pagination, single-variant
+// metafield reads, deterministic baselineRevisionToken computation, and
+// lightweight read-only product freshness probing.
+// Zero GraphQL mutations, zero AI calls, zero DB writes, zero telemetry writes.
 // ==========================================================================
 
-import { isExactProductGid, isExactProductVariantGid } from "./bench-v2.contract.jsx";
+import { createHash } from "node:crypto";
+import {
+  isExactProductGid,
+  isExactProductVariantGid,
+  BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID,
+  BENCH_V2_CLONE_FIXTURE_REMNANT_LIST
+} from "./bench-v2.contract.jsx";
 
 const MAX_METAFIELD_PAGES = 10;
 const MAX_VARIANT_PAGES = 10;
@@ -21,7 +29,7 @@ const MAX_CONSTRAINT_CONTINUATION_BUDGET_MS = 8000;
 const EXACT_METAFIELD_DEFINITION_GID_REGEX = /^gid:\/\/shopify\/MetafieldDefinition\/\d+$/;
 
 export const BENCH_V2_CATEGORY_BYPASS_TEST_PRODUCT_GID =
-  "gid://shopify/Product/15455045550331";
+  BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID;
 
 export function isCategoryMismatchTestBypassProduct(productId) {
   return (
@@ -55,8 +63,8 @@ export function doesCategoryMatchConstraintValue(productCategoryId, constraintVa
 }
 
 /**
-- Evaluates category constraint eligibility for a destination using live
-- PRODUCT metafield definition constraints and the product's taxonomy category.
+ * Evaluates category constraint eligibility for a destination using live
+ * PRODUCT metafield definition constraints and the product's taxonomy category.
  */
 export function evaluateStandardizedCategoryEligibility({
   productId = null,
@@ -351,29 +359,29 @@ export function evaluateStandardizedCategoryEligibility({
 }
 
 /**
-- Continues category-constraint pagination from a valid, authoritative clean page-cap
-- cursor for a single PRODUCT MetafieldDefinition and product category context.
+ * Continues category-constraint pagination from a valid, authoritative clean page-cap
+ * cursor for a single PRODUCT MetafieldDefinition and product category context.
  *
-- - Executes ONLY when `defsReadComplete === true`, `productCategoryReadComplete === true`,
--   `productCategory?.id` is a valid non-empty category ID, `liveDef?.id` is an exact
--   MetafieldDefinition GID, `liveDef.constraints` stopped cleanly at `stopReason === "max_pages_reached"`
--   with a non-empty `endCursor` and zero errors, and initial `evaluateStandardizedCategoryEligibility`
--   returned `status === "incomplete_constraints"`.
-- - Bounded to `maxAdditionalPages` (default 20) and `maxBudgetMs` (default 8000ms) with
--   per-request timeout enforcement against remaining time budget.
-- - Preserves the distinction between:
--   1. Positive exact/ancestor category match found early while `hasNextPage === true`
--      (`liveDef.constraints.isComplete = false`, `stopReason: "matched_product_category_early"`),
--      which proves category eligibility for `productCategory.id` without claiming full
--      constraint-list exhaustion or Metaobject entry completeness.
--   2. Full constraint-list exhaustion (`hasNextPage === false`), which sets
--      `liveDef.constraints.isComplete = true` and `liveDef.constraints.continuation = null`
--      (whether a category match was found on the final page or not).
--   3. Still unresolved after bounded pages or time budget (`hasNextPage === true`), which
--      retains `liveDef.constraints.isComplete = false` with truthful `stopReason`
--      (`"max_pages_reached"` or `"time_budget_reached"`) and updated `endCursor`/`pagesFetched`.
--   4. Transport, timeout, GraphQL, or cursor-integrity errors, which record `liveDef.constraints.error`
--      and fail closed.
+ * - Executes ONLY when `defsReadComplete === true`, `productCategoryReadComplete === true`,
+ *   `productCategory?.id` is a valid non-empty category ID, `liveDef?.id` is an exact
+ *   MetafieldDefinition GID, `liveDef.constraints` stopped cleanly at `stopReason === "max_pages_reached"`
+ *   with a non-empty `endCursor` and zero errors, and initial `evaluateStandardizedCategoryEligibility`
+ *   returned `status === "incomplete_constraints"`.
+ * - Bounded to `maxAdditionalPages` (default 20) and `maxBudgetMs` (default 8000ms) with
+ *   per-request timeout enforcement against remaining time budget.
+ * - Preserves the distinction between:
+ *   1. Positive exact/ancestor category match found early while `hasNextPage === true`
+ *      (`liveDef.constraints.isComplete = false`, `stopReason: "matched_product_category_early"`),
+ *      which proves category eligibility for `productCategory.id` without claiming full
+ *      constraint-list exhaustion or Metaobject entry completeness.
+ *   2. Full constraint-list exhaustion (`hasNextPage === false`), which sets
+ *      `liveDef.constraints.isComplete = true` and `liveDef.constraints.continuation = null`
+ *      (whether a category match was found on the final page or not).
+ *   3. Still unresolved after bounded pages or time budget (`hasNextPage === true`), which
+ *      retains `liveDef.constraints.isComplete = false` with truthful `stopReason`
+ *      (`"max_pages_reached"` or `"time_budget_reached"`) and updated `endCursor`/`pagesFetched`.
+ *   4. Transport, timeout, GraphQL, or cursor-integrity errors, which record `liveDef.constraints.error`
+ *      and fail closed.
  */
 export async function continueProductDefinitionCategoryConstraintMatch({
   admin,
@@ -749,9 +757,9 @@ export async function continueProductDefinitionCategoryConstraintMatch({
 }
 
 /**
-- Shared read-only helper that enumerates live metafieldDefinitions for a specified
-- ownerType ("PRODUCT" or "PRODUCTVARIANT") and paginates their constraint values
-- with cursor/loop/budget guards.
+ * Shared read-only helper that enumerates live metafieldDefinitions for a specified
+ * ownerType ("PRODUCT" or "PRODUCTVARIANT") and paginates their constraint values
+ * with cursor/loop/budget guards.
  */
 export async function readMetafieldDefinitionsByOwnerTypeWithConstraints(admin, ownerType = "PRODUCT") {
   const normalizedOwnerType =
@@ -1174,8 +1182,8 @@ export async function readVariantMetafieldDefinitionsWithConstraints(admin) {
 }
 
 /**
-- Paginates remaining connection edges on a single owner GID with strict
-- cursor-loop and page-budget guards.
+ * Paginates remaining connection edges on a single owner GID with strict
+ * cursor-loop and page-budget guards.
  */
 export async function paginateProductConnection({
   admin,
@@ -1328,8 +1336,8 @@ export async function paginateProductConnection({
 }
 
 /**
-- Exact caller-signature adapter for app/routes/app.meta-injector-api.jsx
-- (`ownerGid` -> `productGid`, `connectionLabel` -> `connectionName`).
+ * Exact caller-signature adapter for app/routes/app.meta-injector-api.jsx
+ * (`ownerGid` -> `productGid`, `connectionLabel` -> `connectionName`).
  */
 export async function paginateOwnerMetafieldsConnection({
   admin,
@@ -1354,12 +1362,12 @@ export async function paginateOwnerMetafieldsConnection({
 }
 
 /**
-- Fetches and paginates metafields for a single verified ProductVariant GID
-- bound to expectedProductId.
-- - Never nests 250 metafields under 250 variants.
-- - Verifies that the returned ProductVariant node matches variantId and
--   belongs to expectedProductId.
-- - Preserves raw values, types, and IDs verbatim.
+ * Fetches and paginates metafields for a single verified ProductVariant GID
+ * bound to expectedProductId.
+ * - Never nests 250 metafields under 250 variants.
+ * - Verifies that the returned ProductVariant node matches variantId and
+ *   belongs to expectedProductId.
+ * - Preserves raw values, types, and IDs verbatim.
  */
 export async function readSingleVariantMetafields(admin, expectedProductId, variantId) {
   if (!admin || typeof admin.graphql !== "function") {
@@ -1500,127 +1508,395 @@ export async function readSingleVariantMetafields(admin, expectedProductId, vari
   };
 }
 
-/**
-- Reads the complete single-product baseline and live PRODUCT + PRODUCTVARIANT
-- metafield definitions required by app/utils/bench-v2.contract.jsx.
- */
-export async function loadSingleProductBaselineSnapshot(admin, productId) {
-  if (!admin || typeof admin.graphql !== "function") {
-    return {
-      success: false,
-      error: "Authenticated Shopify admin GraphQL client is required.",
-      baselineSnapshot: null
-    };
-  }
-
-  if (!isExactProductGid(productId)) {
-    return {
-      success: false,
-      error: `Invalid productId "${String(productId ?? "")}": exact Shopify Product GID (gid://shopify/Product/<id>) is required.`,
-      baselineSnapshot: null
-    };
-  }
-
-  let initialProductJson;
-  try {
-    const productRes = await admin.graphql(
-      `
-      query getSingleProductBaseline($id: ID!) {
-        product(id: $id) {
-          id
-          title
-          handle
-          vendor
-          status
-          descriptionHtml
-          seo {
-            title
-            description
-          }
-          category {
+const SINGLE_PRODUCT_BASELINE_GRAPHQL_QUERY = `
+  query getSingleProductBaseline($id: ID!) {
+    product(id: $id) {
+      id
+      title
+      handle
+      vendor
+      status
+      templateSuffix
+      updatedAt
+      totalInventory
+      tracksInventory
+      descriptionHtml
+      seo {
+        title
+        description
+      }
+      category {
+        id
+        fullName
+      }
+      metafields(first: 250) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        edges {
+          node {
             id
-            fullName
+            namespace
+            key
+            value
+            type
           }
-          metafields(first: 250) {
-            pageInfo {
-              hasNextPage
-              endCursor
-            }
-            edges {
-              node {
-                id
-                namespace
-                key
-                value
-                type
-              }
-            }
-          }
-          variants(first: 250) {
-            pageInfo {
-              hasNextPage
-              endCursor
-            }
-            edges {
-              node {
-                id
-                title
-                price
-                sku
-                barcode
-                inventoryItem {
-                  measurement {
-                    weight {
-                      value
-                      unit
-                    }
-                  }
-                }
-              }
-            }
-          }
-          media(first: 250) {
-            pageInfo {
-              hasNextPage
-              endCursor
-            }
-            edges {
-              node {
-                ... on MediaImage {
-                  id
-                  alt
-                  preview {
-                    image {
-                      url
-                    }
-                  }
+        }
+      }
+      variants(first: 250) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        edges {
+          node {
+            id
+            title
+            price
+            sku
+            barcode
+            availableForSale
+            inventoryQuantity
+            inventoryItem {
+              measurement {
+                weight {
+                  value
+                  unit
                 }
               }
             }
           }
         }
       }
-    `,
-      { variables: { id: productId } }
-    );
+      media(first: 250) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        edges {
+          node {
+            ... on MediaImage {
+              id
+              alt
+              mediaContentType
+              image {
+                url
+                width
+                height
+              }
+              preview {
+                image {
+                  url
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+`;
+
+function buildNormalizedMediaItems(uniqueMediaEdges) {
+  if (!Array.isArray(uniqueMediaEdges)) return [];
+  return uniqueMediaEdges.map((edge, idx) => {
+    const node = edge?.node || {};
+    const directImageUrl =
+      typeof node.image?.url === "string" && node.image.url.trim() !== ""
+        ? node.image.url.trim()
+        : null;
+    const previewImageUrl =
+      typeof node.preview?.image?.url === "string" && node.preview.image.url.trim() !== ""
+        ? node.preview.image.url.trim()
+        : null;
+    const width =
+      typeof node.image?.width === "number" && Number.isFinite(node.image.width)
+        ? node.image.width
+        : null;
+    const height =
+      typeof node.image?.height === "number" && Number.isFinite(node.image.height)
+        ? node.image.height
+        : null;
+    return {
+      index: idx,
+      id: typeof node.id === "string" ? node.id : null,
+      mediaContentType:
+        typeof node.mediaContentType === "string" && node.mediaContentType.trim() !== ""
+          ? node.mediaContentType.trim()
+          : null,
+      alt: typeof node.alt === "string" ? node.alt : null,
+      url: directImageUrl || previewImageUrl || null,
+      imageUrl: directImageUrl,
+      previewUrl: previewImageUrl,
+      width,
+      height,
+      dimensionsReadComplete: width !== null && height !== null
+    };
+  });
+}
+
+function buildNormalizedVariantsSummary(uniqueVariantEdges) {
+  if (!Array.isArray(uniqueVariantEdges)) return [];
+  return uniqueVariantEdges.map((edge, idx) => {
+    const node = edge?.node || {};
+    const weightObj = node.inventoryItem?.measurement?.weight || null;
+    const shippingWeight =
+      weightObj &&
+      typeof weightObj.value === "number" &&
+      typeof weightObj.unit === "string"
+        ? { value: weightObj.value, unit: weightObj.unit }
+        : null;
+    return {
+      index: idx,
+      id: typeof node.id === "string" ? node.id : null,
+      title: typeof node.title === "string" ? node.title : null,
+      price: typeof node.price === "string" ? node.price : null,
+      sku:
+        typeof node.sku === "string" || node.sku === null
+          ? node.sku
+          : null,
+      barcode:
+        typeof node.barcode === "string" || node.barcode === null
+          ? node.barcode
+          : null,
+      availableForSale:
+        typeof node.availableForSale === "boolean"
+          ? node.availableForSale
+          : null,
+      inventoryQuantity:
+        typeof node.inventoryQuantity === "number" &&
+        Number.isFinite(node.inventoryQuantity)
+          ? node.inventoryQuantity
+          : null,
+      shippingWeight
+    };
+  });
+}
+
+/**
+ * Computes a deterministic `brev_<sha256>` baseline revision token over the
+ * complete product, variant, media, product-metafield, and single-variant-metafield
+ * state. Returns `null` fail-closed whenever any required read is incomplete so
+ * partial reads are never mistaken for unchanged complete baselines.
+ *
+ * Intentionally excludes shop-wide `liveDefinitions` / `liveVariantDefinitions` so
+ * `loadSingleProductBaselineSnapshot` and `readProductBaselineFreshnessProbe`
+ * produce byte-identical revision tokens without enumerating 500 definitions on probes.
+ */
+export function computeBaselineRevisionToken(snapshot) {
+  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) {
+    return null;
+  }
+
+  const productId =
+    typeof snapshot.productId === "string" ? snapshot.productId.trim() : "";
+  if (!isExactProductGid(productId)) {
+    return null;
+  }
+
+  const nt =
+    snapshot.nativeTargets &&
+    typeof snapshot.nativeTargets === "object" &&
+    !Array.isArray(snapshot.nativeTargets)
+      ? snapshot.nativeTargets
+      : null;
+
+  if (!nt || nt.isComplete !== true || Boolean(nt.loadError)) {
+    return null;
+  }
+
+  if (Array.isArray(nt.unverifiedFields) && nt.unverifiedFields.length > 0) {
+    return null;
+  }
+
+  if (
+    snapshot.productCategoryReadComplete !== true ||
+    snapshot.metafieldsReadComplete !== true ||
+    snapshot.variantsReadComplete !== true ||
+    snapshot.mediaReadComplete !== true
+  ) {
+    return null;
+  }
+
+  if (
+    !snapshot.currentMetafields ||
+    typeof snapshot.currentMetafields !== "object" ||
+    Array.isArray(snapshot.currentMetafields)
+  ) {
+    return null;
+  }
+
+  const variantTargetStatus = snapshot.variantTargetStatus || "unknown";
+  if (
+    variantTargetStatus !== "single_variant_verified" &&
+    variantTargetStatus !== "zero_variants" &&
+    variantTargetStatus !== "multiple_variants_ambiguous"
+  ) {
+    return null;
+  }
+
+  if (variantTargetStatus === "single_variant_verified") {
+    if (
+      !isExactProductVariantGid(snapshot.primaryVariantId) ||
+      snapshot.variantMetafieldsReadComplete !== true ||
+      !snapshot.currentVariantMetafields ||
+      typeof snapshot.currentVariantMetafields !== "object" ||
+      Array.isArray(snapshot.currentVariantMetafields)
+    ) {
+      return null;
+    }
+  }
+
+  const sortedProductMfKeys = Object.keys(snapshot.currentMetafields).sort();
+  const canonicalProductMetafields = sortedProductMfKeys.map((k) => [
+    k,
+    snapshot.currentMetafieldTypes?.[k] ?? null,
+    snapshot.currentMetafields[k] ?? null
+  ]);
+
+  const canonicalVariantMetafields =
+    variantTargetStatus === "single_variant_verified" && snapshot.currentVariantMetafields
+      ? Object.keys(snapshot.currentVariantMetafields)
+          .sort()
+          .map((k) => [
+            k,
+            snapshot.currentVariantMetafieldTypes?.[k] ?? null,
+            snapshot.currentVariantMetafields[k] ?? null
+          ])
+      : null;
+
+  const rawVariantEdges = Array.isArray(nt.variants?.edges) ? nt.variants.edges : [];
+  const canonicalVariants = buildNormalizedVariantsSummary(rawVariantEdges)
+    .map((v) => ({
+      id: v.id,
+      title: v.title,
+      price: v.price,
+      sku: v.sku,
+      barcode: v.barcode,
+      availableForSale: v.availableForSale,
+      inventoryQuantity: v.inventoryQuantity,
+      shippingWeight: v.shippingWeight
+    }))
+    .sort((a, b) => String(a.id || "").localeCompare(String(b.id || "")));
+
+  const rawMediaEdges = Array.isArray(nt.media?.edges) ? nt.media.edges : [];
+  const canonicalMediaInOrder = buildNormalizedMediaItems(rawMediaEdges).map((m) => ({
+    index: m.index,
+    id: m.id,
+    mediaContentType: m.mediaContentType,
+    alt: m.alt,
+    imageUrl: m.imageUrl,
+    previewUrl: m.previewUrl,
+    width: m.width,
+    height: m.height
+  }));
+
+  const resolvedUpdatedAt =
+    snapshot.updatedAtReadComplete === true && typeof snapshot.productUpdatedAt === "string"
+      ? snapshot.productUpdatedAt
+      : typeof nt.updatedAt === "string"
+        ? nt.updatedAt
+        : null;
+
+  const resolvedHandle =
+    snapshot.handleReadComplete === true
+      ? snapshot.productHandle ?? null
+      : typeof nt.handle === "string"
+        ? nt.handle
+        : null;
+
+  const resolvedVendor =
+    snapshot.vendorReadComplete === true
+      ? snapshot.productVendor ?? null
+      : nt.vendor !== undefined
+        ? nt.vendor
+        : null;
+
+  const resolvedStatus =
+    snapshot.statusReadComplete === true
+      ? snapshot.productStatus ?? null
+      : typeof nt.status === "string"
+        ? nt.status
+        : null;
+
+  const resolvedTemplateSuffix =
+    snapshot.templateSuffixReadComplete === true
+      ? snapshot.productTemplateSuffix ?? null
+      : nt.templateSuffix !== undefined
+        ? nt.templateSuffix
+        : null;
+
+  const resolvedTotalInventory =
+    snapshot.totalInventory !== undefined
+      ? snapshot.totalInventory
+      : nt.totalInventory !== undefined
+        ? nt.totalInventory
+        : null;
+
+  const resolvedTracksInventory =
+    snapshot.tracksInventory !== undefined
+      ? snapshot.tracksInventory
+      : nt.tracksInventory !== undefined
+        ? nt.tracksInventory
+        : null;
+
+  const canonicalPayload = {
+    schemaVersion: 1,
+    productId,
+    productUpdatedAt: resolvedUpdatedAt,
+    productTitle: typeof nt.productTitle === "string" ? nt.productTitle : "",
+    productHandle: resolvedHandle,
+    productVendor: resolvedVendor,
+    productStatus: resolvedStatus,
+    productTemplateSuffix: resolvedTemplateSuffix,
+    descriptionHtml: typeof nt.descriptionHtml === "string" ? nt.descriptionHtml : "",
+    seoTitle: nt.seo?.title ?? null,
+    seoDescription: nt.seo?.description ?? null,
+    categoryId: snapshot.productCategory?.id ?? null,
+    categoryFullName: snapshot.productCategory?.fullName ?? null,
+    totalInventory: resolvedTotalInventory,
+    tracksInventory: resolvedTracksInventory,
+    variantTargetStatus,
+    primaryVariantId:
+      variantTargetStatus === "single_variant_verified" ? snapshot.primaryVariantId : null,
+    variants: canonicalVariants,
+    media: canonicalMediaInOrder,
+    productMetafields: canonicalProductMetafields,
+    variantMetafields: canonicalVariantMetafields
+  };
+
+  const digest = createHash("sha256")
+    .update(JSON.stringify(canonicalPayload), "utf8")
+    .digest("hex");
+
+  return `brev_${digest}`;
+}
+
+async function fetchAndPaginateProductOwnedCore(admin, productId) {
+  let initialProductJson;
+  try {
+    const productRes = await admin.graphql(SINGLE_PRODUCT_BASELINE_GRAPHQL_QUERY, {
+      variables: { id: productId }
+    });
     initialProductJson = await productRes.json();
     if (initialProductJson.errors?.length) {
       throw new Error(initialProductJson.errors.map((e) => e.message).join("; "));
     }
   } catch (err) {
     return {
-      success: false,
+      ok: false,
       error: `Failed to query product baseline for ${productId}: ${err.message}`,
-      baselineSnapshot: null
+      product: null
     };
   }
 
   const product = initialProductJson?.data?.product;
   if (!product || product.id !== productId) {
     return {
-      success: false,
+      ok: false,
       error: `Product not found or ID mismatch for ${productId}.`,
-      baselineSnapshot: null
+      product: null
     };
   }
 
@@ -1688,6 +1964,8 @@ export async function loadSingleProductBaselineSnapshot(admin, productId) {
                 price
                 sku
                 barcode
+                availableForSale
+                inventoryQuantity
                 inventoryItem {
                   measurement {
                     weight {
@@ -1723,6 +2001,12 @@ export async function loadSingleProductBaselineSnapshot(admin, productId) {
                 ... on MediaImage {
                   id
                   alt
+                  mediaContentType
+                  image {
+                    url
+                    width
+                    height
+                  }
                   preview {
                     image {
                       url
@@ -1753,6 +2037,9 @@ export async function loadSingleProductBaselineSnapshot(admin, productId) {
         .map((e) => [e.node.id, e])
     ).values()
   );
+
+  const mediaItems = buildNormalizedMediaItems(uniqueMedia);
+  const variantsSummary = buildNormalizedVariantsSummary(uniqueVariants);
 
   const hasProductCategoryField = Object.prototype.hasOwnProperty.call(product, "category");
   const productCategory =
@@ -1785,10 +2072,10 @@ export async function loadSingleProductBaselineSnapshot(admin, productId) {
   const nativeIsComplete =
     unverifiedNativeFields.length === 0 && nativeLoadErrors.length === 0;
 
-  // Read-only product-owned channel inspection fields (handle, vendor, status).
-  // Tracked in a separate read-only unverified list so missing optional inspection
-  // evidence stays UNKNOWN in evaluateProductChannelAndCategoryFlow without
-  // fabricating empty strings or destabilizing nativeIsComplete for core Bench V2 drawers.
+  // Read-only product & variant channel/presentation inspection fields.
+  // Tracked in `unverifiedReadOnlyInspectionFields` so missing optional inspection
+  // fields remain UNKNOWN in channel/theme evaluators without fabricating defaults
+  // or destabilizing `nativeIsComplete` / `buildBaselineObservation` signatures.
   const unverifiedReadOnlyInspectionFields = [];
   const hasNativeHandle =
     Object.prototype.hasOwnProperty.call(product, "handle") &&
@@ -1799,10 +2086,48 @@ export async function loadSingleProductBaselineSnapshot(admin, productId) {
   const hasNativeStatus =
     Object.prototype.hasOwnProperty.call(product, "status") &&
     typeof product.status === "string";
+  const hasNativeTemplateSuffix =
+    Object.prototype.hasOwnProperty.call(product, "templateSuffix") &&
+    (typeof product.templateSuffix === "string" || product.templateSuffix === null);
+  const hasProductUpdatedAt =
+    Object.prototype.hasOwnProperty.call(product, "updatedAt") &&
+    typeof product.updatedAt === "string" &&
+    product.updatedAt.trim() !== "";
+  const hasTotalInventory =
+    Object.prototype.hasOwnProperty.call(product, "totalInventory") &&
+    (typeof product.totalInventory === "number" || product.totalInventory === null);
+  const hasTracksInventory =
+    Object.prototype.hasOwnProperty.call(product, "tracksInventory") &&
+    typeof product.tracksInventory === "boolean";
 
   if (!hasNativeHandle) unverifiedReadOnlyInspectionFields.push("handle");
   if (!hasNativeVendor) unverifiedReadOnlyInspectionFields.push("vendor");
   if (!hasNativeStatus) unverifiedReadOnlyInspectionFields.push("status");
+  if (!hasNativeTemplateSuffix) unverifiedReadOnlyInspectionFields.push("templateSuffix");
+  if (!hasProductUpdatedAt) unverifiedReadOnlyInspectionFields.push("updatedAt");
+  if (!hasTotalInventory) unverifiedReadOnlyInspectionFields.push("totalInventory");
+  if (!hasTracksInventory) unverifiedReadOnlyInspectionFields.push("tracksInventory");
+
+  const normalizedTemplateSuffix =
+    hasNativeTemplateSuffix &&
+    typeof product.templateSuffix === "string" &&
+    product.templateSuffix.trim() !== ""
+      ? product.templateSuffix.trim()
+      : null;
+
+  const resolvedTemplateAssetKey = hasNativeTemplateSuffix
+    ? normalizedTemplateSuffix
+      ? `templates/product.${normalizedTemplateSuffix}.json`
+      : "templates/product.json"
+    : null;
+
+  const productUpdatedAt = hasProductUpdatedAt ? product.updatedAt.trim() : null;
+  const totalInventory =
+    hasTotalInventory && typeof product.totalInventory === "number"
+      ? product.totalInventory
+      : null;
+  const tracksInventory = hasTracksInventory ? product.tracksInventory : null;
+  const productInventoryReadComplete = hasTotalInventory && hasTracksInventory;
 
   const variantCount = variantsPaginated.isComplete ? uniqueVariants.length : null;
   const candidateSingleVariantId =
@@ -1843,9 +2168,47 @@ export async function loadSingleProductBaselineSnapshot(admin, productId) {
       Object.prototype.hasOwnProperty.call(primaryVariantNode, "barcode") &&
       (typeof primaryVariantNode.barcode === "string" || primaryVariantNode.barcode === null)
   );
+  const hasPrimaryVariantAvailableForSale = Boolean(
+    primaryVariantNode &&
+      Object.prototype.hasOwnProperty.call(primaryVariantNode, "availableForSale") &&
+      typeof primaryVariantNode.availableForSale === "boolean"
+  );
+  const hasPrimaryVariantInventoryQuantity = Boolean(
+    primaryVariantNode &&
+      Object.prototype.hasOwnProperty.call(primaryVariantNode, "inventoryQuantity") &&
+      (typeof primaryVariantNode.inventoryQuantity === "number" ||
+        primaryVariantNode.inventoryQuantity === null)
+  );
 
   if (!hasPrimaryVariantSku) unverifiedReadOnlyInspectionFields.push("sku");
   if (!hasPrimaryVariantBarcode) unverifiedReadOnlyInspectionFields.push("barcode");
+  if (!hasPrimaryVariantAvailableForSale) {
+    unverifiedReadOnlyInspectionFields.push("availableForSale");
+  }
+  if (!hasPrimaryVariantInventoryQuantity) {
+    unverifiedReadOnlyInspectionFields.push("inventoryQuantity");
+  }
+
+  const primaryVariantAvailableForSale = hasPrimaryVariantAvailableForSale
+    ? primaryVariantNode.availableForSale
+    : null;
+  const primaryVariantInventoryQuantity =
+    hasPrimaryVariantInventoryQuantity &&
+    typeof primaryVariantNode.inventoryQuantity === "number"
+      ? primaryVariantNode.inventoryQuantity
+      : null;
+
+  const allVariantsAvailabilityReadComplete =
+    variantsPaginated.isComplete &&
+    uniqueVariants.every(
+      (e) =>
+        e?.node &&
+        Object.prototype.hasOwnProperty.call(e.node, "availableForSale") &&
+        typeof e.node.availableForSale === "boolean"
+    );
+  const anyVariantAvailableForSale = allVariantsAvailabilityReadComplete
+    ? uniqueVariants.some((e) => e.node.availableForSale === true)
+    : null;
 
   const primaryVariantWeightObj =
     primaryVariantNode?.inventoryItem?.measurement?.weight || null;
@@ -1865,6 +2228,15 @@ export async function loadSingleProductBaselineSnapshot(admin, productId) {
     ...(hasNativeHandle ? { handle: product.handle } : {}),
     ...(hasNativeVendor ? { vendor: product.vendor } : {}),
     ...(hasNativeStatus ? { status: product.status } : {}),
+    ...(hasNativeTemplateSuffix
+      ? {
+          templateSuffix: normalizedTemplateSuffix,
+          resolvedTemplateAssetKey
+        }
+      : {}),
+    ...(hasProductUpdatedAt ? { updatedAt: productUpdatedAt } : {}),
+    ...(hasTotalInventory ? { totalInventory } : {}),
+    ...(hasTracksInventory ? { tracksInventory } : {}),
     descriptionHtml: hasNativeDescriptionHtml ? product.descriptionHtml : undefined,
     seo: hasNativeSeo
       ? {
@@ -1875,6 +2247,12 @@ export async function loadSingleProductBaselineSnapshot(admin, productId) {
     price: primaryVariantPrice,
     ...(hasPrimaryVariantSku ? { sku: primaryVariantNode.sku } : {}),
     ...(hasPrimaryVariantBarcode ? { barcode: primaryVariantNode.barcode } : {}),
+    ...(hasPrimaryVariantAvailableForSale
+      ? { availableForSale: primaryVariantAvailableForSale }
+      : {}),
+    ...(hasPrimaryVariantInventoryQuantity
+      ? { inventoryQuantity: primaryVariantInventoryQuantity }
+      : {}),
     shippingWeight: primaryVariantShippingWeight,
     category: productCategory,
     isComplete: nativeIsComplete,
@@ -1890,6 +2268,174 @@ export async function loadSingleProductBaselineSnapshot(admin, productId) {
       pageInfo: mediaPaginated.pageInfo
     }
   };
+
+  return {
+    ok: true,
+    error: null,
+    product,
+    mfPaginated,
+    currentMetafields,
+    currentMetafieldTypes,
+    currentMetafieldIds,
+    variantsPaginated,
+    mediaPaginated,
+    uniqueVariants,
+    uniqueMedia,
+    mediaItems,
+    variantsSummary,
+    productCategory,
+    productCategoryReadComplete,
+    hasNativeTitle,
+    hasNativeHandle,
+    hasNativeVendor,
+    hasNativeStatus,
+    hasNativeTemplateSuffix,
+    normalizedTemplateSuffix,
+    resolvedTemplateAssetKey,
+    hasProductUpdatedAt,
+    productUpdatedAt,
+    totalInventory,
+    tracksInventory,
+    productInventoryReadComplete,
+    nativeLoadErrors,
+    nativeIsComplete,
+    variantCount,
+    hasVerifiedSingleVariant,
+    variantTargetStatus,
+    primaryVariantId,
+    primaryVariantNode,
+    hasPrimaryVariantSku,
+    hasPrimaryVariantBarcode,
+    hasPrimaryVariantAvailableForSale,
+    hasPrimaryVariantInventoryQuantity,
+    primaryVariantAvailableForSale,
+    primaryVariantInventoryQuantity,
+    allVariantsAvailabilityReadComplete,
+    anyVariantAvailableForSale,
+    nativeTargets
+  };
+}
+
+function buildExplicitCloneCategoryBypassMetadata(
+  productId,
+  categoryEligibilityByDestination,
+  currentMetafields
+) {
+  const isBypassProduct = isCategoryMismatchTestBypassProduct(productId);
+  const safeEligMap =
+    categoryEligibilityByDestination &&
+    typeof categoryEligibilityByDestination === "object"
+      ? categoryEligibilityByDestination
+      : {};
+  const safeMetafields =
+    currentMetafields && typeof currentMetafields === "object"
+      ? currentMetafields
+      : {};
+
+  const activeBypassDestinations = Object.keys(safeEligMap)
+    .filter(
+      (destKey) =>
+        safeEligMap[destKey]?.categoryMismatchTestBypass === true ||
+        safeEligMap[destKey]?.status === "category_mismatch_test_bypass"
+    )
+    .sort();
+
+  const presentFixtureRemnantDestinations = isBypassProduct
+    ? BENCH_V2_CLONE_FIXTURE_REMNANT_LIST.filter((destKey) => {
+        const rawVal = safeMetafields[destKey];
+        if (rawVal === undefined || rawVal === null) return false;
+        const trimmed = String(rawVal).trim();
+        return trimmed !== "" && trimmed !== "[]";
+      })
+    : [];
+
+  return {
+    isBypassProduct,
+    bypassTestProductGid: BENCH_V2_CATEGORY_BYPASS_TEST_PRODUCT_GID,
+    activeBypassCount: activeBypassDestinations.length,
+    activeBypassDestinations,
+    apiWritePermissionVerified: false,
+    presentFixtureRemnantDestinations,
+    note: isBypassProduct
+      ? activeBypassDestinations.length > 0
+        ? `Test-fixture category-mismatch bypass is active on ${activeBypassDestinations.length} destination(s) (${activeBypassDestinations.join(", ")}) for ${BENCH_V2_CATEGORY_BYPASS_TEST_PRODUCT_GID}. Local precheck bypass does NOT prove Shopify Admin API write permission or live catalog category eligibility.`
+        : `Product ${BENCH_V2_CATEGORY_BYPASS_TEST_PRODUCT_GID} is the Stage Test clone; 0 destinations required category-mismatch bypass on this read.`
+      : null
+  };
+}
+
+/**
+ * Reads the complete single-product baseline and live PRODUCT + PRODUCTVARIANT
+ * metafield definitions required by app/utils/bench-v2.contract.jsx.
+ */
+export async function loadSingleProductBaselineSnapshot(admin, productId) {
+  if (!admin || typeof admin.graphql !== "function") {
+    return {
+      success: false,
+      error: "Authenticated Shopify admin GraphQL client is required.",
+      baselineSnapshot: null
+    };
+  }
+
+  if (!isExactProductGid(productId)) {
+    return {
+      success: false,
+      error: `Invalid productId "${String(productId ?? "")}": exact Shopify Product GID (gid://shopify/Product/<id>) is required.`,
+      baselineSnapshot: null
+    };
+  }
+
+  const core = await fetchAndPaginateProductOwnedCore(admin, productId);
+  if (!core.ok || !core.product) {
+    return {
+      success: false,
+      error: core.error || `Failed to load product baseline for ${productId}.`,
+      baselineSnapshot: null
+    };
+  }
+
+  const {
+    product,
+    mfPaginated,
+    currentMetafields,
+    currentMetafieldTypes,
+    currentMetafieldIds,
+    variantsPaginated,
+    mediaPaginated,
+    uniqueVariants,
+    mediaItems,
+    variantsSummary,
+    productCategory,
+    productCategoryReadComplete,
+    hasNativeTitle,
+    hasNativeHandle,
+    hasNativeVendor,
+    hasNativeStatus,
+    hasNativeTemplateSuffix,
+    normalizedTemplateSuffix,
+    resolvedTemplateAssetKey,
+    hasProductUpdatedAt,
+    productUpdatedAt,
+    totalInventory,
+    tracksInventory,
+    productInventoryReadComplete,
+    nativeLoadErrors,
+    nativeIsComplete,
+    variantCount,
+    hasVerifiedSingleVariant,
+    variantTargetStatus,
+    primaryVariantId,
+    primaryVariantNode,
+    hasPrimaryVariantSku,
+    hasPrimaryVariantBarcode,
+    hasPrimaryVariantAvailableForSale,
+    hasPrimaryVariantInventoryQuantity,
+    primaryVariantAvailableForSale,
+    primaryVariantInventoryQuantity,
+    allVariantsAvailabilityReadComplete,
+    anyVariantAvailableForSale,
+    nativeTargets
+  } = core;
 
   // 4. Read live PRODUCT metafield definitions + paginated constraint values
   const defReadResult = await readProductMetafieldDefinitionsWithConstraints(admin);
@@ -2010,15 +2556,31 @@ export async function loadSingleProductBaselineSnapshot(admin, productId) {
     ...(defReadResult.errors || [])
   ].filter(Boolean);
 
+  const categoryMismatchTestBypass = buildExplicitCloneCategoryBypassMetadata(
+    product.id,
+    categoryEligibilityByDestination,
+    currentMetafields
+  );
+
   const baselineSnapshot = {
     productId: product.id,
     productTitle: hasNativeTitle ? product.title : "",
     productHandle: hasNativeHandle ? product.handle : null,
     productVendor: hasNativeVendor ? product.vendor : null,
     productStatus: hasNativeStatus ? product.status : null,
+    productTemplateSuffix: normalizedTemplateSuffix,
+    templateSuffix: normalizedTemplateSuffix,
+    resolvedTemplateAssetKey,
+    productUpdatedAt,
+    updatedAt: productUpdatedAt,
+    totalInventory,
+    tracksInventory,
     handleReadComplete: hasNativeHandle,
     vendorReadComplete: hasNativeVendor,
     statusReadComplete: hasNativeStatus,
+    templateSuffixReadComplete: hasNativeTemplateSuffix,
+    updatedAtReadComplete: hasProductUpdatedAt,
+    productInventoryReadComplete,
     productCategory,
     productCategoryReadComplete,
     nativeTargets,
@@ -2029,11 +2591,23 @@ export async function loadSingleProductBaselineSnapshot(admin, productId) {
     metafieldsReadError: mfPaginated.error || null,
     variantsReadComplete: variantsPaginated.isComplete === true,
     mediaReadComplete: mediaPaginated.isComplete === true,
+    mediaCount: mediaItems.length,
+    mediaItems,
+    variantsSummary,
+    anyVariantAvailableForSale,
     primaryVariantId,
     primaryVariantSku: hasPrimaryVariantSku ? primaryVariantNode.sku : null,
     primaryVariantBarcode: hasPrimaryVariantBarcode ? primaryVariantNode.barcode : null,
+    primaryVariantAvailableForSale,
+    primaryVariantInventoryQuantity,
     skuReadComplete: hasPrimaryVariantSku,
     barcodeReadComplete: hasPrimaryVariantBarcode,
+    variantAvailabilityReadComplete: hasVerifiedSingleVariant
+      ? hasPrimaryVariantAvailableForSale
+      : allVariantsAvailabilityReadComplete,
+    variantInventoryReadComplete: hasVerifiedSingleVariant
+      ? hasPrimaryVariantInventoryQuantity
+      : false,
     variantCount,
     variantTargetStatus,
     currentVariantMetafields,
@@ -2046,13 +2620,18 @@ export async function loadSingleProductBaselineSnapshot(admin, productId) {
     defReadErrors: defReadResult.errors || [],
     constraintErrorsByDestination,
     categoryEligibilityByDestination,
+    categoryMismatchTestBypass,
     liveVariantDefinitions,
     variantDefsReadComplete,
     variantDefReadErrors,
     variantConstraintErrorsByDestination,
+    baselineRevisionToken: null,
     errors: allErrors,
     loadedAt: new Date().toISOString()
   };
+
+  baselineSnapshot.baselineRevisionToken =
+    computeBaselineRevisionToken(baselineSnapshot);
 
   return {
     success:
@@ -2062,4 +2641,360 @@ export async function loadSingleProductBaselineSnapshot(admin, productId) {
     error: allErrors.length > 0 ? allErrors.join(" | ") : null,
     baselineSnapshot
   };
+}
+
+/**
+ * Lightweight read-only product baseline freshness probe.
+ *
+ * Scope & Honest Boundaries:
+ * - Detects whether live saved Shopify product/variant/media/metafield state
+ *   has changed relative to `knownRevisionToken` and/or `knownProductUpdatedAt`
+ *   without running shop-wide 250-definition + category-constraint enumerations.
+ * - Detection only: this helper NEVER reloads browser drafts, NEVER clears
+ *   working state, NEVER writes to Shopify, and NEVER publishes Sidekick telemetry.
+ * - Fails closed (`hasChanged: null`, `baselineRevisionToken: null`) if any
+ *   required product or single-variant metafield page read is incomplete.
+ */
+export async function readProductBaselineFreshnessProbe(
+  admin,
+  productId,
+  {
+    knownRevisionToken = null,
+    knownProductUpdatedAt = null,
+    fastUpdatedAtOnly = false
+  } = {}
+) {
+  const cleanKnownToken =
+    typeof knownRevisionToken === "string" && knownRevisionToken.trim() !== ""
+      ? knownRevisionToken.trim()
+      : null;
+  const cleanKnownUpdatedAt =
+    typeof knownProductUpdatedAt === "string" && knownProductUpdatedAt.trim() !== ""
+      ? knownProductUpdatedAt.trim()
+      : null;
+
+  if (!admin || typeof admin.graphql !== "function") {
+    return Object.freeze({
+      ok: false,
+      probeComplete: false,
+      probeNature: "read_only_freshness_detection_only",
+      doesNotReloadDraftsOrPublishTelemetry: true,
+      productId: typeof productId === "string" ? productId.trim() : null,
+      productTitle: "",
+      productStatus: null,
+      productTemplateSuffix: null,
+      resolvedTemplateAssetKey: null,
+      productUpdatedAt: null,
+      updatedAtReadComplete: false,
+      baselineRevisionToken: null,
+      knownRevisionToken: cleanKnownToken,
+      knownProductUpdatedAt: cleanKnownUpdatedAt,
+      comparisonBasis: "probe_failed",
+      revisionTokenChanged: null,
+      updatedAtChanged: null,
+      hasChanged: null,
+      probedAt: new Date().toISOString(),
+      error: "Authenticated Shopify admin GraphQL client is required.",
+      errors: Object.freeze(["Authenticated Shopify admin GraphQL client is required."])
+    });
+  }
+
+  if (!isExactProductGid(productId)) {
+    const gidErr = `Invalid productId "${String(productId ?? "")}": exact Shopify Product GID (gid://shopify/Product/<id>) is required.`;
+    return Object.freeze({
+      ok: false,
+      probeComplete: false,
+      probeNature: "read_only_freshness_detection_only",
+      doesNotReloadDraftsOrPublishTelemetry: true,
+      productId: typeof productId === "string" ? productId.trim() : null,
+      productTitle: "",
+      productStatus: null,
+      productTemplateSuffix: null,
+      resolvedTemplateAssetKey: null,
+      productUpdatedAt: null,
+      updatedAtReadComplete: false,
+      baselineRevisionToken: null,
+      knownRevisionToken: cleanKnownToken,
+      knownProductUpdatedAt: cleanKnownUpdatedAt,
+      comparisonBasis: "invalid_product_gid",
+      revisionTokenChanged: null,
+      updatedAtChanged: null,
+      hasChanged: null,
+      probedAt: new Date().toISOString(),
+      error: gidErr,
+      errors: Object.freeze([gidErr])
+    });
+  }
+
+  if (fastUpdatedAtOnly === true) {
+    try {
+      const fastRes = await admin.graphql(
+        `
+        query getProductFreshnessTimestampOnly($id: ID!) {
+          product(id: $id) {
+            id
+            title
+            status
+            templateSuffix
+            updatedAt
+          }
+        }
+      `,
+        { variables: { id: productId } }
+      );
+      const fastJson = await fastRes.json();
+      if (fastJson.errors?.length) {
+        throw new Error(fastJson.errors.map((e) => e.message).join("; "));
+      }
+      const pNode = fastJson?.data?.product;
+      if (!pNode || pNode.id !== productId) {
+        throw new Error(`Product not found or ID mismatch for ${productId}.`);
+      }
+
+      const hasUpdatedAt =
+        typeof pNode.updatedAt === "string" && pNode.updatedAt.trim() !== "";
+      const fastUpdatedAt = hasUpdatedAt ? pNode.updatedAt.trim() : null;
+      const hasSuffix =
+        Object.prototype.hasOwnProperty.call(pNode, "templateSuffix") &&
+        (typeof pNode.templateSuffix === "string" || pNode.templateSuffix === null);
+      const normSuffix =
+        hasSuffix && typeof pNode.templateSuffix === "string" && pNode.templateSuffix.trim() !== ""
+          ? pNode.templateSuffix.trim()
+          : null;
+      const updatedAtChanged =
+        hasUpdatedAt && cleanKnownUpdatedAt !== null
+          ? fastUpdatedAt !== cleanKnownUpdatedAt
+          : null;
+
+      return Object.freeze({
+        ok: hasUpdatedAt,
+        probeComplete: hasUpdatedAt,
+        probeNature: "read_only_freshness_detection_only",
+        doesNotReloadDraftsOrPublishTelemetry: true,
+        productId: pNode.id,
+        productTitle: typeof pNode.title === "string" ? pNode.title : "",
+        productStatus: typeof pNode.status === "string" ? pNode.status : null,
+        productTemplateSuffix: normSuffix,
+        resolvedTemplateAssetKey: hasSuffix
+          ? normSuffix
+            ? `templates/product.${normSuffix}.json`
+            : "templates/product.json"
+          : null,
+        productUpdatedAt: fastUpdatedAt,
+        updatedAtReadComplete: hasUpdatedAt,
+        baselineRevisionToken: null,
+        knownRevisionToken: cleanKnownToken,
+        knownProductUpdatedAt: cleanKnownUpdatedAt,
+        comparisonBasis: !hasUpdatedAt
+          ? "probe_incomplete"
+          : updatedAtChanged !== null
+            ? "product_updated_at_only"
+            : "no_prior_baseline_reference",
+        revisionTokenChanged: null,
+        updatedAtChanged,
+        hasChanged: updatedAtChanged,
+        probedAt: new Date().toISOString(),
+        error: hasUpdatedAt ? null : "Product updatedAt was missing in Shopify response.",
+        errors: hasUpdatedAt
+          ? Object.freeze([])
+          : Object.freeze(["Product updatedAt was missing in Shopify response."])
+      });
+    } catch (fastErr) {
+      const msg = `Failed fast product updatedAt freshness probe for ${productId}: ${fastErr.message}`;
+      return Object.freeze({
+        ok: false,
+        probeComplete: false,
+        probeNature: "read_only_freshness_detection_only",
+        doesNotReloadDraftsOrPublishTelemetry: true,
+        productId,
+        productTitle: "",
+        productStatus: null,
+        productTemplateSuffix: null,
+        resolvedTemplateAssetKey: null,
+        productUpdatedAt: null,
+        updatedAtReadComplete: false,
+        baselineRevisionToken: null,
+        knownRevisionToken: cleanKnownToken,
+        knownProductUpdatedAt: cleanKnownUpdatedAt,
+        comparisonBasis: "probe_failed",
+        revisionTokenChanged: null,
+        updatedAtChanged: null,
+        hasChanged: null,
+        probedAt: new Date().toISOString(),
+        error: msg,
+        errors: Object.freeze([msg])
+      });
+    }
+  }
+
+  const core = await fetchAndPaginateProductOwnedCore(admin, productId);
+  if (!core.ok || !core.product) {
+    const errMsg = core.error || `Failed to probe baseline freshness for ${productId}.`;
+    return Object.freeze({
+      ok: false,
+      probeComplete: false,
+      probeNature: "read_only_freshness_detection_only",
+      doesNotReloadDraftsOrPublishTelemetry: true,
+      productId,
+      productTitle: "",
+      productStatus: null,
+      productTemplateSuffix: null,
+      resolvedTemplateAssetKey: null,
+      productUpdatedAt: null,
+      updatedAtReadComplete: false,
+      baselineRevisionToken: null,
+      knownRevisionToken: cleanKnownToken,
+      knownProductUpdatedAt: cleanKnownUpdatedAt,
+      comparisonBasis: "probe_failed",
+      revisionTokenChanged: null,
+      updatedAtChanged: null,
+      hasChanged: null,
+      probedAt: new Date().toISOString(),
+      error: errMsg,
+      errors: Object.freeze([errMsg])
+    });
+  }
+
+  let currentVariantMetafields = null;
+  let currentVariantMetafieldTypes = null;
+  let variantMetafieldsReadComplete = false;
+  let variantMetafieldsReadError = null;
+
+  if (core.hasVerifiedSingleVariant && core.primaryVariantId) {
+    try {
+      const varMfResult = await readSingleVariantMetafields(
+        admin,
+        core.product.id,
+        core.primaryVariantId
+      );
+      currentVariantMetafields = varMfResult.metafields;
+      currentVariantMetafieldTypes = varMfResult.metafieldTypes;
+      variantMetafieldsReadComplete = varMfResult.isComplete === true;
+      variantMetafieldsReadError = varMfResult.error || null;
+    } catch (varErr) {
+      currentVariantMetafields = null;
+      currentVariantMetafieldTypes = null;
+      variantMetafieldsReadComplete = false;
+      variantMetafieldsReadError = `Unexpected error reading variant metafields for ${core.primaryVariantId}: ${varErr.message}`;
+    }
+  }
+
+  const probeErrors = [
+    core.mfPaginated.error,
+    ...core.nativeLoadErrors,
+    ...(core.variantTargetStatus === "single_variant_verified" && variantMetafieldsReadError
+      ? [variantMetafieldsReadError]
+      : [])
+  ].filter(Boolean);
+
+  const probeSnapshotCandidate = {
+    productId: core.product.id,
+    productTitle: core.hasNativeTitle ? core.product.title : "",
+    productHandle: core.hasNativeHandle ? core.product.handle : null,
+    productVendor: core.hasNativeVendor ? core.product.vendor : null,
+    productStatus: core.hasNativeStatus ? core.product.status : null,
+    productTemplateSuffix: core.normalizedTemplateSuffix,
+    productUpdatedAt: core.productUpdatedAt,
+    totalInventory: core.totalInventory,
+    tracksInventory: core.tracksInventory,
+    handleReadComplete: core.hasNativeHandle,
+    vendorReadComplete: core.hasNativeVendor,
+    statusReadComplete: core.hasNativeStatus,
+    templateSuffixReadComplete: core.hasNativeTemplateSuffix,
+    updatedAtReadComplete: core.hasProductUpdatedAt,
+    productCategory: core.productCategory,
+    productCategoryReadComplete: core.productCategoryReadComplete,
+    nativeTargets: core.nativeTargets,
+    currentMetafields: core.currentMetafields,
+    currentMetafieldTypes: core.currentMetafieldTypes,
+    metafieldsReadComplete: core.mfPaginated.isComplete === true,
+    variantsReadComplete: core.variantsPaginated.isComplete === true,
+    mediaReadComplete: core.mediaPaginated.isComplete === true,
+    primaryVariantId: core.primaryVariantId,
+    variantCount: core.variantCount,
+    variantTargetStatus: core.variantTargetStatus,
+    currentVariantMetafields,
+    currentVariantMetafieldTypes,
+    variantMetafieldsReadComplete
+  };
+
+  const baselineRevisionToken =
+    computeBaselineRevisionToken(probeSnapshotCandidate);
+
+  const probeComplete = Boolean(
+    baselineRevisionToken !== null && probeErrors.length === 0
+  );
+
+  const revisionTokenChanged =
+    probeComplete && cleanKnownToken !== null
+      ? baselineRevisionToken !== cleanKnownToken
+      : null;
+
+  const updatedAtChanged =
+    probeComplete &&
+    core.hasProductUpdatedAt &&
+    cleanKnownUpdatedAt !== null
+      ? core.productUpdatedAt !== cleanKnownUpdatedAt
+      : null;
+
+  let hasChanged = null;
+  let comparisonBasis = "no_prior_baseline_reference";
+
+  if (!probeComplete) {
+    hasChanged = null;
+    comparisonBasis = "probe_incomplete";
+  } else if (revisionTokenChanged !== null && updatedAtChanged !== null) {
+    hasChanged = Boolean(revisionTokenChanged || updatedAtChanged);
+    comparisonBasis = "revision_token_and_updated_at";
+  } else if (revisionTokenChanged !== null) {
+    hasChanged = revisionTokenChanged;
+    comparisonBasis = "revision_token";
+  } else if (updatedAtChanged !== null) {
+    hasChanged = updatedAtChanged;
+    comparisonBasis = "product_updated_at";
+  }
+
+  return Object.freeze({
+    ok: probeComplete,
+    probeComplete,
+    probeNature: "read_only_freshness_detection_only",
+    doesNotReloadDraftsOrPublishTelemetry: true,
+    productId: core.product.id,
+    productTitle: core.hasNativeTitle ? core.product.title : "",
+    productStatus: core.hasNativeStatus ? core.product.status : null,
+    productTemplateSuffix: core.normalizedTemplateSuffix,
+    resolvedTemplateAssetKey: core.resolvedTemplateAssetKey,
+    productUpdatedAt: core.productUpdatedAt,
+    updatedAtReadComplete: core.hasProductUpdatedAt,
+    baselineRevisionToken,
+    knownRevisionToken: cleanKnownToken,
+    knownProductUpdatedAt: cleanKnownUpdatedAt,
+    comparisonBasis,
+    revisionTokenChanged,
+    updatedAtChanged,
+    hasChanged,
+    primaryVariantId: core.primaryVariantId,
+    variantCount: core.variantCount,
+    variantTargetStatus: core.variantTargetStatus,
+    mediaCount: core.mediaItems.length,
+    metafieldCount: Object.keys(core.currentMetafields).length,
+    variantMetafieldCount:
+      currentVariantMetafields && typeof currentVariantMetafields === "object"
+        ? Object.keys(currentVariantMetafields).length
+        : null,
+    completeness: Object.freeze({
+      nativeIsComplete: core.nativeIsComplete,
+      productCategoryReadComplete: core.productCategoryReadComplete,
+      metafieldsReadComplete: core.mfPaginated.isComplete === true,
+      variantsReadComplete: core.variantsPaginated.isComplete === true,
+      mediaReadComplete: core.mediaPaginated.isComplete === true,
+      variantMetafieldsReadComplete:
+        core.variantTargetStatus === "single_variant_verified"
+          ? variantMetafieldsReadComplete
+          : null
+    }),
+    probedAt: new Date().toISOString(),
+    error: probeErrors.length > 0 ? probeErrors.join(" | ") : null,
+    errors: Object.freeze(probeErrors)
+  });
 }

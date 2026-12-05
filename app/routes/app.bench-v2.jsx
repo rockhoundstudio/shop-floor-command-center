@@ -17,10 +17,19 @@
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import { useLoaderData, useFetcher, useNavigation, useRevalidator, useSearchParams } from "react-router";
 import { authenticate } from "../shopify.server";
-import { loadSingleProductBaselineSnapshot } from "../utils/bench-v2.baseline.server.jsx";
+import {
+  loadSingleProductBaselineSnapshot,
+  readProductBaselineFreshnessProbe
+} from "../utils/bench-v2.baseline.server.jsx";
 import {
   BENCH_V2_CONTRACT_VERSION,
   BENCH_V2_DRAWER_GROUPS,
+  BENCH_V2_BATCH_1_WRITABLE_DESTINATIONS,
+  BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID,
+  BENCH_V2_CANYON_RED_SOURCE_PRODUCT_GID,
+  BENCH_V2_CLONE_FIXTURE_REMNANT_LIST,
+  BENCH_V2_EXECUTION_MODES,
+  BENCH_V2_CHANNEL_FLOW_TELEMETRY_MODE,
   checkExistingWriterStringFidelity,
   isExactProductGid,
   getFieldContractByDestination,
@@ -28,7 +37,11 @@ import {
   buildBaselineObservation,
   evaluateAiHardwareLengthSupport,
   createExactValueApprovalRecord,
-  createKeepOriginalRecord
+  createKeepOriginalRecord,
+  canonicalizeSubmittedRepairKey,
+  parseTestExecutionContext,
+  describeRepairCancellationBounds,
+  reconcileWorkingStateAcrossBaselineRefresh
 } from "../utils/bench-v2.contract.jsx";
 import {
   CHANNEL_FLOW_CONSUMERS,
@@ -57,6 +70,7 @@ import {
   useBenchV2SaveController
 } from "../utils/bench-v2.save-controller.jsx";
 import {
+  measureUtf8BytesClient,
   generateBenchSessionId,
   useBenchV2LiveTelemetryPublisher
 } from "../utils/bench-v2.telemetry-sync.jsx";
@@ -179,13 +193,192 @@ async function loadLightweightProductPage(admin, cursor = null, rawSearch = "") 
   }
 }
 
+async function publishServerBaselineChannelFlowReportSafe({
+  authenticatedShop = "",
+  baselineSnapshot = null
+} = {}) {
+  const cleanShop =
+    typeof authenticatedShop === "string" ? authenticatedShop.trim() : "";
+  const productId =
+    typeof baselineSnapshot?.productId === "string"
+      ? baselineSnapshot.productId.trim()
+      : "";
+
+  if (!cleanShop || !isExactProductGid(productId) || !baselineSnapshot) {
+    return {
+      published: false,
+      provenance: "server_baseline_load",
+      reportId: null,
+      mode: BENCH_V2_CHANNEL_FLOW_TELEMETRY_MODE,
+      productId: isExactProductGid(productId) ? productId : null,
+      baselineRevisionToken: baselineSnapshot?.baselineRevisionToken || null,
+      expiresAt: null,
+      code: !cleanShop ? "missing_authenticated_shop" : "missing_baseline_snapshot",
+      note: "Server Channel Flow cache publication skipped; Bench2 baseline load is unaffected."
+    };
+  }
+
+  try {
+    const { storeTelemetryReport } = await import(
+      "../utils/meta-injector.sidekick-report-cache.server.js"
+    );
+    const flowEvaluation = evaluateProductChannelAndCategoryFlow({
+      snapshot: baselineSnapshot,
+      channelMappingSnapshots: null,
+      customSimulationExpressions: null
+    });
+    const capturedAt =
+      typeof baselineSnapshot.loadedAt === "string" &&
+      baselineSnapshot.loadedAt.trim() !== ""
+        ? baselineSnapshot.loadedAt.trim()
+        : new Date().toISOString();
+    const revToken =
+      typeof baselineSnapshot.baselineRevisionToken === "string" &&
+      baselineSnapshot.baselineRevisionToken.trim() !== ""
+        ? baselineSnapshot.baselineRevisionToken.trim()
+        : null;
+    const safeTitle =
+      typeof baselineSnapshot.productTitle === "string" &&
+      baselineSnapshot.productTitle.trim() !== ""
+        ? baselineSnapshot.productTitle.trim().slice(0, 240)
+        : null;
+
+    const reportBody = {
+      schemaVersion: 1,
+      reportKind: BENCH_V2_CHANNEL_FLOW_TELEMETRY_MODE,
+      provenance: "server_baseline_load",
+      includesSessionLocalInspectorOverrides: false,
+      epistemicBoundaryNote:
+        "Server baseline evaluation proves SAVED_AT_SOURCE, live definition/category eligibility, and bounded historical/recorded mapping source presence (SIMULATED_SOURCE_OUTPUT). External channel SENT, RECEIVED, APPROVED, and DISPLAYED states remain UNKNOWN unless directly inspected.",
+      productId,
+      productTitle: safeTitle,
+      baselineLoadedAt: baselineSnapshot.loadedAt || capturedAt,
+      baselineRevisionToken: revToken,
+      productUpdatedAt: baselineSnapshot.productUpdatedAt || null,
+      categoryMismatchTestBypass: baselineSnapshot.categoryMismatchTestBypass || null,
+      flowEvaluation
+    };
+
+    const fullText = JSON.stringify(reportBody);
+    const revShort = revToken ? revToken.slice(0, 21) : "unverified_rev";
+    const runIdentity = `srv_flow:${productId.split("/").pop()}|${revShort}`.slice(0, 200);
+    const savedCount = flowEvaluation?.summaryCounts?.savedOrQualifiedCount ?? 0;
+    const totalCount = flowEvaluation?.summaryCounts?.totalFactsInspected ?? 0;
+    const sectionLabel =
+      `CHANNEL FLOW BASELINE | saved:${savedCount}/${totalCount} | ${revShort}`.slice(
+        0,
+        180
+      );
+
+    const storeRes = storeTelemetryReport({
+      shop: cleanShop,
+      packet: {
+        productId,
+        productTitle: safeTitle,
+        mode: BENCH_V2_CHANNEL_FLOW_TELEMETRY_MODE,
+        sectionKey: "server_baseline_channel_flow",
+        sectionLabel,
+        runIdentity,
+        runTimestamp: capturedAt,
+        capturedAt,
+        fullText
+      },
+      uiAudit: null,
+      liveState: null
+    });
+
+    if (storeRes && storeRes.ok === true && storeRes.report?.reportId) {
+      return {
+        published: true,
+        provenance: "server_baseline_load",
+        reportId: storeRes.report.reportId,
+        mode: BENCH_V2_CHANNEL_FLOW_TELEMETRY_MODE,
+        deduplicated: Boolean(storeRes.deduplicated),
+        productId,
+        baselineRevisionToken: revToken,
+        capturedAt: storeRes.report.capturedAt || capturedAt,
+        storedAt: storeRes.report.storedAt || null,
+        expiresAt: storeRes.report.expiresAt || null,
+        code: null,
+        note:
+          "Published server baseline Channel Flow report to shop-isolated volatile cache (read via view='chunk'; excludes unsaved browser Inspector overrides)."
+      };
+    }
+
+    return {
+      published: false,
+      provenance: "server_baseline_load",
+      reportId: null,
+      mode: BENCH_V2_CHANNEL_FLOW_TELEMETRY_MODE,
+      productId,
+      baselineRevisionToken: revToken,
+      expiresAt: null,
+      code: storeRes?.code || "cache_store_rejected",
+      note:
+        storeRes?.message ||
+        "Telemetry cache rejected server Channel Flow packet; Bench2 baseline load is unaffected."
+    };
+  } catch (err) {
+    return {
+      published: false,
+      provenance: "server_baseline_load",
+      reportId: null,
+      mode: BENCH_V2_CHANNEL_FLOW_TELEMETRY_MODE,
+      productId,
+      baselineRevisionToken: baselineSnapshot?.baselineRevisionToken || null,
+      expiresAt: null,
+      code: "cache_publish_exception",
+      note: `Server Channel Flow cache publication failed (${err?.message || "unknown error"}); Bench2 baseline load is unaffected.`
+    };
+  }
+}
+
 export const loader = async ({ request }) => {
-  const { admin } = await authenticate.admin(request);
+  const { admin, session } = await authenticate.admin(request);
+  const authenticatedShop =
+    typeof session?.shop === "string" ? session.shop.trim() : "";
   const url = new URL(request.url);
   const isPickerOnly = url.searchParams.get("pickerOnly") === "1";
+  const isFreshnessProbe = url.searchParams.get("freshnessProbe") === "1";
   const requestedProductId = url.searchParams.get("productId");
   const requestedCursor = url.searchParams.get("cursor");
   const requestedSearch = url.searchParams.get("q") || "";
+
+  if (isFreshnessProbe) {
+    const rawProbeProductId =
+      typeof requestedProductId === "string" ? requestedProductId.trim() : "";
+    const rawKnownRevisionToken = url.searchParams.get("knownRevisionToken");
+    const rawKnownUpdatedAt = url.searchParams.get("knownProductUpdatedAt");
+    const fastUpdatedAtOnly = url.searchParams.get("fastUpdatedAtOnly") === "1";
+    const probeRequestId = url.searchParams.get("probeRequestId") || null;
+
+    const probeResult = await readProductBaselineFreshnessProbe(
+      admin,
+      rawProbeProductId,
+      {
+        knownRevisionToken: rawKnownRevisionToken,
+        knownProductUpdatedAt: rawKnownUpdatedAt,
+        fastUpdatedAtOnly
+      }
+    );
+
+    return Response.json(
+      {
+        freshnessProbe: true,
+        probeRequestId:
+          typeof probeRequestId === "string" && probeRequestId.trim() !== ""
+            ? probeRequestId.trim().slice(0, 120)
+            : null,
+        probe: probeResult,
+        loadedAt: new Date().toISOString()
+      },
+      {
+        headers: {
+          "Cache-Control": "private, no-store"
+        }
+      }
+    );
+  }
 
   if (isPickerOnly) {
     const selectorPageResult = await loadLightweightProductPage(
@@ -217,8 +410,16 @@ export const loader = async ({ request }) => {
     loadSingleProductBaselineSnapshot(admin, targetProductId)
   ]);
 
+  const channelFlowTelemetryMeta = loadResult?.baselineSnapshot
+    ? await publishServerBaselineChannelFlowReportSafe({
+        authenticatedShop,
+        baselineSnapshot: loadResult.baselineSnapshot
+      })
+    : null;
+
   return Response.json({
     pickerOnly: false,
+    freshnessProbe: false,
     contractVersion: BENCH_V2_CONTRACT_VERSION,
     targetProductId,
     selectionError,
@@ -226,6 +427,7 @@ export const loader = async ({ request }) => {
     loadSuccess: Boolean(loadResult?.success),
     loadError: loadResult?.error || null,
     baselineSnapshot: loadResult?.baselineSnapshot || null,
+    channelFlowTelemetryMeta,
     loadedAt: new Date().toISOString()
   });
 };
@@ -371,10 +573,21 @@ function getEpistemicStagePillStyle(stage) {
   return { bg: "#fef3c7", fg: "#92400e", border: "#fcd34d" };
 }
 
+const CHANNEL_FLOW_TELEMETRY_ENDPOINT = "/api/meta-injector-telemetry";
+const CHANNEL_FLOW_TELEMETRY_MAX_CODE_UNITS = 1024 * 1024;
+const CHANNEL_FLOW_TELEMETRY_MAX_UTF8_BYTES = 1024 * 1024;
+const CHANNEL_FLOW_TELEMETRY_MAX_POST_BYTES = 2 * 1024 * 1024;
+const CHANNEL_FLOW_TELEMETRY_TIMEOUT_MS = 8000;
+
 function computeChannelFlowBaselineRevisionKey(baseline) {
   if (!baseline || typeof baseline !== "object" || !isExactProductGid(baseline.productId)) {
     return "no_baseline";
   }
+  const revToken =
+    typeof baseline.baselineRevisionToken === "string" &&
+    baseline.baselineRevisionToken.trim() !== ""
+      ? baseline.baselineRevisionToken.trim()
+      : "no_rev_token";
   const mfCount =
     baseline.currentMetafields && typeof baseline.currentMetafields === "object"
       ? Object.keys(baseline.currentMetafields).length
@@ -385,6 +598,8 @@ function computeChannelFlowBaselineRevisionKey(baseline) {
       : -1;
   return [
     baseline.productId,
+    revToken,
+    baseline.productUpdatedAt || "no_updated_at",
     baseline.loadedAt || "no_loaded_at",
     baseline.productCategory?.id || "unassigned",
     String(Boolean(baseline.metafieldsReadComplete)),
@@ -400,6 +615,7 @@ function BenchV2ChannelFlowInspectorSection({
   activeProductHeadline,
   currentBaseline,
   baselineRevisionKey,
+  serverChannelFlowTelemetryMeta = null,
   isCurrentRefChoicesBoundAndFresh,
   canRetryRefChoicesForCurrentProduct,
   isRefChoicesBusy,
@@ -418,6 +634,16 @@ function BenchV2ChannelFlowInspectorSection({
     "{{ product.description }} | Material: {{ product.metafields.custom.material }} | Mohs: {{ product.metafields.custom.mohs_hardness }} | Chain: {{ product.metafields.custom.chain_material }}"
   );
   const [remedyActionNotice, setRemedyActionNotice] = useState(null);
+  const [sessionFlowPublishState, setSessionFlowPublishState] = useState({
+    status: "idle",
+    reportId: null,
+    productId: null,
+    baselineRevisionKey: null,
+    publishedFingerprint: null,
+    capturedAt: null,
+    expiresAt: null,
+    message: null
+  });
   const [openFactGroups, setOpenFactGroups] = useState({
     core_identity_and_offer: false,
     geology_custom_and_references: false,
@@ -426,9 +652,58 @@ function BenchV2ChannelFlowInspectorSection({
   });
   const [showFullConsumerMatrix, setShowFullConsumerMatrix] = useState(false);
 
-  // Clear product-bound action notices whenever product or baseline revision changes
+  const inspectorMountedRef = useRef(true);
+  const sessionFlowPublishSeqRef = useRef(0);
+  const sessionFlowAbortRef = useRef(null);
+  const latestProductIdRef = useRef(activeProductId);
+  latestProductIdRef.current = activeProductId;
+  const latestRevisionKeyRef = useRef(baselineRevisionKey);
+  latestRevisionKeyRef.current = baselineRevisionKey;
+  const latestSwitchingRef = useRef(Boolean(isSwitchingSelectedProduct));
+  latestSwitchingRef.current = Boolean(isSwitchingSelectedProduct);
+
+  useEffect(() => {
+    inspectorMountedRef.current = true;
+    return () => {
+      inspectorMountedRef.current = false;
+      if (sessionFlowAbortRef.current) {
+        try {
+          sessionFlowAbortRef.current.abort();
+        } catch {
+          // Ignore abort cleanup error
+        }
+        sessionFlowAbortRef.current = null;
+      }
+    };
+  }, []);
+
+  // Clear product-bound action notices and abort stale session-flow publishes whenever product or baseline revision changes
   useEffect(() => {
     setRemedyActionNotice(null);
+    sessionFlowPublishSeqRef.current += 1;
+    if (sessionFlowAbortRef.current) {
+      try {
+        sessionFlowAbortRef.current.abort();
+      } catch {
+        // Ignore abort cleanup error
+      }
+      sessionFlowAbortRef.current = null;
+    }
+    setSessionFlowPublishState((prev) => {
+      if (prev.productId === activeProductId && prev.baselineRevisionKey === baselineRevisionKey) {
+        return prev;
+      }
+      return {
+        status: "idle",
+        reportId: null,
+        productId: activeProductId,
+        baselineRevisionKey,
+        publishedFingerprint: null,
+        capturedAt: null,
+        expiresAt: null,
+        message: null
+      };
+    });
   }, [activeProductId, baselineRevisionKey]);
 
   const effectiveBaselineForEval = React.useMemo(() => {
@@ -467,6 +742,295 @@ function BenchV2ChannelFlowInspectorSection({
         : null
     });
   }, [effectiveBaselineForEval, customMappingSnapshots, dryRunExpressionInput]);
+
+  const currentInspectorSessionFingerprint = React.useMemo(() => {
+    const trimmedDry = typeof dryRunExpressionInput === "string" ? dryRunExpressionInput.trim() : "";
+    return JSON.stringify({
+      productId: activeProductId,
+      baselineRevisionKey,
+      isCurrentRefChoicesBoundAndFresh: Boolean(isCurrentRefChoicesBoundAndFresh),
+      customMappingSnapshots,
+      dryRunExpression: trimmedDry
+    });
+  }, [
+    activeProductId,
+    baselineRevisionKey,
+    isCurrentRefChoicesBoundAndFresh,
+    customMappingSnapshots,
+    dryRunExpressionInput
+  ]);
+
+  const hasUnpublishedSessionInspectorChanges = Boolean(
+    (Object.keys(customMappingSnapshots).length > 0 ||
+      sessionFlowPublishState.publishedFingerprint !== null) &&
+      sessionFlowPublishState.publishedFingerprint !== currentInspectorSessionFingerprint
+  );
+
+  const publishSessionChannelFlowReport = useCallback(
+    async ({
+      overrideSnapshots = undefined,
+      overrideDryRunExpression = undefined,
+      triggerLabel = "manual_inspector_publish"
+    } = {}) => {
+      if (!effectiveBaselineForEval || latestSwitchingRef.current) {
+        return;
+      }
+      const targetProductId = effectiveBaselineForEval.productId;
+      const targetRevKey = computeChannelFlowBaselineRevisionKey(effectiveBaselineForEval);
+      if (
+        !isExactProductGid(targetProductId) ||
+        targetProductId !== latestProductIdRef.current ||
+        targetRevKey !== latestRevisionKeyRef.current
+      ) {
+        return;
+      }
+
+      const effectiveSnapshots =
+        overrideSnapshots !== undefined ? overrideSnapshots : customMappingSnapshots;
+      const effectiveDryExpr =
+        overrideDryRunExpression !== undefined
+          ? overrideDryRunExpression
+          : dryRunExpressionInput;
+      const trimmedDry =
+        typeof effectiveDryExpr === "string" ? effectiveDryExpr.trim() : "";
+
+      const evalForPublish = evaluateProductChannelAndCategoryFlow({
+        snapshot: effectiveBaselineForEval,
+        channelMappingSnapshots: effectiveSnapshots,
+        customSimulationExpressions: trimmedDry
+          ? { operator_dry_run: effectiveDryExpr }
+          : null
+      });
+
+      const targetFingerprint = JSON.stringify({
+        productId: targetProductId,
+        baselineRevisionKey: targetRevKey,
+        isCurrentRefChoicesBoundAndFresh: Boolean(isCurrentRefChoicesBoundAndFresh),
+        customMappingSnapshots: effectiveSnapshots,
+        dryRunExpression: trimmedDry
+      });
+
+      if (sessionFlowAbortRef.current) {
+        try {
+          sessionFlowAbortRef.current.abort();
+        } catch {
+          // Ignore abort error
+        }
+        sessionFlowAbortRef.current = null;
+      }
+
+      sessionFlowPublishSeqRef.current += 1;
+      const publishSeq = sessionFlowPublishSeqRef.current;
+      const capturedAt = new Date().toISOString();
+      const revToken = effectiveBaselineForEval.baselineRevisionToken || null;
+      const customConsumerIds = Object.keys(effectiveSnapshots || {});
+
+      const payloadBody = {
+        schemaVersion: 1,
+        reportKind: BENCH_V2_CHANNEL_FLOW_TELEMETRY_MODE,
+        provenance: "browser_session_local_inspector",
+        triggerLabel,
+        includesSessionLocalInspectorOverrides: customConsumerIds.length > 0,
+        sessionOverrideConsumerIds: customConsumerIds,
+        includesLocalDryRunSimulation: Boolean(trimmedDry),
+        referenceChoicesBoundAndFresh: Boolean(isCurrentRefChoicesBoundAndFresh),
+        epistemicBoundaryNote:
+          "Contains server-loaded SAVED_AT_SOURCE baseline facts plus browser session-local mapping snapshot overrides and local SIMULATED_SOURCE_OUTPUT dry-runs. Never proves Shopify-native PREVIEWED_OUTGOING or external channel SENT, RECEIVED, APPROVED, or DISPLAYED states (all external receipt remains UNKNOWN). Explicit publish only; keystroke edits are not auto-streamed.",
+        productId: targetProductId,
+        productTitle: activeProductHeadline,
+        baselineLoadedAt: effectiveBaselineForEval.loadedAt || null,
+        baselineRevisionToken: revToken,
+        productUpdatedAt: effectiveBaselineForEval.productUpdatedAt || null,
+        categoryMismatchTestBypass:
+          effectiveBaselineForEval.categoryMismatchTestBypass || null,
+        flowEvaluation: evalForPublish
+      };
+
+      const fullText = JSON.stringify(payloadBody);
+      const fullTextBytes = measureUtf8BytesClient(fullText);
+      if (
+        fullText.length > CHANNEL_FLOW_TELEMETRY_MAX_CODE_UNITS ||
+        fullTextBytes > CHANNEL_FLOW_TELEMETRY_MAX_UTF8_BYTES
+      ) {
+        setSessionFlowPublishState({
+          status: "error",
+          reportId: null,
+          productId: targetProductId,
+          baselineRevisionKey: targetRevKey,
+          publishedFingerprint: null,
+          capturedAt,
+          expiresAt: null,
+          message: `Session Channel Flow report (${fullTextBytes} bytes) exceeds 1 MiB cache limit; refused to truncate.`
+        });
+        return;
+      }
+
+      const revShort = revToken ? revToken.slice(0, 21) : "unverified_rev";
+      const postEnvelope = {
+        packet: {
+          productId: targetProductId,
+          productTitle:
+            typeof activeProductHeadline === "string" && activeProductHeadline.trim() !== ""
+              ? activeProductHeadline.trim().slice(0, 240)
+              : null,
+          mode: BENCH_V2_CHANNEL_FLOW_TELEMETRY_MODE,
+          sectionKey: "browser_session_channel_flow",
+          sectionLabel:
+            `CHANNEL FLOW SESSION | overrides:${customConsumerIds.length} | ${revShort}`.slice(
+              0,
+              180
+            ),
+          runIdentity:
+            `ui_flow:${targetProductId.split("/").pop()}|${revShort}|${Date.now()}`.slice(
+              0,
+              200
+            ),
+          runTimestamp: capturedAt,
+          capturedAt,
+          fullText
+        },
+        uiAudit: null
+      };
+
+      const serializedPost = JSON.stringify(postEnvelope);
+      if (measureUtf8BytesClient(serializedPost) > CHANNEL_FLOW_TELEMETRY_MAX_POST_BYTES) {
+        setSessionFlowPublishState({
+          status: "error",
+          reportId: null,
+          productId: targetProductId,
+          baselineRevisionKey: targetRevKey,
+          publishedFingerprint: null,
+          capturedAt,
+          expiresAt: null,
+          message: "Session Channel Flow POST body exceeded 2 MiB telemetry endpoint limit."
+        });
+        return;
+      }
+
+      setSessionFlowPublishState((prev) => ({
+        ...prev,
+        status: "publishing",
+        productId: targetProductId,
+        baselineRevisionKey: targetRevKey,
+        message: "Publishing session-local Channel Flow snapshot to Sidekick cache..."
+      }));
+
+      const controller =
+        typeof AbortController !== "undefined" ? new AbortController() : null;
+      if (controller) {
+        sessionFlowAbortRef.current = controller;
+      }
+      let timedOut = false;
+      const timeoutId = setTimeout(() => {
+        timedOut = true;
+        if (controller) {
+          try {
+            controller.abort();
+          } catch {
+            // Ignore timeout abort
+          }
+        }
+      }, CHANNEL_FLOW_TELEMETRY_TIMEOUT_MS);
+
+      try {
+        const response = await fetch(CHANNEL_FLOW_TELEMETRY_ENDPOINT, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json"
+          },
+          body: serializedPost,
+          ...(controller ? { signal: controller.signal } : {})
+        });
+
+        const contentType = response.headers.get("content-type") || "";
+        let parsedJson = null;
+        if (contentType.toLowerCase().includes("application/json")) {
+          try {
+            parsedJson = await response.json();
+          } catch {
+            parsedJson = null;
+          }
+        }
+
+        if (
+          !inspectorMountedRef.current ||
+          sessionFlowPublishSeqRef.current !== publishSeq ||
+          latestProductIdRef.current !== targetProductId ||
+          latestRevisionKeyRef.current !== targetRevKey ||
+          latestSwitchingRef.current
+        ) {
+          return;
+        }
+
+        if (
+          (response.status === 200 || response.status === 201) &&
+          parsedJson?.ok === true &&
+          parsedJson?.status === "stored" &&
+          typeof parsedJson?.report?.reportId === "string" &&
+          parsedJson.report.productId === targetProductId
+        ) {
+          setSessionFlowPublishState({
+            status: "stored",
+            reportId: parsedJson.report.reportId,
+            productId: targetProductId,
+            baselineRevisionKey: targetRevKey,
+            publishedFingerprint: targetFingerprint,
+            capturedAt: parsedJson.report.capturedAt || capturedAt,
+            expiresAt: parsedJson.report.expiresAt || null,
+            message: `Published session Channel Flow report (${parsedJson.report.reportId}; read via view="chunk").`
+          });
+        } else {
+          setSessionFlowPublishState({
+            status: "error",
+            reportId: null,
+            productId: targetProductId,
+            baselineRevisionKey: targetRevKey,
+            publishedFingerprint: null,
+            capturedAt,
+            expiresAt: null,
+            message:
+              parsedJson?.message ||
+              `Telemetry endpoint returned HTTP ${response.status} (non-fatal; local Inspector remains active).`
+          });
+        }
+      } catch (err) {
+        if (
+          !inspectorMountedRef.current ||
+          sessionFlowPublishSeqRef.current !== publishSeq ||
+          latestProductIdRef.current !== targetProductId ||
+          latestRevisionKeyRef.current !== targetRevKey
+        ) {
+          return;
+        }
+        setSessionFlowPublishState({
+          status: "error",
+          reportId: null,
+          productId: targetProductId,
+          baselineRevisionKey: targetRevKey,
+          publishedFingerprint: null,
+          capturedAt,
+          expiresAt: null,
+          message: timedOut
+            ? "Session Channel Flow publish timed out (non-fatal; local Inspector unaffected)."
+            : `Session Channel Flow publish failed (${err?.message || "network error"}; non-fatal).`
+        });
+      } finally {
+        clearTimeout(timeoutId);
+        if (sessionFlowAbortRef.current === controller) {
+          sessionFlowAbortRef.current = null;
+        }
+      }
+    },
+    [
+      effectiveBaselineForEval,
+      customMappingSnapshots,
+      dryRunExpressionInput,
+      isCurrentRefChoicesBoundAndFresh,
+      activeProductHeadline
+    ]
+  );
 
   const handleApplySnapshotJson = (e) => {
     if (e && typeof e.preventDefault === "function") e.preventDefault();
@@ -510,13 +1074,18 @@ function BenchV2ChannelFlowInspectorSection({
       nextUpdates[check.record.consumerId] = check.record;
     }
 
-    setCustomMappingSnapshots((prev) => ({
-      ...prev,
+    const mergedSnapshots = {
+      ...customMappingSnapshots,
       ...nextUpdates
-    }));
+    };
+    setCustomMappingSnapshots(mergedSnapshots);
     setSnapshotFeedback({
       tone: "success",
-      text: `Validated and applied ${Object.keys(nextUpdates).length} session-local mapping snapshot(s) (${Object.keys(nextUpdates).join(", ")}). Uninspected overrides, embedded sync, and external receipt remain UNKNOWN unless explicitly evidenced.`
+      text: `Validated and applied ${Object.keys(nextUpdates).length} session-local mapping snapshot(s) (${Object.keys(nextUpdates).join(", ")}). Publishing updated session Channel Flow report to Sidekick cache...`
+    });
+    void publishSessionChannelFlowReport({
+      overrideSnapshots: mergedSnapshots,
+      triggerLabel: "apply_mapping_snapshot_json"
     });
   };
 
@@ -525,6 +1094,10 @@ function BenchV2ChannelFlowInspectorSection({
     setSnapshotFeedback({
       tone: "info",
       text: "Reset channel mapping snapshots to initial bounded baseline (Meta 8-field historical snapshot; all other channels UNKNOWN)."
+    });
+    void publishSessionChannelFlowReport({
+      overrideSnapshots: {},
+      triggerLabel: "reset_mapping_snapshots"
     });
   };
 
@@ -811,6 +1384,102 @@ function BenchV2ChannelFlowInspectorSection({
 
                 <div style={{ fontSize: "13px", color: "#334155" }}>
                   <strong>Cohort Contract:</strong> {cohort.reason}
+                </div>
+
+                {/* Provenance-Separated Channel Flow Telemetry Publication Bar */}
+                <div
+                  style={{
+                    padding: "10px 12px",
+                    backgroundColor: "#ffffff",
+                    border: "1px solid #cbd5e1",
+                    borderRadius: "6px",
+                    display: "flex",
+                    flexWrap: "wrap",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: "10px",
+                    fontSize: "12px",
+                    color: "#334155"
+                  }}
+                >
+                  <div style={{ flex: "1 1 460px", minWidth: 0 }}>
+                    <div>
+                      <strong>Sidekick Channel Flow Cache (<code>{BENCH_V2_CHANNEL_FLOW_TELEMETRY_MODE}</code>, chunk view):</strong>{" "}
+                      Server Baseline Report:{" "}
+                      {serverChannelFlowTelemetryMeta?.published && serverChannelFlowTelemetryMeta?.productId === activeProductId ? (
+                        <code>{serverChannelFlowTelemetryMeta.reportId}</code>
+                      ) : (
+                        <span>
+                          {serverChannelFlowTelemetryMeta?.note || "Not published on this load"}
+                        </span>
+                      )}
+                      {" | "}
+                      <strong>Baseline Revision Token:</strong>{" "}
+                      <code>{currentBaseline?.baselineRevisionToken || "Unverified / Pending Reload"}</code>
+                    </div>
+                    <div style={{ marginTop: "3px", color: "#475569" }}>
+                      <strong>Provenance Boundary:</strong> Server loader auto-publishes{" "}
+                      <code>SAVED_AT_SOURCE</code> baseline facts on load. Session-local mapping JSON overrides and dry-run{" "}
+                      <code>SIMULATED_SOURCE_OUTPUT</code> edits publish when you apply snapshots or click{" "}
+                      <strong>Publish Session Flow View</strong> (not auto-streamed per keystroke; external channel{" "}
+                      <code>SENT/RECEIVED/APPROVED/DISPLAYED</code> remains <strong>UNKNOWN</strong>).
+                    </div>
+                    {sessionFlowPublishState.productId === activeProductId &&
+                      sessionFlowPublishState.message && (
+                        <div
+                          style={{
+                            marginTop: "4px",
+                            fontWeight: 600,
+                            color:
+                              sessionFlowPublishState.status === "error"
+                                ? "#991b1b"
+                                : sessionFlowPublishState.status === "stored"
+                                  ? "#166534"
+                                  : "#1e3a8a"
+                          }}
+                        >
+                          {sessionFlowPublishState.message}
+                          {hasUnpublishedSessionInspectorChanges &&
+                            sessionFlowPublishState.status === "stored" &&
+                            " (Local dry-run/override text edited since last session publish.)"}
+                        </div>
+                      )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void publishSessionChannelFlowReport({
+                        triggerLabel: "explicit_button_publish"
+                      })
+                    }
+                    disabled={
+                      isAnyOperationBusy ||
+                      sessionFlowPublishState.status === "publishing"
+                    }
+                    style={{
+                      padding: "7px 12px",
+                      borderRadius: "6px",
+                      border: "1px solid #0f766e",
+                      backgroundColor:
+                        isAnyOperationBusy || sessionFlowPublishState.status === "publishing"
+                          ? "#cbd5e1"
+                          : "#0f766e",
+                      color:
+                        isAnyOperationBusy || sessionFlowPublishState.status === "publishing"
+                          ? "#475569"
+                          : "#ffffff",
+                      fontWeight: 700,
+                      fontSize: "12px",
+                      cursor:
+                        isAnyOperationBusy || sessionFlowPublishState.status === "publishing"
+                          ? "not-allowed"
+                          : "pointer"
+                    }}
+                  >
+                    {sessionFlowPublishState.status === "publishing"
+                      ? "Publishing Flow View…"
+                      : "Publish Session Flow View to Sidekick"}
+                  </button>
                 </div>
 
                 {/* Compact Summary Counts Grid */}
@@ -1706,6 +2375,7 @@ export default function BenchV2Route() {
   const navigation = useNavigation();
   const revalidator = useRevalidator();
   const pickerFetcher = useFetcher();
+  const freshnessFetcher = useFetcher();
   const [searchParams, setSearchParams] = useSearchParams();
 
   const rawUrlProductId = searchParams.get("productId");
@@ -1820,6 +2490,143 @@ export default function BenchV2Route() {
   if (!benchSessionIdRef.current) {
     benchSessionIdRef.current = generateBenchSessionId();
   }
+
+  // 13. Explicit Operator-Controlled Clone Test Mode State (Default OFF; NEVER inferred from title)
+  const [isCloneTestModeEnabled, setIsCloneTestModeEnabled] = useState(false);
+  const [allowCloneTestTitleUpdate, setAllowCloneTestTitleUpdate] = useState(false);
+  const [cloneTestJobIdInput, setCloneTestJobIdInput] = useState("");
+  const [cloneTestAllowedDestinationsInput, setCloneTestAllowedDestinationsInput] = useState("");
+
+  // 14. On-Demand Freshness Probe & Dirty-Draft Reconciliation State
+  const [freshnessStatusByProduct, setFreshnessStatusByProduct] = useState({});
+  const [reconciliationNoticeByProduct, setReconciliationNoticeByProduct] = useState({});
+  const activeFreshnessProbeMetaRef = useRef(null);
+  const processedFreshnessProbeIdRef = useRef(null);
+  const deferredLoaderSnapshotByProductRef = useRef(new Map());
+  const lastAppliedBaselineIdentityByProductRef = useRef(new Map());
+  const isWriterBusyBridgeRef = useRef(false);
+  const activeSaveProductIdBridgeRef = useRef(null);
+
+  const cloneTestAllowedDestinationsValidation = React.useMemo(() => {
+    if (!isCloneTestModeEnabled) {
+      return Object.freeze({
+        hasNonBlankInput: false,
+        valid: true,
+        allowedDestinations: null,
+        invalidTokens: Object.freeze([]),
+        errorMessage: null
+      });
+    }
+    const rawInput =
+      typeof cloneTestAllowedDestinationsInput === "string"
+        ? cloneTestAllowedDestinationsInput
+        : "";
+    if (rawInput.trim() === "") {
+      return Object.freeze({
+        hasNonBlankInput: false,
+        valid: true,
+        allowedDestinations: null,
+        invalidTokens: Object.freeze([]),
+        errorMessage: null
+      });
+    }
+
+    const rawSegments = rawInput.split(",");
+    const canonicalScopedList = [];
+    const invalidTokens = [];
+
+    for (let i = 0; i < rawSegments.length; i += 1) {
+      const segment = rawSegments[i].trim();
+      if (!segment) {
+        invalidTokens.push("(empty comma-separated entry)");
+        continue;
+      }
+      const canon = canonicalizeSubmittedRepairKey(segment);
+      const contract = canon ? getFieldContractByDestination(canon) : null;
+      if (
+        !canon ||
+        !contract ||
+        contract.isWritableInBatch1 !== true ||
+        !BENCH_V2_BATCH_1_WRITABLE_DESTINATIONS.has(canon)
+      ) {
+        invalidTokens.push(
+          canon && canon !== segment ? `${segment} (-> ${canon})` : segment
+        );
+        continue;
+      }
+      if (!canonicalScopedList.includes(canon)) {
+        canonicalScopedList.push(canon);
+      }
+    }
+
+    if (invalidTokens.length > 0) {
+      return Object.freeze({
+        hasNonBlankInput: true,
+        valid: false,
+        allowedDestinations: Object.freeze([]),
+        invalidTokens: Object.freeze(invalidTokens),
+        errorMessage: `Blocked by Clone Test Destination Filter: invalid, empty, or non-writable destination entry [${invalidTokens.join(", ")}]. Fix or clear the Allowed Destinations filter before running preflight or save.`
+      });
+    }
+
+    if (canonicalScopedList.length === 0) {
+      return Object.freeze({
+        hasNonBlankInput: true,
+        valid: false,
+        allowedDestinations: Object.freeze([]),
+        invalidTokens: Object.freeze([rawInput.trim()]),
+        errorMessage:
+          "Blocked by Clone Test Destination Filter: non-blank Allowed Destinations input resolved to zero valid Batch 1 writable clone destinations."
+      });
+    }
+
+    return Object.freeze({
+      hasNonBlankInput: true,
+      valid: true,
+      allowedDestinations: Object.freeze(canonicalScopedList),
+      invalidTokens: Object.freeze([]),
+      errorMessage: null
+    });
+  }, [isCloneTestModeEnabled, cloneTestAllowedDestinationsInput]);
+
+  const activeTestExecutionContext = React.useMemo(() => {
+    if (!isCloneTestModeEnabled) {
+      return null;
+    }
+    const cleanJobId = cloneTestJobIdInput.trim();
+    // Fail-closed contract binding: when non-blank filter input is invalid or resolves to 0 valid
+    // destinations, pass `allowedDestinations: []` (never `null`) so `parseTestExecutionContext`
+    // and `evaluateBoundedCloneTestFence` reject with `isTestContextActive: true`,
+    // `contextValid: false`, `errorCode: "invalid_test_allowed_destinations"` and NEVER broaden
+    // scope or fall back to ordinary mode.
+    const resolvedAllowedDestinations =
+      !cloneTestAllowedDestinationsValidation.hasNonBlankInput
+        ? null
+        : cloneTestAllowedDestinationsValidation.valid
+          ? cloneTestAllowedDestinationsValidation.allowedDestinations
+          : Object.freeze([]);
+
+    return Object.freeze({
+      enabled: true,
+      mode: "clone_stage_test",
+      allowedProductId: BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID,
+      allowedDestinations: resolvedAllowedDestinations,
+      allowCloneTitleUpdate: Boolean(allowCloneTestTitleUpdate),
+      allowExplicitFixtureRemnantRemoval: false,
+      approvedFixtureRemnantRemovals: [],
+      jobId: cleanJobId ? cleanJobId.slice(0, 120) : null
+    });
+  }, [
+    isCloneTestModeEnabled,
+    allowCloneTestTitleUpdate,
+    cloneTestJobIdInput,
+    cloneTestAllowedDestinationsValidation
+  ]);
+
+  const parsedActiveCloneTestContext = React.useMemo(
+    () => parseTestExecutionContext(activeTestExecutionContext, null),
+    [activeTestExecutionContext]
+  );
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -1986,16 +2793,151 @@ export default function BenchV2Route() {
     keepOriginalByProductRef.current = keepOriginalByProduct;
   }, [keepOriginalByProduct]);
 
+  const applyIncomingBaselineSnapshotReconciled = useCallback(
+    (snap, sourceLabel = "loader") => {
+      if (!snap || typeof snap !== "object" || !isExactProductGid(snap.productId)) {
+        return;
+      }
+      const pid = snap.productId;
+      const incomingIdentity = `${snap.baselineRevisionToken || "no_rev"}::${snap.loadedAt || "no_ts"}`;
+      if (lastAppliedBaselineIdentityByProductRef.current.get(pid) === incomingIdentity) {
+        return;
+      }
+
+      const previousSnap = baselineByProductRef.current?.[pid] || null;
+      lastAppliedBaselineIdentityByProductRef.current.set(pid, incomingIdentity);
+
+      if (previousSnap && previousSnap.productId === pid) {
+        const prevToken = previousSnap.baselineRevisionToken || null;
+        const nextToken = snap.baselineRevisionToken || null;
+        const shouldReconcileWorkingState =
+          prevToken === null || nextToken === null || prevToken !== nextToken;
+
+        if (shouldReconcileWorkingState) {
+          const currentProdProposals = proposedByProductRef.current?.[pid] || {};
+          const currentProdApprovals = approvalsByProductRef.current?.[pid] || {};
+          const currentProdKeepOrig = keepOriginalByProductRef.current?.[pid] || {};
+
+          const reconciled = reconcileWorkingStateAcrossBaselineRefresh({
+            productId: pid,
+            previousBaselineSnapshot: previousSnap,
+            nextBaselineSnapshot: snap,
+            proposedMapForProduct: currentProdProposals,
+            approvalsMapForProduct: currentProdApprovals,
+            keepOriginalMapForProduct: currentProdKeepOrig
+          });
+
+          // Strictly preserve all dirty drafts in proposedByProduct; retire ONLY drifted approvals/keepOriginal
+          proposedByProductRef.current = {
+            ...proposedByProductRef.current,
+            [pid]: reconciled.preservedProposedMap
+          };
+          setProposedByProduct((prev) => ({
+            ...prev,
+            [pid]: reconciled.preservedProposedMap
+          }));
+
+          if (reconciled.invalidatedApprovalDestinations.length > 0) {
+            approvalsByProductRef.current = {
+              ...approvalsByProductRef.current,
+              [pid]: reconciled.nextApprovalsMap
+            };
+            setApprovalsByProduct((prev) => ({
+              ...prev,
+              [pid]: reconciled.nextApprovalsMap
+            }));
+          }
+
+          if (reconciled.invalidatedKeepOriginalDestinations.length > 0) {
+            keepOriginalByProductRef.current = {
+              ...keepOriginalByProductRef.current,
+              [pid]: reconciled.nextKeepOriginalMap
+            };
+            setKeepOriginalByProduct((prev) => ({
+              ...prev,
+              [pid]: reconciled.nextKeepOriginalMap
+            }));
+          }
+
+          if (
+            reconciled.externallyChangedDestinations.length > 0 ||
+            reconciled.invalidatedApprovalDestinations.length > 0 ||
+            reconciled.invalidatedKeepOriginalDestinations.length > 0 ||
+            reconciled.draftsNowMatchingSavedDestinations.length > 0
+          ) {
+            setReconciliationNoticeByProduct((prev) => ({
+              ...prev,
+              [pid]: {
+                reconciledAt: new Date().toISOString(),
+                sourceLabel,
+                baselineRevisionToken: nextToken,
+                preservedDraftCount: Object.keys(reconciled.preservedProposedMap).length,
+                externallyChangedDestinations: reconciled.externallyChangedDestinations,
+                invalidatedApprovalDestinations: reconciled.invalidatedApprovalDestinations,
+                invalidatedKeepOriginalDestinations: reconciled.invalidatedKeepOriginalDestinations,
+                draftsNowMatchingSavedDestinations: reconciled.draftsNowMatchingSavedDestinations
+              }
+            }));
+          }
+        }
+      }
+
+      baselineByProductRef.current = {
+        ...baselineByProductRef.current,
+        [pid]: snap
+      };
+      setBaselineByProduct((prev) => ({
+        ...prev,
+        [pid]: snap
+      }));
+
+      // Clear stale out-of-date probe warning once a fresh baseline carrying the probed revision token lands
+      setFreshnessStatusByProduct((prev) => {
+        const existingProbe = prev[pid];
+        if (!existingProbe) return prev;
+        if (
+          snap.baselineRevisionToken &&
+          existingProbe.latestRevisionToken &&
+          snap.baselineRevisionToken === existingProbe.latestRevisionToken
+        ) {
+          return {
+            ...prev,
+            [pid]: {
+              ...existingProbe,
+              state: "fresh_reconciled",
+              hasChanged: false,
+              knownRevisionToken: snap.baselineRevisionToken,
+              reconciledAt: new Date().toISOString(),
+              summary:
+                "Baseline reloaded and reconciled with latest Shopify revision token. Dirty drafts were preserved."
+            }
+          };
+        }
+        return prev;
+      });
+    },
+    []
+  );
+
   useEffect(() => {
     const snap = loaderData?.baselineSnapshot;
     if (snap && isExactProductGid(snap.productId)) {
-      setBaselineByProduct((prev) => ({
-        ...prev,
-        [snap.productId]: snap
-      }));
+      // Save-race protection: if a save is actively in flight for this exact product,
+      // queue the incoming loader snapshot instead of dropping it or clobbering the in-flight save;
+      // replay and reconcile immediately once the save settles.
+      if (
+        isWriterBusyBridgeRef.current &&
+        (!activeSaveProductIdBridgeRef.current ||
+          activeSaveProductIdBridgeRef.current === snap.productId)
+      ) {
+        deferredLoaderSnapshotByProductRef.current.set(snap.productId, snap);
+      } else {
+        deferredLoaderSnapshotByProductRef.current.delete(snap.productId);
+        applyIncomingBaselineSnapshotReconciled(snap, "loader_navigation_or_revalidate");
+      }
     }
 
-    if (loaderData?.selectorPage && !loaderData?.pickerOnly) {
+    if (loaderData?.selectorPage && !loaderData?.pickerOnly && !loaderData?.freshnessProbe) {
       setPickerPageState((prev) => {
         if (
           prev.appliedSearch === (loaderData.selectorPage.appliedSearch || "") &&
@@ -2010,7 +2952,14 @@ export default function BenchV2Route() {
     setKnownProductsById((prev) =>
       mergeKnownProductsMap(prev, loaderData?.selectorPage?.items, snap)
     );
-  }, [loaderData?.baselineSnapshot, loaderData?.selectorPage, loaderData?.loadedAt, loaderData?.pickerOnly]);
+  }, [
+    loaderData?.baselineSnapshot,
+    loaderData?.selectorPage,
+    loaderData?.loadedAt,
+    loaderData?.pickerOnly,
+    loaderData?.freshnessProbe,
+    applyIncomingBaselineSnapshotReconciled
+  ]);
 
   useEffect(() => {
     if (pickerFetcher.state !== "idle" || !pickerFetcher.data) return;
@@ -2088,12 +3037,15 @@ export default function BenchV2Route() {
     setClientPrevalidationBanner
   });
 
-  // 8. Save Request Tracking, Prevalidation & Verified-Only Readback Controller Hook
+  // 8. Save Request Tracking, Prevalidation, No-Write Preflight & Verified-Only Readback Controller Hook
   const {
     isWriterBusy,
+    activeSaveSubmission,
     lastSaveReport,
     setLastSaveReport,
-    handleExplicitSaveApprovedChanges
+    handleExplicitSaveApprovedChanges,
+    handleExplicitNoWritePreflightApprovedChanges,
+    inspectSaveCancellationBounds
   } = useBenchV2SaveController({
     activeProductId,
     activeProductTitle,
@@ -2110,8 +3062,225 @@ export default function BenchV2Route() {
     setBaselineByProduct,
     setKnownProductsById,
     setClientPrevalidationBanner,
-    setOpenDrawersById
+    setOpenDrawersById,
+    activeTestExecutionContext
   });
+
+  isWriterBusyBridgeRef.current = Boolean(isWriterBusy);
+  activeSaveProductIdBridgeRef.current = activeSaveSubmission?.productId || null;
+
+  // Replay any loader baseline refresh that arrived during an in-flight save so it is never silently dropped,
+  // and trigger a clean revalidation if the save mutated state after that queued snapshot was captured.
+  useEffect(() => {
+    if (isWriterBusy) return;
+    if (deferredLoaderSnapshotByProductRef.current.size === 0) return;
+    const entries = Array.from(deferredLoaderSnapshotByProductRef.current.entries());
+    deferredLoaderSnapshotByProductRef.current.clear();
+    for (let i = 0; i < entries.length; i += 1) {
+      const [pid, queuedSnap] = entries[i];
+      const currentSnap = baselineByProductRef.current?.[pid] || null;
+      const currentLoadedMs = currentSnap?.loadedAt ? Date.parse(currentSnap.loadedAt) : NaN;
+      const queuedLoadedMs = queuedSnap?.loadedAt ? Date.parse(queuedSnap.loadedAt) : NaN;
+      if (
+        Number.isFinite(currentLoadedMs) &&
+        Number.isFinite(queuedLoadedMs) &&
+        queuedLoadedMs < currentLoadedMs
+      ) {
+        if (revalidator.state === "idle") {
+          revalidator.revalidate();
+        }
+      } else {
+        applyIncomingBaselineSnapshotReconciled(queuedSnap, "deferred_post_save_replay");
+      }
+    }
+  }, [isWriterBusy, revalidator, applyIncomingBaselineSnapshotReconciled]);
+
+  const isFreshnessProbeBusy = freshnessFetcher.state !== "idle";
+
+  const handleCheckProductFreshness = useCallback(() => {
+    if (
+      isFreshnessProbeBusy ||
+      isWriterBusy ||
+      isBaselineReloading ||
+      isSwitchingSelectedProductRef.current
+    ) {
+      return;
+    }
+    const targetPid = activeProductIdRef.current;
+    const snap = currentBaselineRef.current;
+    if (!isExactProductGid(targetPid) || !snap || snap.productId !== targetPid) {
+      setClientPrevalidationBanner({
+        tone: "warning",
+        title: "Cannot check freshness: baseline not loaded",
+        reasons: ["Load or reload the selected product baseline first."]
+      });
+      return;
+    }
+
+    const probeRequestId = `fprobe_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const knownRevToken =
+      typeof snap.baselineRevisionToken === "string" && snap.baselineRevisionToken.trim() !== ""
+        ? snap.baselineRevisionToken.trim()
+        : null;
+    const knownUpdatedAt =
+      typeof snap.productUpdatedAt === "string" && snap.productUpdatedAt.trim() !== ""
+        ? snap.productUpdatedAt.trim()
+        : typeof snap.nativeTargets?.updatedAt === "string" &&
+            snap.nativeTargets.updatedAt.trim() !== ""
+          ? snap.nativeTargets.updatedAt.trim()
+          : null;
+
+    activeFreshnessProbeMetaRef.current = {
+      probeRequestId,
+      productId: targetPid,
+      knownRevisionToken: knownRevToken,
+      knownProductUpdatedAt: knownUpdatedAt,
+      startedAt: new Date().toISOString()
+    };
+
+    setFreshnessStatusByProduct((prev) => ({
+      ...prev,
+      [targetPid]: {
+        state: "probing",
+        probeRequestId,
+        productId: targetPid,
+        knownRevisionToken: knownRevToken,
+        latestRevisionToken: null,
+        hasChanged: null,
+        probedAt: null,
+        summary: "Checking live Shopify product, variant, media, and metafield freshness..."
+      }
+    }));
+
+    const params = new URLSearchParams();
+    params.set("freshnessProbe", "1");
+    params.set("productId", targetPid);
+    params.set("probeRequestId", probeRequestId);
+    if (knownRevToken) {
+      params.set("knownRevisionToken", knownRevToken);
+    }
+    if (knownUpdatedAt) {
+      params.set("knownProductUpdatedAt", knownUpdatedAt);
+    }
+    freshnessFetcher.load(`/app/bench-v2?${params.toString()}`);
+  }, [freshnessFetcher, isFreshnessProbeBusy, isWriterBusy, isBaselineReloading, setClientPrevalidationBanner]);
+
+  useEffect(() => {
+    if (freshnessFetcher.state !== "idle" || !freshnessFetcher.data) return;
+    const rawData = freshnessFetcher.data;
+    if (rawData.freshnessProbe !== true || !rawData.probe) return;
+
+    const expectedMeta = activeFreshnessProbeMetaRef.current;
+    if (!expectedMeta) return;
+    if (processedFreshnessProbeIdRef.current === expectedMeta.probeRequestId) return;
+    if (rawData.probeRequestId && rawData.probeRequestId !== expectedMeta.probeRequestId) {
+      return;
+    }
+    processedFreshnessProbeIdRef.current = expectedMeta.probeRequestId;
+
+    const probe = rawData.probe;
+    const targetPid = expectedMeta.productId;
+
+    // Guard against stale product responses or baseline/save races while probe was in flight
+    if (
+      probe.productId !== targetPid ||
+      activeProductIdRef.current !== targetPid ||
+      isSwitchingSelectedProductRef.current ||
+      isWriterBusyBridgeRef.current
+    ) {
+      return;
+    }
+
+    const latestSnapForPid = baselineByProductRef.current?.[targetPid] || null;
+    const currentSnapRevToken = latestSnapForPid?.baselineRevisionToken || null;
+    if (
+      expectedMeta.knownRevisionToken &&
+      currentSnapRevToken &&
+      expectedMeta.knownRevisionToken !== currentSnapRevToken
+    ) {
+      // Local baseline already updated while probe was in flight; ignore stale probe comparison
+      return;
+    }
+
+    if (!probe.ok || !probe.probeComplete) {
+      setFreshnessStatusByProduct((prev) => ({
+        ...prev,
+        [targetPid]: {
+          state: "incomplete_or_error",
+          probeRequestId: expectedMeta.probeRequestId,
+          productId: targetPid,
+          knownRevisionToken: expectedMeta.knownRevisionToken,
+          latestRevisionToken: probe.baselineRevisionToken || null,
+          productStatus: probe.productStatus || null,
+          hasChanged: null,
+          probedAt: probe.probedAt || rawData.loadedAt || new Date().toISOString(),
+          summary:
+            probe.error ||
+            "Freshness probe was incomplete; live change status could not be confirmed."
+        }
+      }));
+      return;
+    }
+
+    if (probe.hasChanged === true) {
+      setFreshnessStatusByProduct((prev) => ({
+        ...prev,
+        [targetPid]: {
+          state: "drift_detected",
+          probeRequestId: expectedMeta.probeRequestId,
+          productId: targetPid,
+          knownRevisionToken: expectedMeta.knownRevisionToken,
+          latestRevisionToken: probe.baselineRevisionToken,
+          latestProductUpdatedAt: probe.productUpdatedAt || null,
+          productStatus: probe.productStatus || null,
+          comparisonBasis: probe.comparisonBasis,
+          hasChanged: true,
+          probedAt: probe.probedAt || rawData.loadedAt || new Date().toISOString(),
+          summary:
+            "Live Shopify baseline changed since your current Bench load. Click 'Reload & Reconcile Baseline' to preserve your dirty drafts and revalidate approvals."
+        }
+      }));
+      return;
+    }
+
+    if (probe.hasChanged === false) {
+      setFreshnessStatusByProduct((prev) => ({
+        ...prev,
+        [targetPid]: {
+          state: "up_to_date",
+          probeRequestId: expectedMeta.probeRequestId,
+          productId: targetPid,
+          knownRevisionToken: expectedMeta.knownRevisionToken,
+          latestRevisionToken: probe.baselineRevisionToken,
+          latestProductUpdatedAt: probe.productUpdatedAt || null,
+          productStatus: probe.productStatus || null,
+          comparisonBasis: probe.comparisonBasis,
+          hasChanged: false,
+          probedAt: probe.probedAt || rawData.loadedAt || new Date().toISOString(),
+          summary: `Verified up to date with Shopify (${probe.comparisonBasis}; token ${probe.baselineRevisionToken?.slice(0, 18) || "verified"}…).`
+        }
+      }));
+      return;
+    }
+
+    setFreshnessStatusByProduct((prev) => ({
+      ...prev,
+      [targetPid]: {
+        state: "reference_token_missing",
+        probeRequestId: expectedMeta.probeRequestId,
+        productId: targetPid,
+        knownRevisionToken: expectedMeta.knownRevisionToken,
+        latestRevisionToken: probe.baselineRevisionToken,
+        latestProductUpdatedAt: probe.productUpdatedAt || null,
+        productStatus: probe.productStatus || null,
+        comparisonBasis: probe.comparisonBasis,
+        hasChanged: null,
+        probedAt: probe.probedAt || rawData.loadedAt || new Date().toISOString(),
+        summary:
+          "Live Shopify token read succeeded, but local baseline had no revision token (e.g., immediately after partial in-place update). Click 'Reload & Reconcile Baseline' to bind the fresh token."
+      }
+    }));
+  }, [freshnessFetcher.state, freshnessFetcher.data]);
 
   const isMutatingOrSwitchingBusy = Boolean(
     isWriterBusy || isJsonImportBusy || isBaselineReloading || isSwitchingSelectedProduct
@@ -3172,6 +4341,49 @@ export default function BenchV2Route() {
     [currentBaseline]
   );
 
+  // Non-error save/preflight outcome separation:
+  // BenchV2HeaderAndBannersView stays untouched and renders any non-ALL_SUBMITTED_DESTINATIONS_VERIFIED
+  // report in its red box. Suppress ONLY clean, zero-failure NO_WRITE_PREFLIGHT_PASSED and
+  // NO_CHANGES_REQUIRED from the header's red box and render them in the dedicated non-error
+  // banner below. Every failed, blocked, fence-rejected, precondition-blocked, partial, or
+  // unconfirmed outcome remains in BenchV2HeaderAndBannersView's red error box unmasked.
+  const isCleanNonErrorSaveOrPreflightOutcome = Boolean(
+    lastSaveReport &&
+      lastSaveReport.productId === activeProductId &&
+      (lastSaveReport.overallOutcome === "NO_WRITE_PREFLIGHT_PASSED" ||
+        lastSaveReport.overallOutcome === "NO_CHANGES_REQUIRED") &&
+      Object.keys(lastSaveReport.blockedFields || {}).length === 0 &&
+      Object.keys(lastSaveReport.unresolvedChanges || {}).length === 0 &&
+      Object.keys(lastSaveReport.conflicts || {}).length === 0 &&
+      (!Array.isArray(lastSaveReport.unconfirmedDestinations) ||
+        lastSaveReport.unconfirmedDestinations.length === 0) &&
+      (!Array.isArray(lastSaveReport.unsupportedKeys) ||
+        lastSaveReport.unsupportedKeys.length === 0) &&
+      (!Array.isArray(lastSaveReport.errors) || lastSaveReport.errors.length === 0)
+  );
+
+  const headerSaveReport = isCleanNonErrorSaveOrPreflightOutcome ? null : lastSaveReport;
+  const currentFreshnessStatus = freshnessStatusByProduct[activeProductId] || null;
+  const currentReconciliationNotice = reconciliationNoticeByProduct[activeProductId] || null;
+  const currentCancellationBounds = isWriterBusy
+    ? describeRepairCancellationBounds("request_in_flight")
+    : activeSaveReportForCurrentProduct?.verifiedDestinations?.length > 0
+      ? describeRepairCancellationBounds("post_save_completed")
+      : describeRepairCancellationBounds("pre_submit");
+  const isActiveProductAuthorizedTestClone =
+    activeProductId === BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID;
+  const presentCloneFixtureRemnants = Array.isArray(
+    currentBaseline?.categoryMismatchTestBypass?.presentFixtureRemnantDestinations
+  )
+    ? currentBaseline.categoryMismatchTestBypass.presentFixtureRemnantDestinations
+    : activeProductId === BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID &&
+        currentBaseline?.currentMetafields
+      ? BENCH_V2_CLONE_FIXTURE_REMNANT_LIST.filter((k) => {
+          const v = currentBaseline.currentMetafields[k];
+          return v !== undefined && v !== null && String(v).trim() !== "" && String(v).trim() !== "[]";
+        })
+      : [];
+
   return (
     <div
       style={{
@@ -3232,7 +4444,7 @@ export default function BenchV2Route() {
           currentAiScanReport={currentAiScanReport}
           clientPrevalidationBanner={clientPrevalidationBanner}
           setClientPrevalidationBanner={setClientPrevalidationBanner}
-          lastSaveReport={lastSaveReport}
+          lastSaveReport={headerSaveReport}
           setLastSaveReport={setLastSaveReport}
           handleExplicitAiScanProduct={handleExplicitAiScanProduct}
           handleLoadStandardizedReferenceChoices={handleLoadStandardizedReferenceChoices}
@@ -3258,11 +4470,627 @@ export default function BenchV2Route() {
           handleDismissJsonImportReport={handleDismissJsonImportReport}
         />
 
+        {/* NON-ERROR BANNER FOR GENUINE NO-WRITE PREFLIGHT PASSED OR NO CHANGES REQUIRED */}
+        {isCleanNonErrorSaveOrPreflightOutcome && lastSaveReport && (
+          <div
+            role="region"
+            aria-label={
+              lastSaveReport.overallOutcome === "NO_WRITE_PREFLIGHT_PASSED"
+                ? "No-Write Preflight Passed"
+                : "No Changes Required"
+            }
+            style={{
+              backgroundColor:
+                lastSaveReport.overallOutcome === "NO_WRITE_PREFLIGHT_PASSED"
+                  ? "#eff6ff"
+                  : "#f0fdf4",
+              border:
+                lastSaveReport.overallOutcome === "NO_WRITE_PREFLIGHT_PASSED"
+                  ? "2px solid #1d4ed8"
+                  : "2px solid #15803d",
+              color:
+                lastSaveReport.overallOutcome === "NO_WRITE_PREFLIGHT_PASSED"
+                  ? "#1e3a8a"
+                  : "#14532d",
+              borderRadius: "10px",
+              padding: "18px 22px",
+              marginBottom: "20px"
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "flex-start",
+                gap: "12px"
+              }}
+            >
+              <div>
+                <div style={{ fontSize: "18px", fontWeight: 700 }}>
+                  {lastSaveReport.overallOutcome === "NO_WRITE_PREFLIGHT_PASSED"
+                    ? `No-Write Preflight Passed (${
+                        Array.isArray(lastSaveReport.preflightValidatedDestinations)
+                          ? lastSaveReport.preflightValidatedDestinations.length
+                          : 0
+                      } field${
+                        lastSaveReport.preflightValidatedDestinations?.length === 1 ? "" : "s"
+                      } validated — 0 Shopify writes executed)`
+                    : "No Changes Required (0 Shopify writes executed)"}
+                </div>
+                <div style={{ marginTop: "4px", fontSize: "15px", color: "#0f172a" }}>
+                  {lastSaveReport.message}
+                </div>
+                {lastSaveReport.outcomeReceipt?.categoryBypassDisclosure?.active && (
+                  <div
+                    style={{
+                      marginTop: "8px",
+                      padding: "8px 10px",
+                      borderRadius: "6px",
+                      backgroundColor: "#fffbeb",
+                      border: "1px solid #d97706",
+                      color: "#78350f",
+                      fontSize: "13px"
+                    }}
+                  >
+                    <strong>Test-Fixture Category Bypass Disclosure:</strong>{" "}
+                    {lastSaveReport.outcomeReceipt.categoryBypassDisclosure.note}
+                  </div>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setLastSaveReport(null)}
+                style={{
+                  backgroundColor: "#ffffff",
+                  color: "#0f172a",
+                  border: "1px solid #475569",
+                  borderRadius: "6px",
+                  padding: "6px 12px",
+                  cursor: "pointer",
+                  fontSize: "14px",
+                  fontWeight: 600
+                }}
+              >
+                Close
+              </button>
+            </div>
+            <details style={{ marginTop: "10px", fontSize: "14px", color: "#334155" }}>
+              <summary style={{ cursor: "pointer", fontWeight: 600 }}>
+                Preflight &amp; Receipt Technical Details
+              </summary>
+              <div style={{ marginTop: "6px" }}>
+                <div>
+                  <strong>Product GID:</strong> <code>{lastSaveReport.productId}</code> |
+                  <strong> Execution Mode:</strong>{" "}
+                  <code>{lastSaveReport.executionMode || BENCH_V2_EXECUTION_MODES.EXECUTE_WRITE}</code>{" "}
+                  | <strong>Clone Test Mode:</strong> {String(Boolean(lastSaveReport.isTestContextActive))} |
+                  <strong> Writes Executed:</strong> {String(Boolean(lastSaveReport.writesExecuted))}
+                </div>
+                <div>
+                  <strong>Preflight Validated:</strong>{" "}
+                  {Array.isArray(lastSaveReport.preflightValidatedDestinations) &&
+                  lastSaveReport.preflightValidatedDestinations.length > 0
+                    ? lastSaveReport.preflightValidatedDestinations.join(", ")
+                    : "None"}{" "}
+                  | <strong>Unchanged:</strong>{" "}
+                  {Array.isArray(lastSaveReport.unchanged) && lastSaveReport.unchanged.length > 0
+                    ? lastSaveReport.unchanged.join(", ")
+                    : "None"}
+                </div>
+                {lastSaveReport.telemetryReceiptMeta?.reportId && (
+                  <div>
+                    <strong>Telemetry Receipt ID:</strong>{" "}
+                    <code>{lastSaveReport.telemetryReceiptMeta.reportId}</code>
+                  </div>
+                )}
+                <div style={{ marginTop: "4px" }}>
+                  <strong>Cancellation Bounds:</strong>{" "}
+                  {lastSaveReport.cancellationBounds?.summary || currentCancellationBounds.summary}
+                </div>
+              </div>
+            </details>
+          </div>
+        )}
+
+        {/* REMAINING RECEIPT / BYPASS DISCLOSURE SUPPLEMENT FOR REAL SAVES OR BLOCKED RUNS */}
+        {!isCleanNonErrorSaveOrPreflightOutcome &&
+          activeSaveReportForCurrentProduct &&
+          (activeSaveReportForCurrentProduct.outcomeReceipt?.categoryBypassDisclosure?.active ||
+            activeSaveReportForCurrentProduct.telemetryReceiptMeta?.reportId ||
+            activeSaveReportForCurrentProduct.isTestContextActive) && (
+            <div
+              role="region"
+              aria-label="Execution Receipt & Clone Test Disclosures"
+              style={{
+                backgroundColor: "#ffffff",
+                border: "1px solid #94a3b8",
+                borderRadius: "8px",
+                padding: "12px 16px",
+                marginBottom: "16px",
+                fontSize: "14px",
+                color: "#1e293b"
+              }}
+            >
+              <div>
+                <strong>Receipt Classification:</strong>{" "}
+                <code>
+                  {activeSaveReportForCurrentProduct.outcomeReceipt?.outcomeClass ||
+                    activeSaveReportForCurrentProduct.overallOutcome}
+                </code>{" "}
+                | <strong>Clone Test Mode:</strong>{" "}
+                {activeSaveReportForCurrentProduct.isTestContextActive ? "ON" : "OFF"}
+                {activeSaveReportForCurrentProduct.telemetryReceiptMeta?.reportId && (
+                  <>
+                    {" "}
+                    | <strong>Sidekick Receipt ID:</strong>{" "}
+                    <code>{activeSaveReportForCurrentProduct.telemetryReceiptMeta.reportId}</code>
+                  </>
+                )}
+              </div>
+              {activeSaveReportForCurrentProduct.outcomeReceipt?.categoryBypassDisclosure
+                ?.active && (
+                <div style={{ marginTop: "4px", color: "#92400e", fontWeight: 600 }}>
+                  {activeSaveReportForCurrentProduct.outcomeReceipt.categoryBypassDisclosure.note}
+                </div>
+              )}
+            </div>
+          )}
+
+        {/* DIRTY-DRAFT RECONCILIATION NOTICE BANNER */}
+        {currentReconciliationNotice && (
+          <div
+            role="status"
+            style={{
+              backgroundColor: "#fffbeb",
+              border: "2px solid #b45309",
+              color: "#78350f",
+              borderRadius: "10px",
+              padding: "14px 18px",
+              marginBottom: "20px",
+              fontSize: "15px"
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "flex-start",
+                gap: "12px"
+              }}
+            >
+              <div>
+                <strong>
+                  Baseline Reconciled Safely (Preserved {currentReconciliationNotice.preservedDraftCount} Local Draft
+                  {currentReconciliationNotice.preservedDraftCount === 1 ? "" : "s"})
+                </strong>
+                <div style={{ marginTop: "4px", color: "#0f172a", fontSize: "14px" }}>
+                  {currentReconciliationNotice.externallyChangedDestinations.length > 0 && (
+                    <div>
+                      &bull; <strong>Changed on Shopify:</strong>{" "}
+                      {currentReconciliationNotice.externallyChangedDestinations.join(", ")}
+                    </div>
+                  )}
+                  {currentReconciliationNotice.invalidatedApprovalDestinations.length > 0 && (
+                    <div>
+                      &bull; <strong>Drifted Approvals Retired for Re-Review (Draft Text Kept):</strong>{" "}
+                      {currentReconciliationNotice.invalidatedApprovalDestinations.join(", ")}
+                    </div>
+                  )}
+                  {currentReconciliationNotice.invalidatedKeepOriginalDestinations.length > 0 && (
+                    <div>
+                      &bull; <strong>Drifted Keep-Original Decisions Cleared:</strong>{" "}
+                      {currentReconciliationNotice.invalidatedKeepOriginalDestinations.join(", ")}
+                    </div>
+                  )}
+                  {currentReconciliationNotice.draftsNowMatchingSavedDestinations.length > 0 && (
+                    <div>
+                      &bull; <strong>Local Drafts Now Matching Saved Value:</strong>{" "}
+                      {currentReconciliationNotice.draftsNowMatchingSavedDestinations.join(", ")}
+                    </div>
+                  )}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  setReconciliationNoticeByProduct((prev) => {
+                    const next = { ...prev };
+                    delete next[activeProductId];
+                    return next;
+                  })
+                }
+                style={{
+                  backgroundColor: "#ffffff",
+                  color: "#0f172a",
+                  border: "1px solid #475569",
+                  borderRadius: "6px",
+                  padding: "4px 10px",
+                  cursor: "pointer",
+                  fontSize: "13px",
+                  fontWeight: 600
+                }}
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* STEP 5 OPERATOR CONTROLS: CLONE TEST FENCE, NO-WRITE PREFLIGHT, CANCELLATION & ON-DEMAND FRESHNESS */}
+        <section
+          aria-label="Clone Test Fence, No-Write Preflight, and Freshness Controls"
+          style={{
+            backgroundColor: isCloneTestModeEnabled ? "#fffbeb" : "#ffffff",
+            border: isCloneTestModeEnabled ? "2px solid #d97706" : "1px solid #cbd5e1",
+            borderRadius: "10px",
+            padding: "14px 18px",
+            marginBottom: "20px"
+          }}
+        >
+          <div
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              justifyContent: "space-between",
+              alignItems: "center",
+              gap: "12px"
+            }}
+          >
+            <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "12px" }}>
+              <label
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "8px",
+                  fontWeight: 700,
+                  fontSize: "15px",
+                  color: "#0f172a",
+                  cursor: isWriterBusy ? "not-allowed" : "pointer"
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={isCloneTestModeEnabled}
+                  disabled={isWriterBusy}
+                  onChange={(e) => setIsCloneTestModeEnabled(e.target.checked)}
+                  style={{ width: "18px", height: "18px" }}
+                />
+                <span>
+                  Clone Test Mode ({
+                    isCloneTestModeEnabled
+                      ? "ACTIVE — Locked to Stage Test Clone 15455045550331 (Draft Only)"
+                      : "OFF — Normal Catalog Mode"
+                  })
+                </span>
+              </label>
+
+              {!isActiveProductAuthorizedTestClone && (
+                <button
+                  type="button"
+                  onClick={() => handleSelectProductGid(BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID)}
+                  disabled={isAnyOperationBusy || isJsonImportBusy}
+                  style={{
+                    padding: "6px 12px",
+                    fontSize: "13px",
+                    fontWeight: 700,
+                    borderRadius: "6px",
+                    border: "1px solid #334155",
+                    backgroundColor:
+                      isAnyOperationBusy || isJsonImportBusy ? "#cbd5e1" : "#f8fafc",
+                    color: "#0f172a",
+                    cursor:
+                      isAnyOperationBusy || isJsonImportBusy ? "not-allowed" : "pointer"
+                  }}
+                >
+                  Load Stage Test Clone (15455045550331)
+                </button>
+              )}
+            </div>
+
+            <div style={{ display: "flex", flexWrap: "wrap", gap: "10px", alignItems: "center" }}>
+              <button
+                type="button"
+                onClick={() => handleExplicitNoWritePreflightApprovedChanges()}
+                disabled={
+                  isAnyOperationBusy ||
+                  isJsonImportBusy ||
+                  validApprovedRows.length === 0
+                }
+                style={{
+                  padding: "8px 14px",
+                  fontSize: "14px",
+                  fontWeight: 700,
+                  borderRadius: "8px",
+                  border: "2px solid #1d4ed8",
+                  backgroundColor:
+                    isAnyOperationBusy || isJsonImportBusy || validApprovedRows.length === 0
+                      ? "#cbd5e1"
+                      : "#eff6ff",
+                  color:
+                    isAnyOperationBusy || isJsonImportBusy || validApprovedRows.length === 0
+                      ? "#475569"
+                      : "#1e3a8a",
+                  cursor:
+                    isAnyOperationBusy || isJsonImportBusy || validApprovedRows.length === 0
+                      ? "not-allowed"
+                      : "pointer"
+                }}
+              >
+                {`Run No-Write Preflight (${validApprovedRows.length})`}
+              </button>
+
+              <button
+                type="button"
+                onClick={handleCheckProductFreshness}
+                disabled={
+                  isFreshnessProbeBusy ||
+                  isWriterBusy ||
+                  isBaselineReloading ||
+                  isForegroundProductSwitchLoading ||
+                  !currentBaseline ||
+                  currentBaseline.productId !== activeProductId
+                }
+                style={{
+                  padding: "8px 14px",
+                  fontSize: "14px",
+                  fontWeight: 700,
+                  borderRadius: "8px",
+                  border: "2px solid #0f766e",
+                  backgroundColor:
+                    isFreshnessProbeBusy ||
+                    isWriterBusy ||
+                    isBaselineReloading ||
+                    !currentBaseline
+                      ? "#cbd5e1"
+                      : "#f0fdfa",
+                  color: "#0f172a",
+                  cursor:
+                    isFreshnessProbeBusy ||
+                    isWriterBusy ||
+                    isBaselineReloading ||
+                    !currentBaseline
+                      ? "not-allowed"
+                      : "pointer"
+                }}
+              >
+                {isFreshnessProbeBusy ? "Checking Freshness…" : "Check Shopify Freshness"}
+              </button>
+
+              {isWriterBusy && (
+                <button
+                  type="button"
+                  onClick={() => inspectSaveCancellationBounds({ showBannerIfInFlight: true })}
+                  style={{
+                    padding: "8px 12px",
+                    fontSize: "13px",
+                    fontWeight: 700,
+                    borderRadius: "8px",
+                    border: "2px solid #b45309",
+                    backgroundColor: "#fffbeb",
+                    color: "#78350f",
+                    cursor: "pointer"
+                  }}
+                >
+                  In-Flight Save Cannot Be Rolled Back (Why?)
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Active Clone Test Fence Warnings & Scoped Options */}
+          {isCloneTestModeEnabled && (
+            <div
+              style={{
+                marginTop: "12px",
+                paddingTop: "10px",
+                borderTop: "1px solid #fcd34d",
+                fontSize: "13px",
+                color: "#78350f",
+                display: "flex",
+                flexDirection: "column",
+                gap: "8px"
+              }}
+            >
+              {!isActiveProductAuthorizedTestClone && (
+                <div
+                  style={{
+                    padding: "8px 10px",
+                    borderRadius: "6px",
+                    backgroundColor: "#fef2f2",
+                    border: "1px solid #b91c1c",
+                    color: "#7f1d1d",
+                    fontWeight: 700
+                  }}
+                >
+                  {activeProductId === BENCH_V2_CANYON_RED_SOURCE_PRODUCT_GID
+                    ? `Active product is the protected original Canyon Red sale listing (${BENCH_V2_CANYON_RED_SOURCE_PRODUCT_GID}). Clone Test Fence will fail closed and block any preflight/save here.`
+                    : `Active product (${activeProductId}) is outside the Clone Test allowlist (${BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID}). Clone Test Fence will fail closed until you load the Stage Test clone or turn Clone Test Mode OFF.`}
+                </div>
+              )}
+
+              {(!cloneTestAllowedDestinationsValidation.valid ||
+                !parsedActiveCloneTestContext.contextValid) && (
+                <div
+                  role="alert"
+                  style={{
+                    padding: "8px 10px",
+                    borderRadius: "6px",
+                    backgroundColor: "#fef2f2",
+                    border: "1px solid #b91c1c",
+                    color: "#7f1d1d",
+                    fontWeight: 700
+                  }}
+                >
+                  {cloneTestAllowedDestinationsValidation.errorMessage ||
+                    `Invalid Clone Test configuration: ${parsedActiveCloneTestContext.errorMessage}`}
+                </div>
+              )}
+
+              <div
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  gap: "12px",
+                  alignItems: "center"
+                }}
+              >
+                <label style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                  <input
+                    type="checkbox"
+                    checked={allowCloneTestTitleUpdate}
+                    disabled={isWriterBusy}
+                    onChange={(e) => setAllowCloneTestTitleUpdate(e.target.checked)}
+                  />
+                  <span>
+                    Allow <code>native_title</code> test edit (must keep{" "}
+                    <code>TEST</code>, <code>Not for Sale</code>, and <code>[Stage Test]</code>)
+                  </span>
+                </label>
+
+                <label style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                  <span>Optional Job ID:</span>
+                  <input
+                    type="text"
+                    value={cloneTestJobIdInput}
+                    disabled={isWriterBusy}
+                    onChange={(e) => setCloneTestJobIdInput(e.target.value)}
+                    placeholder="e.g. step5-clone-check"
+                    style={{
+                      padding: "4px 8px",
+                      borderRadius: "6px",
+                      border: "1px solid #94a3b8",
+                      fontSize: "13px",
+                      width: "170px"
+                    }}
+                  />
+                </label>
+
+                <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", flex: "1 1 280px" }}>
+                  <span>Optional Allowed Destinations (comma-separated):</span>
+                  <input
+                    type="text"
+                    value={cloneTestAllowedDestinationsInput}
+                    disabled={isWriterBusy}
+                    onChange={(e) => setCloneTestAllowedDestinationsInput(e.target.value)}
+                    placeholder="All Batch 1 writable clone fields when blank"
+                    style={{
+                      padding: "4px 8px",
+                      borderRadius: "6px",
+                      border: "1px solid #94a3b8",
+                      fontSize: "13px",
+                      flex: "1 1 200px"
+                    }}
+                  />
+                </label>
+              </div>
+            </div>
+          )}
+
+          {/* Fixture-Only Non-Specimen Fields Disclosure on Stage Test Clone */}
+          {isActiveProductAuthorizedTestClone && presentCloneFixtureRemnants.length > 0 && (
+            <div
+              style={{
+                marginTop: "10px",
+                padding: "8px 12px",
+                borderRadius: "6px",
+                backgroundColor: "#f8fafc",
+                border: "1px solid #94a3b8",
+                fontSize: "13px",
+                color: "#334155"
+              }}
+            >
+              <strong>Stage Test Clone Non-Specimen Fixture Remnants ({presentCloneFixtureRemnants.length}):</strong>{" "}
+              <code>{presentCloneFixtureRemnants.join(", ")}</code> — preserved pending explicit owner deletion approval; do not treat fixture-only measurements as Canyon Red specimen facts.
+            </div>
+          )}
+
+          {/* On-Demand Freshness Probe Status & Truthful Cancellation Summary */}
+          <div
+            style={{
+              marginTop: "10px",
+              paddingTop: "8px",
+              borderTop: "1px solid #e2e8f0",
+              fontSize: "13px",
+              color: "#475569",
+              display: "flex",
+              flexDirection: "column",
+              gap: "6px"
+            }}
+          >
+            <div>
+              <strong>Baseline Revision Token:</strong>{" "}
+              <code>{currentBaseline?.baselineRevisionToken || "Pending full baseline reload"}</code>{" "}
+              | <strong>Product Status:</strong>{" "}
+              <code>{currentBaseline?.productStatus || currentBaseline?.nativeTargets?.status || "Unknown"}</code>{" "}
+              | <strong>Freshness Scope:</strong> Manual on-demand probe (not automatic background external-save sync).
+            </div>
+            {currentFreshnessStatus && (
+              <div
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: "8px",
+                  padding: "6px 10px",
+                  borderRadius: "6px",
+                  backgroundColor:
+                    currentFreshnessStatus.state === "drift_detected"
+                      ? "#fef2f2"
+                      : currentFreshnessStatus.state === "up_to_date" ||
+                          currentFreshnessStatus.state === "fresh_reconciled"
+                        ? "#f0fdf4"
+                        : "#f8fafc",
+                  border:
+                    currentFreshnessStatus.state === "drift_detected"
+                      ? "1px solid #fca5a5"
+                      : "1px solid #cbd5e1",
+                  color:
+                    currentFreshnessStatus.state === "drift_detected"
+                      ? "#991b1b"
+                      : "#1e293b"
+                }}
+              >
+                <span>
+                  <strong>Freshness Check:</strong> {currentFreshnessStatus.summary}
+                  {currentFreshnessStatus.probedAt ? ` (${currentFreshnessStatus.probedAt})` : ""}
+                </span>
+                {(currentFreshnessStatus.state === "drift_detected" ||
+                  currentFreshnessStatus.state === "reference_token_missing") && (
+                  <button
+                    type="button"
+                    onClick={handleReloadProduct}
+                    disabled={isAnyOperationBusy || isJsonImportBusy}
+                    style={{
+                      padding: "5px 10px",
+                      fontSize: "12px",
+                      fontWeight: 700,
+                      borderRadius: "6px",
+                      border: "1px solid #0f172a",
+                      backgroundColor: "#0f172a",
+                      color: "#ffffff",
+                      cursor:
+                        isAnyOperationBusy || isJsonImportBusy ? "not-allowed" : "pointer"
+                    }}
+                  >
+                    Reload &amp; Reconcile Baseline (Keep Drafts)
+                  </button>
+                )}
+              </div>
+            )}
+            <div>
+              <strong>Cancellation Bounds ({currentCancellationBounds.stage}):</strong>{" "}
+              {currentCancellationBounds.summary}
+            </div>
+          </div>
+        </section>
+
         <BenchV2ChannelFlowInspectorSection
           activeProductId={activeProductId}
           activeProductHeadline={activeProductHeadline}
           currentBaseline={currentBaseline}
           baselineRevisionKey={currentFlowBaselineRevisionKey}
+          serverChannelFlowTelemetryMeta={loaderData?.channelFlowTelemetryMeta || null}
           isCurrentRefChoicesBoundAndFresh={isCurrentRefChoicesBoundAndFresh}
           canRetryRefChoicesForCurrentProduct={canRetryRefChoicesForCurrentProduct}
           isRefChoicesBusy={isRefChoicesBusy}

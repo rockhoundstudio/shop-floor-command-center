@@ -16,11 +16,25 @@ import {
   BENCH_V2_CONNECTED_VARIANT_DESTINATIONS as BENCH_V2_OPT_IN_VARIANT_DESTINATIONS,
   BENCH_V2_CONNECTED_STANDARDIZED_DESTINATIONS as BENCH_V2_OPT_IN_STANDARDIZED_DESTINATIONS,
   REVIEWED_EXACT_DESTINATION_TYPE_CONTRACTS,
+  BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID,
+  BENCH_V2_TEST_CONTEXT_FIELD,
+  BENCH_V2_APPROVAL_PRECONDITIONS_FIELD,
+  BENCH_V2_EXECUTION_MODE_FIELD,
+  BENCH_V2_EXECUTION_MODES,
+  BENCH_V2_REPAIR_RECEIPT_TELEMETRY_MODE,
+  isExactProductGid,
   isExactProductVariantGid,
   inspectStoredReferenceListRawValue,
   buildBaselineObservation,
   isPlainTextProposalRejectedForContract,
-  evaluateBenchV2OptInCustomProductWrite
+  evaluateBenchV2OptInCustomProductWrite,
+  canonicalizeSubmittedRepairKey,
+  collectSubmittedRepairDestinations,
+  parseTestExecutionContext,
+  evaluateBoundedCloneTestFence,
+  buildServerBaselineSnapshotForPreconditions,
+  validateServerApprovalPreconditions,
+  buildRepairOutcomeReceiptSummary
 } from "../utils/bench-v2.contract.jsx";
 import {
   evaluateStandardizedCategoryEligibility,
@@ -46,6 +60,9 @@ import {
 import {
   executeStagedRepairMutationsAndReadBack
 } from "../utils/meta-injector.repair-mutations.server.jsx";
+import {
+  storeTelemetryReport
+} from "../utils/meta-injector.sidekick-report-cache.server.js";
 
 // 🟢 Structural Engine — No Prisma Import Here
 // Note: Non-framework exports (BENCH_V2_WRITER_OPT_IN_FIELD, BENCH_V2_WRITER_OPT_IN_VALUE,
@@ -54,13 +71,442 @@ import {
 // pure server resource route (exporting only `action`) without generating a client chunk
 // that fails on `../utils/bench-v2.baseline.server.jsx`.
 
+function isPlainRecordObject(val) {
+  if (val === null || typeof val !== "object" || Array.isArray(val)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(val);
+  return proto === Object.prototype || proto === null;
+}
+
+function resolveTelemetryReceiptProductGid({
+  resolvedServerProductId = null,
+  productGid = null,
+  pieceId = null,
+  isTestContextActive = false
+} = {}) {
+  if (isExactProductGid(resolvedServerProductId)) {
+    return resolvedServerProductId;
+  }
+  if (isExactProductGid(productGid)) {
+    return productGid;
+  }
+  if (typeof pieceId === "string" && isExactProductGid(pieceId.trim())) {
+    return pieceId.trim();
+  }
+  if (isTestContextActive) {
+    return BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID;
+  }
+  return null;
+}
+
+function buildBeforeValuesByDestinationSnapshot({
+  trackedDestinations = [],
+  hasNativeTitleBaseline = false,
+  currentNativeTitle = undefined,
+  hasNativeBodyBaseline = false,
+  currentNativeBodyHtml = undefined,
+  hasNativeSeoTitleBaseline = false,
+  rawNativeSeoTitle = undefined,
+  hasNativeSeoDescriptionBaseline = false,
+  rawNativeSeoDescription = undefined,
+  variantsEnumerationComplete = false,
+  variantCount = null,
+  rawPrimaryVariantPrice = undefined,
+  hasMetafieldsBaseline = false,
+  currentMetafields = {},
+  variantMetafieldsReadComplete = false,
+  currentVariantMetafields = null,
+  mediaEdges = [],
+  hasMediaBaseline = false
+} = {}) {
+  const out = {};
+  const safeTracked = Array.isArray(trackedDestinations) ? trackedDestinations : [];
+  for (let i = 0; i < safeTracked.length; i += 1) {
+    const rawKey = safeTracked[i];
+    const destKey = canonicalizeSubmittedRepairKey(rawKey);
+    if (!destKey) continue;
+
+    if (destKey === "native_title") {
+      out[destKey] = hasNativeTitleBaseline ? currentNativeTitle : undefined;
+    } else if (destKey === "native_description") {
+      out[destKey] = hasNativeBodyBaseline ? currentNativeBodyHtml : undefined;
+    } else if (destKey === "native_seo_title") {
+      out[destKey] = hasNativeSeoTitleBaseline ? rawNativeSeoTitle : undefined;
+    } else if (destKey === "native_seo_description") {
+      out[destKey] = hasNativeSeoDescriptionBaseline ? rawNativeSeoDescription : undefined;
+    } else if (destKey === "native_price" || destKey === "price") {
+      out[destKey] =
+        variantsEnumerationComplete &&
+        variantCount === 1 &&
+        typeof rawPrimaryVariantPrice === "string"
+          ? rawPrimaryVariantPrice
+          : undefined;
+    } else if (destKey.startsWith("native_image_alts_")) {
+      if (!hasMediaBaseline || !Array.isArray(mediaEdges)) {
+        out[destKey] = undefined;
+      } else {
+        const mediaGid = destKey.slice("native_image_alts_".length);
+        const foundEdge = mediaEdges.find((e) => e?.node?.id === mediaGid);
+        out[destKey] = foundEdge ? (foundEdge.node.alt ?? "") : undefined;
+      }
+    } else if (BENCH_V2_OPT_IN_VARIANT_DESTINATIONS.has(destKey)) {
+      if (!variantMetafieldsReadComplete || !currentVariantMetafields) {
+        out[destKey] = undefined;
+      } else if (Object.prototype.hasOwnProperty.call(currentVariantMetafields, destKey)) {
+        out[destKey] = currentVariantMetafields[destKey];
+      } else {
+        out[destKey] = null;
+      }
+    } else if (destKey === "native_shipping_weight") {
+      out[destKey] = undefined;
+    } else {
+      if (!hasMetafieldsBaseline || !currentMetafields) {
+        out[destKey] = undefined;
+      } else if (Object.prototype.hasOwnProperty.call(currentMetafields, destKey)) {
+        out[destKey] = currentMetafields[destKey];
+      } else {
+        out[destKey] = null;
+      }
+    }
+  }
+  return out;
+}
+
+function buildAfterValuesByDestinationSnapshot({
+  trackedDestinations = [],
+  writerPayload = null
+} = {}) {
+  const out = {};
+  if (!isPlainRecordObject(writerPayload)) {
+    return out;
+  }
+  const nt = isPlainRecordObject(writerPayload.nativeTargets)
+    ? writerPayload.nativeTargets
+    : null;
+  const unverifiedNative = Array.isArray(nt?.unverifiedFields)
+    ? nt.unverifiedFields
+    : [];
+  const mfComplete = writerPayload.metafieldsReadComplete === true;
+  const prodMetafields = isPlainRecordObject(writerPayload.currentMetafields)
+    ? writerPayload.currentMetafields
+    : null;
+  const varMfComplete = writerPayload.variantMetafieldsReadComplete === true;
+  const varMetafields = isPlainRecordObject(writerPayload.currentVariantMetafields)
+    ? writerPayload.currentVariantMetafields
+    : null;
+  const mediaEdges = Array.isArray(nt?.media?.edges) ? nt.media.edges : null;
+  const mediaComplete = Boolean(nt && !unverifiedNative.includes("media") && mediaEdges);
+
+  const safeTracked = Array.isArray(trackedDestinations) ? trackedDestinations : [];
+  for (let i = 0; i < safeTracked.length; i += 1) {
+    const rawKey = safeTracked[i];
+    const destKey = canonicalizeSubmittedRepairKey(rawKey);
+    if (!destKey) continue;
+
+    if (destKey === "native_title") {
+      out[destKey] =
+        nt && !unverifiedNative.includes("productTitle") && typeof nt.productTitle === "string"
+          ? nt.productTitle
+          : undefined;
+    } else if (destKey === "native_description") {
+      out[destKey] =
+        nt &&
+        !unverifiedNative.includes("descriptionHtml") &&
+        typeof nt.descriptionHtml === "string"
+          ? nt.descriptionHtml
+          : undefined;
+    } else if (destKey === "native_seo_title") {
+      out[destKey] =
+        nt && !unverifiedNative.includes("seo") && nt.seo && nt.seo.title !== undefined
+          ? nt.seo.title
+          : undefined;
+    } else if (destKey === "native_seo_description") {
+      out[destKey] =
+        nt && !unverifiedNative.includes("seo") && nt.seo && nt.seo.description !== undefined
+          ? nt.seo.description
+          : undefined;
+    } else if (destKey === "native_price" || destKey === "price") {
+      out[destKey] =
+        nt && !unverifiedNative.includes("price") && typeof nt.price === "string"
+          ? nt.price
+          : undefined;
+    } else if (destKey.startsWith("native_image_alts_")) {
+      if (!mediaComplete) {
+        out[destKey] = undefined;
+      } else {
+        const mediaGid = destKey.slice("native_image_alts_".length);
+        const foundEdge = mediaEdges.find((e) => e?.node?.id === mediaGid);
+        out[destKey] = foundEdge ? (foundEdge.node.alt ?? "") : undefined;
+      }
+    } else if (BENCH_V2_OPT_IN_VARIANT_DESTINATIONS.has(destKey)) {
+      if (!varMfComplete || !varMetafields) {
+        out[destKey] = undefined;
+      } else if (Object.prototype.hasOwnProperty.call(varMetafields, destKey)) {
+        out[destKey] = varMetafields[destKey];
+      } else {
+        out[destKey] = null;
+      }
+    } else if (destKey === "native_shipping_weight") {
+      const verifiedSet = Array.isArray(writerPayload.verifiedDestinations)
+        ? writerPayload.verifiedDestinations
+        : [];
+      const propEntry = writerPayload.proposedChanges?.["native_shipping_weight"];
+      out[destKey] =
+        verifiedSet.includes("native_shipping_weight") && propEntry?.to !== undefined
+          ? propEntry.to
+          : undefined;
+    } else {
+      if (!mfComplete || !prodMetafields) {
+        out[destKey] = undefined;
+      } else if (Object.prototype.hasOwnProperty.call(prodMetafields, destKey)) {
+        out[destKey] = prodMetafields[destKey];
+      } else {
+        out[destKey] = null;
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Best-effort non-fatal receipt publisher into the authenticated shop-scoped
+ * Sidekick report cache. Cache publication errors NEVER throw, NEVER trigger
+ * mutation retries, and NEVER alter or downgrade committed Shopify write status.
+ */
+function publishRepairReceiptToTelemetrySafe({
+  authenticatedShop = "",
+  telemetryProductGid = null,
+  productTitle = null,
+  submissionId = null,
+  receiptSummary
+} = {}) {
+  const cleanShop =
+    typeof authenticatedShop === "string" ? authenticatedShop.trim() : "";
+  if (!cleanShop || !isExactProductGid(telemetryProductGid) || !receiptSummary) {
+    return {
+      published: false,
+      reportId: null,
+      mode: BENCH_V2_REPAIR_RECEIPT_TELEMETRY_MODE,
+      expiresAt: null,
+      code: !cleanShop ? "missing_authenticated_shop" : "missing_product_gid_for_cache",
+      note: "Save receipt returned inline in response; telemetry cache publication skipped."
+    };
+  }
+
+  try {
+    const capturedAt =
+      typeof receiptSummary.completedAt === "string" &&
+      receiptSummary.completedAt.trim() !== ""
+        ? receiptSummary.completedAt.trim()
+        : new Date().toISOString();
+
+    const safeTitle =
+      typeof productTitle === "string" && productTitle.trim() !== ""
+        ? productTitle.trim().slice(0, 240)
+        : null;
+
+    const cleanSubId =
+      typeof submissionId === "string" && submissionId.trim() !== ""
+        ? submissionId.trim().slice(0, 120)
+        : `srv_rec_${Date.now()}`;
+
+    const runIdentity = `repair:${cleanSubId}|outcome:${receiptSummary.outcomeClass}`.slice(
+      0,
+      200
+    );
+    const sectionLabel =
+      `BENCH2 RECEIPT | ${receiptSummary.outcomeClass} | saved:${receiptSummary.counts?.saved ?? 0} blocked:${receiptSummary.counts?.blockedOrFailed ?? 0}`.slice(
+        0,
+        180
+      );
+
+    const storeRes = storeTelemetryReport({
+      shop: cleanShop,
+      packet: {
+        productId: telemetryProductGid,
+        productTitle: safeTitle,
+        mode: BENCH_V2_REPAIR_RECEIPT_TELEMETRY_MODE,
+        sectionKey: BENCH_V2_REPAIR_RECEIPT_TELEMETRY_MODE,
+        sectionLabel,
+        runIdentity,
+        runTimestamp: capturedAt,
+        capturedAt,
+        fullText: JSON.stringify(receiptSummary)
+      },
+      uiAudit: null,
+      liveState: null
+    });
+
+    if (storeRes && storeRes.ok === true && storeRes.report?.reportId) {
+      return {
+        published: true,
+        reportId: storeRes.report.reportId,
+        mode: BENCH_V2_REPAIR_RECEIPT_TELEMETRY_MODE,
+        deduplicated: Boolean(storeRes.deduplicated),
+        expiresAt: storeRes.report.expiresAt || null,
+        code: null,
+        note: null
+      };
+    }
+
+    return {
+      published: false,
+      reportId: null,
+      mode: BENCH_V2_REPAIR_RECEIPT_TELEMETRY_MODE,
+      expiresAt: null,
+      code: storeRes?.code || "cache_store_rejected",
+      note:
+        storeRes?.message ||
+        "Telemetry cache rejected receipt packet; Shopify write outcome is unaffected."
+    };
+  } catch (cacheErr) {
+    return {
+      published: false,
+      reportId: null,
+      mode: BENCH_V2_REPAIR_RECEIPT_TELEMETRY_MODE,
+      expiresAt: null,
+      code: "cache_publish_exception",
+      note: `Telemetry cache publication failed (${cacheErr?.message || "unknown error"}); Shopify write outcome is unaffected.`
+    };
+  }
+}
+
 export const action = async ({ request }) => {
   let matchingContext = null;
   try {
     const unconsumedRequestClone = request.clone();
-    const { admin } = await authenticate.admin(request);
+    const { admin, session } = await authenticate.admin(request);
+    const authenticatedShop =
+      typeof session?.shop === "string" ? session.shop.trim() : "";
     const body = await request.formData();
     const intent = body.get("intent");
+
+    // ── EARLY FAIL-CLOSED TEST-CONTEXT & EXECUTION-MODE GUARD ACROSS ALL INTENTS ──
+    const rawTestExecutionContext = body.get(BENCH_V2_TEST_CONTEXT_FIELD);
+    const rawExecutionMode = body.get(BENCH_V2_EXECUTION_MODE_FIELD);
+    const rawApprovalPreconditions = body.get(BENCH_V2_APPROVAL_PRECONDITIONS_FIELD);
+    const rawCallerSubmissionId = body.get("submissionId");
+    const callerSubmissionId =
+      typeof rawCallerSubmissionId === "string" && rawCallerSubmissionId.trim() !== ""
+        ? rawCallerSubmissionId.trim().slice(0, 120)
+        : null;
+
+    const earlyContextParse = parseTestExecutionContext(
+      rawTestExecutionContext,
+      rawExecutionMode
+    );
+
+    if (!earlyContextParse.contextValid) {
+      const targetCandidate = body.get("pieceId") || body.get("productId") || null;
+      const telemetryProductGid = resolveTelemetryReceiptProductGid({
+        pieceId: targetCandidate,
+        isTestContextActive: earlyContextParse.isTestContextActive
+      });
+      const invalidFenceSummary = Object.freeze({
+        isTestContextActive: earlyContextParse.isTestContextActive,
+        executionMode: earlyContextParse.executionMode,
+        isNoWritePreflight: false,
+        allowed: false,
+        status: earlyContextParse.isTestContextActive
+          ? "FENCE_REJECTED"
+          : "INVALID_EXECUTION_MODE",
+        code: earlyContextParse.errorCode,
+        reason: earlyContextParse.errorMessage,
+        violations: Object.freeze([
+          Object.freeze({
+            code: earlyContextParse.errorCode,
+            message: earlyContextParse.errorMessage
+          })
+        ])
+      });
+      const receiptSummary = buildRepairOutcomeReceiptSummary({
+        productId: telemetryProductGid,
+        executionMode: earlyContextParse.executionMode,
+        isTestContextActive: earlyContextParse.isTestContextActive,
+        fenceEvaluation: invalidFenceSummary
+      });
+      const telemetryReceiptMeta = publishRepairReceiptToTelemetrySafe({
+        authenticatedShop,
+        telemetryProductGid,
+        submissionId: callerSubmissionId,
+        receiptSummary
+      });
+      return Response.json({
+        intent: intent || "unknown",
+        pieceId: targetCandidate,
+        productId: targetCandidate,
+        success: false,
+        status: invalidFenceSummary.status,
+        code: earlyContextParse.errorCode,
+        message: earlyContextParse.errorMessage,
+        error: earlyContextParse.errorMessage,
+        errors: [{ code: earlyContextParse.errorCode, message: earlyContextParse.errorMessage }],
+        readBackVerified: true,
+        fenceEvaluation: invalidFenceSummary,
+        outcomeReceipt: receiptSummary,
+        telemetryReceiptMeta
+      });
+    }
+
+    // Never allow non-executeRepairPlan intents (paid AI autofill, legacy saveProduct,
+    // etc.) to execute when an explicit testExecutionContext is active, nor allow
+    // no_write_preflight on unsupported intents.
+    if (
+      intent !== "executeRepairPlan" &&
+      (earlyContextParse.isTestContextActive ||
+        earlyContextParse.executionMode === BENCH_V2_EXECUTION_MODES.NO_WRITE_PREFLIGHT)
+    ) {
+      const targetCandidate = body.get("pieceId") || body.get("productId") || null;
+      const nonRepairFenceEval = evaluateBoundedCloneTestFence({
+        rawTestExecutionContext,
+        rawExecutionMode,
+        intent: intent || "unknown",
+        isBenchV2OptIn:
+          body.get(BENCH_V2_WRITER_OPT_IN_FIELD) === BENCH_V2_WRITER_OPT_IN_VALUE,
+        rawPieceId: typeof targetCandidate === "string" ? targetCandidate : null,
+        requireLiveServerProductRead: false
+      });
+      const rejectMsg =
+        nonRepairFenceEval.reason ||
+        `Intent "${String(intent ?? "unknown")}" does not support executionMode="${earlyContextParse.executionMode}".`;
+      const rejectCode = nonRepairFenceEval.code || "unsupported_intent_execution_mode";
+      const telemetryProductGid = resolveTelemetryReceiptProductGid({
+        pieceId: targetCandidate,
+        isTestContextActive: earlyContextParse.isTestContextActive
+      });
+      const receiptSummary = buildRepairOutcomeReceiptSummary({
+        productId: telemetryProductGid,
+        executionMode: earlyContextParse.executionMode,
+        isTestContextActive: earlyContextParse.isTestContextActive,
+        fenceEvaluation: nonRepairFenceEval.allowed
+          ? { allowed: false, code: rejectCode, reason: rejectMsg }
+          : nonRepairFenceEval
+      });
+      const telemetryReceiptMeta = publishRepairReceiptToTelemetrySafe({
+        authenticatedShop,
+        telemetryProductGid,
+        submissionId: callerSubmissionId,
+        receiptSummary
+      });
+      return Response.json({
+        intent: intent || "unknown",
+        pieceId: targetCandidate,
+        productId: targetCandidate,
+        success: false,
+        status: earlyContextParse.isTestContextActive
+          ? "FENCE_REJECTED"
+          : "UNSUPPORTED_EXECUTION_MODE",
+        code: rejectCode,
+        message: rejectMsg,
+        error: rejectMsg,
+        errors: [{ code: rejectCode, message: rejectMsg }],
+        readBackVerified: true,
+        fenceEvaluation: nonRepairFenceEval,
+        outcomeReceipt: receiptSummary,
+        telemetryReceiptMeta
+      });
+    }
 
     if (intent === "loadProductData") {
       return await executeLoadProductData({ admin, body });
@@ -77,7 +523,14 @@ export const action = async ({ request }) => {
     }
 
     if (intent === "executeRepairPlan") {
-      const pieceId = body.get("pieceId");
+      const rawPieceIdEntry = body.get("pieceId");
+      const pieceId = typeof rawPieceIdEntry === "string" ? rawPieceIdEntry.trim() : "";
+      const rawTargetOwnerTypeEntry = body.get("targetOwnerType");
+      const targetOwnerType =
+        typeof rawTargetOwnerTypeEntry === "string" &&
+        rawTargetOwnerTypeEntry.trim() !== ""
+          ? rawTargetOwnerTypeEntry.trim()
+          : "PRODUCT";
       const rawPlan = body.get("repairPlan");
       const rawLegacy = body.get("legacyKeysToRemove");
       const rawNativeChanges = body.get("nativeChanges");
@@ -89,13 +542,54 @@ export const action = async ({ request }) => {
           ? rawCallerVariantTargetId.trim()
           : null;
 
-      if (!pieceId || !rawPlan) {
-        return Response.json({ intent: "executeRepairPlan", success: false, status: "REPAIR_FAILED", message: "Missing pieceId or repairPlan payload." });
+      if (!pieceId || typeof rawPlan !== "string" || rawPlan.trim() === "") {
+        return Response.json({
+          intent: "executeRepairPlan",
+          pieceId: pieceId || null,
+          success: false,
+          status: "REPAIR_FAILED",
+          message: "Missing pieceId or repairPlan payload."
+        });
       }
 
-      const repairPlan = JSON.parse(rawPlan);
-      const legacyKeysToRemove = rawLegacy ? JSON.parse(rawLegacy) : [];
-      const nativeChanges = rawNativeChanges ? JSON.parse(rawNativeChanges) : {};
+      let repairPlan = null;
+      let legacyKeysToRemove = [];
+      let nativeChanges = {};
+      try {
+        const parsedPlan = JSON.parse(rawPlan);
+        if (!isPlainRecordObject(parsedPlan)) {
+          throw new Error("repairPlan must be a plain JSON object.");
+        }
+        repairPlan = parsedPlan;
+
+        if (typeof rawLegacy === "string" && rawLegacy.trim() !== "") {
+          const parsedLegacy = JSON.parse(rawLegacy);
+          if (!Array.isArray(parsedLegacy)) {
+            throw new Error("legacyKeysToRemove must be a JSON array.");
+          }
+          legacyKeysToRemove = parsedLegacy;
+        }
+
+        if (typeof rawNativeChanges === "string" && rawNativeChanges.trim() !== "") {
+          const parsedNative = JSON.parse(rawNativeChanges);
+          if (!isPlainRecordObject(parsedNative)) {
+            throw new Error("nativeChanges must be a plain JSON object.");
+          }
+          nativeChanges = parsedNative;
+        }
+      } catch (jsonErr) {
+        const parseErrMsg = `Invalid executeRepairPlan JSON payload: ${jsonErr.message}`;
+        return Response.json({
+          intent: "executeRepairPlan",
+          pieceId,
+          success: false,
+          status: "REPAIR_FAILED",
+          message: parseErrMsg,
+          error: parseErrMsg,
+          errors: [{ message: parseErrMsg }],
+          readBackVerified: true
+        });
+      }
 
       let explicitReferenceReplacements = {};
       let explicitReferenceReplacementsParseError = null;
@@ -105,11 +599,7 @@ export const action = async ({ request }) => {
       ) {
         try {
           const parsedExplicitReplacements = JSON.parse(rawExplicitReferenceReplacements);
-          if (
-            parsedExplicitReplacements &&
-            typeof parsedExplicitReplacements === "object" &&
-            !Array.isArray(parsedExplicitReplacements)
-          ) {
+          if (isPlainRecordObject(parsedExplicitReplacements)) {
             explicitReferenceReplacements = parsedExplicitReplacements;
           } else {
             explicitReferenceReplacementsParseError =
@@ -121,7 +611,108 @@ export const action = async ({ request }) => {
         }
       }
 
-      const productGid = pieceId.startsWith("gid://") ? pieceId : `gid://shopify/Product/${pieceId.split("/").pop()}`;
+      const collectedSubmission = collectSubmittedRepairDestinations({
+        repairPlan,
+        nativeChanges,
+        legacyKeysToRemove
+      });
+
+      const isTestContextActive = earlyContextParse.isTestContextActive;
+      const executionMode = earlyContextParse.executionMode;
+      const isNoWritePreflight =
+        executionMode === BENCH_V2_EXECUTION_MODES.NO_WRITE_PREFLIGHT;
+
+      // ── STAGE A: STATIC PRE-LOOKUP CLONE TEST FENCE CHECK (ZERO STORE QUERIES ON WRONG TARGETS) ──
+      if (isTestContextActive) {
+        const preLookupFence = evaluateBoundedCloneTestFence({
+          rawTestExecutionContext,
+          rawExecutionMode,
+          intent: "executeRepairPlan",
+          isBenchV2OptIn,
+          targetOwnerType,
+          rawPieceId: pieceId,
+          repairPlan,
+          nativeChanges,
+          legacyKeysToRemove,
+          rawApprovalPreconditions,
+          requireLiveServerProductRead: false
+        });
+
+        if (!preLookupFence.allowed) {
+          const blockedFieldsFromFence = {};
+          for (let i = 0; i < collectedSubmission.submittedDestinations.length; i += 1) {
+            blockedFieldsFromFence[collectedSubmission.submittedDestinations[i]] =
+              preLookupFence.reason;
+          }
+          for (
+            let i = 0;
+            i < collectedSubmission.normalizedDeleteDestinations.length;
+            i += 1
+          ) {
+            const delDest = collectedSubmission.normalizedDeleteDestinations[i];
+            if (!blockedFieldsFromFence[delDest]) {
+              blockedFieldsFromFence[delDest] = preLookupFence.reason;
+            }
+          }
+
+          const telemetryProductGid = resolveTelemetryReceiptProductGid({
+            pieceId,
+            isTestContextActive: true
+          });
+          const receiptSummary = buildRepairOutcomeReceiptSummary({
+            productId: isExactProductGid(pieceId) ? pieceId : null,
+            variantTargetId: callerVariantTargetId,
+            executionMode,
+            isTestContextActive: true,
+            fenceEvaluation: preLookupFence,
+            submittedDestinations: collectedSubmission.submittedDestinations,
+            submittedValuesByDestination: collectedSubmission.submittedValuesByDestination,
+            blockedFields: blockedFieldsFromFence,
+            readBackVerified: true
+          });
+          const telemetryReceiptMeta = publishRepairReceiptToTelemetrySafe({
+            authenticatedShop,
+            telemetryProductGid,
+            submissionId: callerSubmissionId,
+            receiptSummary
+          });
+
+          return Response.json({
+            intent: "executeRepairPlan",
+            pieceId,
+            success: false,
+            status: "FENCE_REJECTED",
+            code: preLookupFence.code,
+            message: preLookupFence.reason,
+            fieldsUpdated: 0,
+            legacyKeysRemoved: 0,
+            repairPlan,
+            proposedChanges: {},
+            conflicts: {},
+            blockedFields: blockedFieldsFromFence,
+            skippedKeys: [],
+            unsupportedKeys: [],
+            unchanged: [],
+            attemptedDestinations: [],
+            verifiedDestinations: [],
+            unresolvedChanges: {},
+            errors: preLookupFence.violations.map((v) => ({
+              code: v.code,
+              message: v.message
+            })),
+            missingFields: [],
+            unknownFields: [],
+            readBackVerified: true,
+            fenceEvaluation: preLookupFence,
+            outcomeReceipt: receiptSummary,
+            telemetryReceiptMeta
+          });
+        }
+      }
+
+      const productGid = pieceId.startsWith("gid://")
+        ? pieceId
+        : `gid://shopify/Product/${pieceId.split("/").pop()}`;
 
       let lookupData = null;
       let productLookupComplete = false;
@@ -131,6 +722,10 @@ export const action = async ({ request }) => {
             product(id: $id) { 
               id
               title 
+              status
+              handle
+              templateSuffix
+              updatedAt
               descriptionHtml 
               seo { title description }
               category { id fullName }
@@ -167,9 +762,106 @@ export const action = async ({ request }) => {
       const productNode = lookupData?.data?.product || null;
       const resolvedServerProductId =
         productLookupComplete && productNode?.id === productGid ? productNode.id : null;
+      const liveProductStatus =
+        productLookupComplete && typeof productNode?.status === "string"
+          ? productNode.status
+          : null;
       const productCategory = productNode?.category
         ? { id: productNode.category.id || null, fullName: productNode.category.fullName || null }
         : null;
+
+      // ── STAGE B: AUTHORITATIVE LIVE CLONE FENCE CHECK (VERIFIES LIVE SERVER ID & DRAFT STATUS) ──
+      const liveFenceEvaluation = evaluateBoundedCloneTestFence({
+        rawTestExecutionContext,
+        rawExecutionMode,
+        intent: "executeRepairPlan",
+        isBenchV2OptIn,
+        targetOwnerType,
+        rawPieceId: pieceId,
+        resolvedProductGid: productGid,
+        productLookupComplete,
+        resolvedServerProductId,
+        liveProductStatus,
+        repairPlan,
+        nativeChanges,
+        legacyKeysToRemove,
+        rawApprovalPreconditions,
+        requireLiveServerProductRead: true
+      });
+
+      if (!liveFenceEvaluation.allowed) {
+        const blockedFieldsFromLiveFence = {};
+        for (let i = 0; i < collectedSubmission.submittedDestinations.length; i += 1) {
+          blockedFieldsFromLiveFence[collectedSubmission.submittedDestinations[i]] =
+            liveFenceEvaluation.reason;
+        }
+        for (
+          let i = 0;
+          i < collectedSubmission.normalizedDeleteDestinations.length;
+          i += 1
+        ) {
+          const delDest = collectedSubmission.normalizedDeleteDestinations[i];
+          if (!blockedFieldsFromLiveFence[delDest]) {
+            blockedFieldsFromLiveFence[delDest] = liveFenceEvaluation.reason;
+          }
+        }
+
+        const telemetryProductGid = resolveTelemetryReceiptProductGid({
+          resolvedServerProductId,
+          productGid,
+          pieceId,
+          isTestContextActive
+        });
+        const receiptSummary = buildRepairOutcomeReceiptSummary({
+          productId: resolvedServerProductId || (isExactProductGid(productGid) ? productGid : null),
+          variantTargetId: callerVariantTargetId,
+          executionMode,
+          isTestContextActive,
+          fenceEvaluation: liveFenceEvaluation,
+          submittedDestinations: collectedSubmission.submittedDestinations,
+          submittedValuesByDestination: collectedSubmission.submittedValuesByDestination,
+          blockedFields: blockedFieldsFromLiveFence,
+          readBackVerified: true
+        });
+        const telemetryReceiptMeta = publishRepairReceiptToTelemetrySafe({
+          authenticatedShop,
+          telemetryProductGid,
+          productTitle: typeof productNode?.title === "string" ? productNode.title : null,
+          submissionId: callerSubmissionId,
+          receiptSummary
+        });
+
+        return Response.json({
+          intent: "executeRepairPlan",
+          pieceId,
+          success: false,
+          status: liveFenceEvaluation.status || "FENCE_REJECTED",
+          code: liveFenceEvaluation.code,
+          message: liveFenceEvaluation.reason,
+          fieldsUpdated: 0,
+          legacyKeysRemoved: 0,
+          repairPlan,
+          proposedChanges: {},
+          conflicts: {},
+          blockedFields: blockedFieldsFromLiveFence,
+          skippedKeys: [],
+          unsupportedKeys: [],
+          unchanged: [],
+          attemptedDestinations: [],
+          verifiedDestinations: [],
+          unresolvedChanges: {},
+          errors: liveFenceEvaluation.violations.map((v) => ({
+            code: v.code,
+            message: v.message
+          })),
+          missingFields: [],
+          unknownFields: [],
+          readBackVerified: true,
+          fenceEvaluation: liveFenceEvaluation,
+          outcomeReceipt: receiptSummary,
+          telemetryReceiptMeta
+        });
+      }
 
       const hasNativeTitleBaseline = productLookupComplete && typeof productNode?.title === "string";
       const hasNativeBodyBaseline = productLookupComplete && typeof productNode?.descriptionHtml === "string";
@@ -187,6 +879,8 @@ export const action = async ({ request }) => {
         hasNativeSeoObject &&
         Object.prototype.hasOwnProperty.call(productNode.seo, "description") &&
         (typeof productNode.seo.description === "string" || productNode.seo.description === null);
+      const hasMediaBaseline =
+        productLookupComplete && Array.isArray(productNode?.media?.edges);
 
       let currentMetaList = [];
       let hasMetafieldsBaseline = false;
@@ -220,6 +914,10 @@ export const action = async ({ request }) => {
         }
       }
 
+      const rawNativeSeoTitle = hasNativeSeoTitleBaseline ? productNode.seo.title : undefined;
+      const rawNativeSeoDescription = hasNativeSeoDescriptionBaseline
+        ? productNode.seo.description
+        : undefined;
       const currentNativeTitle = hasNativeTitleBaseline ? productNode.title : undefined;
       const currentNativeBodyHtml = hasNativeBodyBaseline ? productNode.descriptionHtml : undefined;
       const currentNativeSeoTitle = hasNativeSeoTitleBaseline ? (productNode.seo.title ?? "") : undefined;
@@ -256,6 +954,12 @@ export const action = async ({ request }) => {
       const verifiedSingleVariantGid = hasVerifiedSingleVariantGid
         ? candidateSingleVariantGid
         : null;
+      const rawPrimaryVariantPrice =
+        variantsEnumerationComplete &&
+        variantCount === 1 &&
+        typeof variantsConn.edges[0]?.node?.price === "string"
+          ? variantsConn.edges[0].node.price
+          : undefined;
 
       let variantTargetStatus = "unknown";
       if (!productLookupComplete || !variantsConn || typeof variantsConn.pageInfo?.hasNextPage !== "boolean") {
@@ -273,16 +977,15 @@ export const action = async ({ request }) => {
       const defReadResult = await fetchProductMetafieldDefinitionsWithConstraints(admin);
       const defs = defReadResult.defs;
       const defsReadComplete = defReadResult.defsReadComplete;
-      const defConstraintErrorsByDestination = defReadResult.constraintErrorsByDestination || {};
+      const defConstraintErrorsByDestination = {
+        ...(defReadResult.constraintErrorsByDestination || {})
+      };
 
       const hasBenchV2VariantEntryInPlan = Boolean(
         isBenchV2OptIn &&
-        repairPlan &&
-        typeof repairPlan === "object" &&
-        Object.keys(repairPlan).some((rawK) => {
-          const normalizedK = rawK.includes(".") ? rawK : `custom.${rawK}`;
-          return BENCH_V2_OPT_IN_VARIANT_DESTINATIONS.has(normalizedK);
-        })
+        collectedSubmission.submittedDestinations.some((destK) =>
+          BENCH_V2_OPT_IN_VARIANT_DESTINATIONS.has(destK)
+        )
       );
 
       let currentVariantMetafields = null;
@@ -293,12 +996,16 @@ export const action = async ({ request }) => {
       let variantDefs = {};
       let variantDefsReadComplete = false;
       let variantDefReadErrors = [];
+      let variantConstraintErrorsByDestination = {};
 
       if (hasBenchV2VariantEntryInPlan) {
         const varDefResult = await fetchVariantMetafieldDefinitionsWithConstraints(admin);
         variantDefs = varDefResult.defs || {};
         variantDefsReadComplete = varDefResult.defsReadComplete === true;
         variantDefReadErrors = Array.isArray(varDefResult.errors) ? varDefResult.errors : [];
+        variantConstraintErrorsByDestination = {
+          ...(varDefResult.constraintErrorsByDestination || {})
+        };
 
         if (
           variantTargetStatus === "single_variant_verified" &&
@@ -319,6 +1026,703 @@ export const action = async ({ request }) => {
         }
       }
 
+      // Precompute category eligibility for submitted `shopify.*` and constrained `custom.*`
+      // destinations so both `validateServerApprovalPreconditions` and the staging loop share
+      // identical authoritative eligibility evaluations.
+      const categoryEligibilityByDestination = {};
+      for (let i = 0; i < collectedSubmission.submittedDestinations.length; i += 1) {
+        const destKey = collectedSubmission.submittedDestinations[i];
+        const defForDest = defs?.[destKey] || null;
+        const hasConstraintsOnDef = Boolean(
+          defForDest?.constraints &&
+            (defForDest.constraints.hasConstraints ||
+              defForDest.constraints.key ||
+              (Array.isArray(defForDest.constraints.values) &&
+                defForDest.constraints.values.length > 0) ||
+              defForDest.constraints.isComplete !== true ||
+              defForDest.constraints.error)
+        );
+        if (destKey.startsWith("shopify.") || hasConstraintsOnDef) {
+          let elig = evaluateStandardizedCategoryEligibility({
+            productId: resolvedServerProductId,
+            destination: destKey,
+            liveDef: defForDest,
+            defsReadComplete,
+            productCategory,
+            productCategoryReadComplete: productLookupComplete
+          });
+          if (
+            elig.status === "incomplete_constraints" &&
+            !defForDest?.constraints?.error &&
+            defForDest?.constraints?.continuation?.stopReason === "max_pages_reached"
+          ) {
+            elig = await continueProductDefinitionCategoryConstraintMatch({
+              admin,
+              productId: resolvedServerProductId,
+              destination: destKey,
+              liveDef: defForDest,
+              defsReadComplete,
+              productCategory,
+              productCategoryReadComplete: productLookupComplete
+            });
+          }
+          categoryEligibilityByDestination[destKey] = elig;
+          if (defForDest?.constraints?.error) {
+            defConstraintErrorsByDestination[destKey] = defForDest.constraints.error;
+          } else if (
+            (!elig.isComplete || !elig.isEligible) &&
+            !defConstraintErrorsByDestination[destKey]
+          ) {
+            defConstraintErrorsByDestination[destKey] = elig.reason;
+          }
+        }
+      }
+
+      const allTrackedDestinationsForReceipt = Array.from(
+        new Set([
+          ...collectedSubmission.submittedDestinations,
+          ...collectedSubmission.normalizedDeleteDestinations
+        ])
+      );
+
+      const beforeValuesByDestination = buildBeforeValuesByDestinationSnapshot({
+        trackedDestinations: allTrackedDestinationsForReceipt,
+        hasNativeTitleBaseline,
+        currentNativeTitle,
+        hasNativeBodyBaseline,
+        currentNativeBodyHtml,
+        hasNativeSeoTitleBaseline,
+        rawNativeSeoTitle,
+        hasNativeSeoDescriptionBaseline,
+        rawNativeSeoDescription,
+        variantsEnumerationComplete,
+        variantCount,
+        rawPrimaryVariantPrice,
+        hasMetafieldsBaseline,
+        currentMetafields,
+        variantMetafieldsReadComplete,
+        currentVariantMetafields,
+        mediaEdges: productNode?.media?.edges || [],
+        hasMediaBaseline
+      });
+
+      const activeCategoryBypassDestinations = Object.keys(
+        categoryEligibilityByDestination
+      ).filter(
+        (dKey) =>
+          categoryEligibilityByDestination[dKey]?.status ===
+            "category_mismatch_test_bypass" ||
+          categoryEligibilityByDestination[dKey]?.categoryMismatchTestBypass === true
+      );
+
+      // ── STAGE C: CALLER-SAFE SERVER APPROVAL-PRECONDITION VERIFICATION BEFORE STAGING ──
+      const serverBaselineSnapshotForPreconditions =
+        buildServerBaselineSnapshotForPreconditions({
+          productId: resolvedServerProductId || productGid,
+          productLookupComplete,
+          hasNativeTitleBaseline,
+          rawNativeTitle: currentNativeTitle,
+          hasNativeBodyBaseline,
+          rawNativeDescriptionHtml: currentNativeBodyHtml,
+          hasNativeSeoTitleBaseline,
+          rawNativeSeoTitle,
+          hasNativeSeoDescriptionBaseline,
+          rawNativeSeoDescription,
+          productCategory,
+          productCategoryReadComplete: productLookupComplete,
+          hasMetafieldsBaseline,
+          currentMetafields,
+          currentMetafieldTypes: currentMetafieldsTypes,
+          defsReadComplete,
+          defs,
+          defReadErrors: defReadResult.errors || [],
+          defConstraintErrorsByDestination,
+          categoryEligibilityByDestination,
+          variantsEnumerationComplete,
+          variantCount,
+          variantTargetStatus,
+          verifiedSingleVariantGid,
+          rawPrimaryVariantPrice,
+          variantMetafieldsReadComplete,
+          variantMetafieldsReadError,
+          currentVariantMetafields,
+          currentVariantMetafieldTypes,
+          variantDefsReadComplete,
+          variantDefs,
+          variantDefReadErrors,
+          variantConstraintErrorsByDestination
+        });
+
+      const preconditionEvaluation = validateServerApprovalPreconditions({
+        isBenchV2OptIn,
+        requirePreconditions: Boolean(liveFenceEvaluation.requireApprovalPreconditions),
+        productId: resolvedServerProductId || productGid,
+        submittedValuesByDestination: collectedSubmission.submittedValuesByDestination,
+        rawApprovalPreconditions,
+        serverBaselineSnapshot: productLookupComplete
+          ? serverBaselineSnapshotForPreconditions
+          : null
+      });
+
+      if (preconditionEvaluation.enforced && !preconditionEvaluation.ok) {
+        const precondBlockedFields = { ...preconditionEvaluation.blockedByDestination };
+        const telemetryProductGid = resolveTelemetryReceiptProductGid({
+          resolvedServerProductId,
+          productGid,
+          pieceId,
+          isTestContextActive
+        });
+        const receiptSummary = buildRepairOutcomeReceiptSummary({
+          productId: resolvedServerProductId || productGid,
+          variantTargetId: callerVariantTargetId || verifiedSingleVariantGid,
+          executionMode,
+          isTestContextActive,
+          fenceEvaluation: liveFenceEvaluation,
+          preconditionEvaluation,
+          submittedDestinations: collectedSubmission.submittedDestinations,
+          beforeValuesByDestination,
+          submittedValuesByDestination: collectedSubmission.submittedValuesByDestination,
+          blockedFields: precondBlockedFields,
+          readBackVerified: true,
+          categoryBypassDestinations: activeCategoryBypassDestinations
+        });
+        const telemetryReceiptMeta = publishRepairReceiptToTelemetrySafe({
+          authenticatedShop,
+          telemetryProductGid,
+          productTitle: hasNativeTitleBaseline ? currentNativeTitle : null,
+          submissionId: callerSubmissionId,
+          receiptSummary
+        });
+
+        return Response.json({
+          intent: "executeRepairPlan",
+          pieceId,
+          success: false,
+          status: "PRECONDITION_BLOCKED",
+          code: preconditionEvaluation.globalErrorCode,
+          message:
+            preconditionEvaluation.globalErrorMessage ||
+            "No changes executed: server approval-precondition verification failed.",
+          fieldsUpdated: 0,
+          legacyKeysRemoved: 0,
+          currentMetafields,
+          currentMetafieldTypes: currentMetafieldsTypes,
+          metafieldsReadComplete: hasMetafieldsBaseline,
+          primaryVariantId: verifiedSingleVariantGid,
+          variantCount,
+          variantTargetStatus,
+          currentVariantMetafields,
+          currentVariantMetafieldTypes,
+          currentVariantMetafieldIds,
+          variantMetafieldsReadComplete,
+          variantMetafieldsReadError,
+          repairPlan,
+          proposedChanges: {},
+          conflicts: {},
+          blockedFields: precondBlockedFields,
+          skippedKeys: [],
+          unsupportedKeys: [],
+          unchanged: [],
+          attemptedDestinations: [],
+          verifiedDestinations: [],
+          unresolvedChanges: {},
+          errors: Object.entries(precondBlockedFields).map(([dest, msg]) => ({
+            destination: dest,
+            message: msg
+          })),
+          missingFields: [],
+          unknownFields: [],
+          readBackVerified: true,
+          variantTarget: callerVariantTargetId || verifiedSingleVariantGid || null,
+          fenceEvaluation: liveFenceEvaluation,
+          preconditionEvaluation,
+          outcomeReceipt: receiptSummary,
+          telemetryReceiptMeta
+        });
+      }
+
+      // ── STAGE D: GENUINE NO-WRITE PREFLIGHT (RETURNS BEFORE ANY MUTATION STAGING OR EXECUTION) ──
+      if (isNoWritePreflight) {
+        const preflightBlockedFields = {};
+        const preflightUnsupportedKeys = [];
+        const preflightUnchanged = [];
+        const preflightSkippedKeys = [];
+        const preflightValidDestinations = [];
+        const moPreflightCache = new Map();
+
+        for (const [conflictDest, conflictMsg] of Object.entries(
+          collectedSubmission.conflictingNativeEntries
+        )) {
+          preflightBlockedFields[conflictDest] = conflictMsg;
+        }
+
+        if (collectedSubmission.unsupportedNativeChangeKeys.length > 0) {
+          for (
+            let i = 0;
+            i < collectedSubmission.unsupportedNativeChangeKeys.length;
+            i += 1
+          ) {
+            preflightUnsupportedKeys.push(
+              collectedSubmission.unsupportedNativeChangeKeys[i]
+            );
+          }
+        }
+
+        for (let i = 0; i < collectedSubmission.submittedDestinations.length; i += 1) {
+          const destKey = collectedSubmission.submittedDestinations[i];
+          if (Object.prototype.hasOwnProperty.call(preflightBlockedFields, destKey)) {
+            continue;
+          }
+          const rawVal = collectedSubmission.submittedValuesByDestination[destKey];
+
+          if (destKey === "native_title") {
+            const titleStr = String(rawVal ?? "").trim();
+            if (!hasNativeTitleBaseline) {
+              preflightBlockedFields["native_title"] =
+                "Native product title baseline could not be loaded from Shopify; reload product data before saving.";
+            } else if (titleStr === "") {
+              preflightBlockedFields["native_title"] =
+                "Native product title cannot be empty.";
+            } else if (isBenchV2OptIn && (typeof rawVal !== "string" || titleStr !== rawVal)) {
+              preflightBlockedFields["native_title"] =
+                "Proposal for native_title contains leading or trailing whitespace that would alter the exact approved value.";
+            } else if (titleStr.length > 255) {
+              preflightBlockedFields["native_title"] =
+                "Native product title exceeds 255 characters limit.";
+            } else if (titleStr === currentNativeTitle) {
+              preflightUnchanged.push("native_title");
+            } else {
+              preflightValidDestinations.push("native_title");
+            }
+            continue;
+          }
+
+          if (destKey === "native_description") {
+            const rawDescStr = String(rawVal ?? "").trim();
+            const sanitizedDescStr = sanitizeDescription(rawDescStr);
+            if (!hasNativeBodyBaseline) {
+              preflightBlockedFields["native_description"] =
+                "Native product description baseline could not be loaded from Shopify; reload product data before saving.";
+            } else if (rawDescStr === "") {
+              preflightBlockedFields["native_description"] =
+                "Native product description cannot be empty.";
+            } else if (isBenchV2OptIn && (typeof rawVal !== "string" || rawDescStr !== rawVal)) {
+              preflightBlockedFields["native_description"] =
+                "Proposal for native_description contains leading or trailing whitespace that would alter the exact approved value.";
+            } else if (sanitizedDescStr !== rawDescStr) {
+              preflightBlockedFields["native_description"] =
+                "Native product description contains disallowed anchor links that alter approved content; remove disallowed links and re-approve before saving.";
+            } else if (sanitizedDescStr.length > 10000) {
+              preflightBlockedFields["native_description"] =
+                "Native product description exceeds 10,000 characters limit.";
+            } else if (sanitizedDescStr === currentNativeBodyHtml) {
+              preflightUnchanged.push("native_description");
+            } else {
+              preflightValidDestinations.push("native_description");
+            }
+            continue;
+          }
+
+          if (destKey === "native_seo_title") {
+            const rawSeoTitleStr = String(rawVal ?? "").trim();
+            const normalizedSeoTitleStr = normalizeMetafieldValue(
+              "seo_title",
+              rawSeoTitleStr
+            ).trim();
+            if (!hasNativeSeoTitleBaseline) {
+              preflightBlockedFields["native_seo_title"] =
+                "Native SEO title baseline could not be loaded from Shopify; reload product data before saving.";
+            } else if (normalizedSeoTitleStr === "") {
+              preflightBlockedFields["native_seo_title"] =
+                "Native SEO title cannot be empty.";
+            } else if (
+              normalizedSeoTitleStr !== rawSeoTitleStr ||
+              (isBenchV2OptIn && (typeof rawVal !== "string" || normalizedSeoTitleStr !== rawVal))
+            ) {
+              preflightBlockedFields["native_seo_title"] =
+                "Native SEO title contains leading/trailing whitespace or warning prefixes that alter approved content.";
+            } else if (normalizedSeoTitleStr.length > 70) {
+              preflightBlockedFields["native_seo_title"] =
+                "Native SEO title exceeds 70 characters limit.";
+            } else if (normalizedSeoTitleStr === currentNativeSeoTitle) {
+              preflightUnchanged.push("native_seo_title");
+            } else {
+              preflightValidDestinations.push("native_seo_title");
+            }
+            continue;
+          }
+
+          if (destKey === "native_seo_description") {
+            const seoDescStr = String(rawVal ?? "").trim();
+            if (!hasNativeSeoDescriptionBaseline) {
+              preflightBlockedFields["native_seo_description"] =
+                "Native SEO description baseline could not be loaded from Shopify; reload product data before saving.";
+            } else if (seoDescStr === "") {
+              preflightBlockedFields["native_seo_description"] =
+                "Native SEO description cannot be empty.";
+            } else if (isBenchV2OptIn && (typeof rawVal !== "string" || seoDescStr !== rawVal)) {
+              preflightBlockedFields["native_seo_description"] =
+                "Proposal for native_seo_description contains leading or trailing whitespace that would alter the exact approved value.";
+            } else if (seoDescStr.length > 160) {
+              preflightBlockedFields["native_seo_description"] =
+                "SEO description exceeds 160 characters limit.";
+            } else if (seoDescStr === currentNativeSeoDescription) {
+              preflightUnchanged.push("native_seo_description");
+            } else {
+              preflightValidDestinations.push("native_seo_description");
+            }
+            continue;
+          }
+
+          if (destKey === "native_price") {
+            if (!isBenchV2OptIn) {
+              preflightUnsupportedKeys.push(destKey);
+              continue;
+            }
+            if (typeof rawVal !== "string" || rawVal.trim() === "" || rawVal.trim() !== rawVal) {
+              preflightBlockedFields["native_price"] =
+                "Proposal for native_price must be an exact non-empty untrimmed USD two-decimal string.";
+            } else if (!CANONICAL_USD_TWO_DECIMAL_MONEY_REGEX.test(rawVal)) {
+              preflightBlockedFields["native_price"] =
+                `Malformed price for native_price (received "${rawVal}").`;
+            } else if (!callerVariantTargetId || !isExactProductVariantGid(callerVariantTargetId)) {
+              preflightBlockedFields["native_price"] =
+                "Missing or invalid caller variantTargetId for native_price.";
+            } else if (
+              variantTargetStatus !== "single_variant_verified" ||
+              !verifiedSingleVariantGid ||
+              callerVariantTargetId !== verifiedSingleVariantGid ||
+              typeof rawPrimaryVariantPrice !== "string"
+            ) {
+              preflightBlockedFields["native_price"] =
+                "Single-variant price target or baseline is not verified on Shopify.";
+            } else if (
+              parsePriceToCentsBigInt(rawVal) ===
+              parsePriceToCentsBigInt(rawPrimaryVariantPrice.trim())
+            ) {
+              preflightUnchanged.push("native_price");
+            } else {
+              preflightValidDestinations.push("native_price");
+            }
+            continue;
+          }
+
+          if (BENCH_V2_OPT_IN_VARIANT_DESTINATIONS.has(destKey)) {
+            const parts = destKey.split(".");
+            const scratchSet = [];
+            const scratchProposed = {};
+            const scratchAttempted = [];
+            evaluateBenchV2VariantDestinationWrite({
+              isBenchV2OptIn,
+              fullKey: destKey,
+              ns: parts[0],
+              key: parts.slice(1).join("."),
+              canonicalDestinationKey: destKey,
+              val: rawVal,
+              productGid,
+              callerVariantTargetId,
+              productLookupComplete,
+              variantTargetStatus,
+              verifiedSingleVariantGid,
+              variantMetafieldsReadComplete,
+              currentVariantMetafields,
+              variantMetafieldsReadError,
+              variantDefsReadComplete,
+              variantDefReadErrors,
+              variantDefs,
+              currentVariantMetafieldTypes,
+              unsupportedKeys: preflightUnsupportedKeys,
+              blockedFields: preflightBlockedFields,
+              unchanged: preflightUnchanged,
+              setToShopify: scratchSet,
+              proposedChanges: scratchProposed,
+              attemptedDestinations: scratchAttempted
+            });
+            if (scratchAttempted.length > 0) {
+              preflightValidDestinations.push(destKey);
+            }
+            continue;
+          }
+
+          if (destKey.startsWith("shopify.")) {
+            const key = destKey.slice("shopify.".length);
+            const def = defs?.[destKey] || null;
+            const storedType = currentMetafieldsTypes?.[destKey] || null;
+            const catElig = categoryEligibilityByDestination[destKey] || null;
+            const currentVal = currentMetafields?.[destKey] ?? null;
+
+            if (
+              !isBenchV2OptIn ||
+              !BENCH_V2_OPT_IN_SUPPORTED_STANDARDIZED_KEY_SET.has(key) ||
+              !BENCH_V2_OPT_IN_STANDARDIZED_DESTINATIONS.has(destKey)
+            ) {
+              preflightBlockedFields[destKey] =
+                `Destination "${destKey}" is not an enabled Bench V2 standardized reference destination.`;
+              continue;
+            }
+            if (!hasMetafieldsBaseline || !defsReadComplete) {
+              preflightBlockedFields[destKey] =
+                `Baseline or live definitions read did not complete for "${destKey}".`;
+              continue;
+            }
+            if (!def?.type || def.type !== "list.metaobject_reference") {
+              preflightBlockedFields[destKey] =
+                `Live PRODUCT definition for "${destKey}" is missing or not list.metaobject_reference.`;
+              continue;
+            }
+            if (storedType && storedType !== "list.metaobject_reference") {
+              preflightBlockedFields[destKey] =
+                `Stored metafield type conflict on "${destKey}" (${storedType}).`;
+              continue;
+            }
+            if (!catElig || !catElig.isComplete || !catElig.isEligible) {
+              preflightBlockedFields[destKey] =
+                catElig?.reason || `Category constraint check failed on "${destKey}".`;
+              continue;
+            }
+            if (typeof rawVal !== "string") {
+              preflightBlockedFields[destKey] =
+                `Rejected non-string proposal for "${destKey}".`;
+              continue;
+            }
+            let parsedArr = null;
+            try {
+              parsedArr = JSON.parse(rawVal);
+            } catch {
+              parsedArr = null;
+            }
+            if (
+              !Array.isArray(parsedArr) ||
+              parsedArr.length === 0 ||
+              JSON.stringify(parsedArr) !== rawVal ||
+              !parsedArr.every((g) => typeof g === "string" && isExactMetaobjectGid(g))
+            ) {
+              preflightBlockedFields[destKey] =
+                `Destination "${destKey}" requires a canonical non-empty JSON array of exact Metaobject GIDs.`;
+              continue;
+            }
+
+            const storedCheck = inspectStoredReferenceListRawValue(currentVal);
+            if (!storedCheck.valid) {
+              preflightBlockedFields[destKey] =
+                storedCheck.error || `Stored reference list on "${destKey}" is malformed.`;
+              continue;
+            }
+
+            const seenGids = new Set(parsedArr);
+            if (seenGids.size !== parsedArr.length) {
+              preflightBlockedFields[destKey] =
+                `Duplicate Metaobject GID in proposal for "${destKey}".`;
+              continue;
+            }
+
+            const missingSaved = storedCheck.gids.filter((g) => !seenGids.has(g));
+            if (missingSaved.length > 0) {
+              const repRec = explicitReferenceReplacements?.[destKey];
+              const serverObs = buildBaselineObservation(
+                serverBaselineSnapshotForPreconditions,
+                destKey
+              );
+              const requiredDefCheck =
+                def.restrictedMetaobjectDefinitionId || def.requiredDefinitionId || null;
+              const repOk = Boolean(
+                !explicitReferenceReplacementsParseError &&
+                  repRec &&
+                  repRec.allowExplicitReferenceListReplacement === true &&
+                  repRec.productId === productGid &&
+                  repRec.destinationKey === destKey &&
+                  repRec.approvedValue === rawVal &&
+                  repRec.restrictedMetaobjectDefinitionId === requiredDefCheck &&
+                  repRec.baselineSignature === serverObs.signature
+              );
+              if (!repOk) {
+                preflightBlockedFields[destKey] =
+                  `Proposal for "${destKey}" omits existing assigned Metaobject ${missingSaved[0]} without a valid explicit replacement approval.`;
+                continue;
+              }
+            }
+
+            const requiredDefId = def?.requiredDefinitionId;
+            if (!requiredDefId) {
+              preflightBlockedFields[destKey] =
+                `Destination "${destKey}" lacks a required metaobject definition ID restriction.`;
+              continue;
+            }
+
+            let allMoVerified = true;
+            for (const moId of parsedArr) {
+              let actualDefId = moPreflightCache.get(moId) || null;
+              if (!actualDefId) {
+                try {
+                  const moRes = await admin.graphql(
+                    `
+                      query getMetaobject($id: ID!) {
+                        metaobject(id: $id) {
+                          definition { id }
+                        }
+                      }
+                    `,
+                    { variables: { id: moId } }
+                  );
+                  const moJson = await moRes.json();
+                  actualDefId = moJson?.data?.metaobject?.definition?.id || null;
+                  if (actualDefId) {
+                    moPreflightCache.set(moId, actualDefId);
+                  }
+                } catch (moErr) {
+                  preflightBlockedFields[destKey] =
+                    `Validation lookup failed for ${moId}: ${moErr.message}`;
+                  allMoVerified = false;
+                  break;
+                }
+              }
+              if (!actualDefId || actualDefId !== requiredDefId) {
+                preflightBlockedFields[destKey] = !actualDefId
+                  ? `Metaobject ${moId} not found or missing definition.`
+                  : `Reference ${moId} belongs to def ${actualDefId}, but "${destKey}" requires ${requiredDefId}.`;
+                allMoVerified = false;
+                break;
+              }
+            }
+            if (!allMoVerified) continue;
+
+            if (currentVal === rawVal) {
+              preflightUnchanged.push(destKey);
+            } else {
+              preflightValidDestinations.push(destKey);
+            }
+            continue;
+          }
+
+          if (isBenchV2OptIn) {
+            const customEval = evaluateBenchV2OptInCustomProductWrite({
+              fullKey: destKey,
+              rawVal,
+              productLookupComplete,
+              hasMetafieldsBaseline,
+              defsReadComplete,
+              currentMetafields,
+              currentMetafieldsTypes,
+              defs,
+              defConstraintErrorsByDestination,
+              evaluateCategoryEligibility: (liveDefForDest) =>
+                categoryEligibilityByDestination[destKey] ||
+                evaluateStandardizedCategoryEligibility({
+                  productId: resolvedServerProductId,
+                  destination: destKey,
+                  liveDef: liveDefForDest,
+                  defsReadComplete,
+                  productCategory,
+                  productCategoryReadComplete: productLookupComplete
+                })
+            });
+            if (customEval.outcome === "unsupported") {
+              preflightUnsupportedKeys.push(destKey);
+            } else if (customEval.outcome === "skipped") {
+              preflightSkippedKeys.push(destKey);
+            } else if (customEval.outcome === "unchanged") {
+              preflightUnchanged.push(destKey);
+            } else if (customEval.outcome === "blocked") {
+              preflightBlockedFields[destKey] = customEval.reason;
+            } else if (customEval.outcome === "stage_write") {
+              preflightValidDestinations.push(destKey);
+            }
+            continue;
+          }
+
+          preflightUnsupportedKeys.push(destKey);
+        }
+
+        const hasPreflightFailures =
+          Object.keys(preflightBlockedFields).length > 0 ||
+          preflightUnsupportedKeys.length > 0 ||
+          preflightSkippedKeys.length > 0;
+
+        const preflightReceipt = buildRepairOutcomeReceiptSummary({
+          productId: resolvedServerProductId || productGid,
+          variantTargetId: callerVariantTargetId || verifiedSingleVariantGid,
+          executionMode: BENCH_V2_EXECUTION_MODES.NO_WRITE_PREFLIGHT,
+          isTestContextActive,
+          fenceEvaluation: liveFenceEvaluation,
+          preconditionEvaluation,
+          submittedDestinations: collectedSubmission.submittedDestinations,
+          beforeValuesByDestination,
+          submittedValuesByDestination: collectedSubmission.submittedValuesByDestination,
+          unchangedDestinations: preflightUnchanged,
+          blockedFields: preflightBlockedFields,
+          skippedKeys: preflightSkippedKeys,
+          unsupportedKeys: preflightUnsupportedKeys,
+          readBackVerified: false,
+          categoryBypassDestinations: activeCategoryBypassDestinations
+        });
+
+        const telemetryProductGid = resolveTelemetryReceiptProductGid({
+          resolvedServerProductId,
+          productGid,
+          pieceId,
+          isTestContextActive
+        });
+        const telemetryReceiptMeta = publishRepairReceiptToTelemetrySafe({
+          authenticatedShop,
+          telemetryProductGid,
+          productTitle: hasNativeTitleBaseline ? currentNativeTitle : null,
+          submissionId: callerSubmissionId,
+          receiptSummary: preflightReceipt
+        });
+
+        return Response.json({
+          intent: "executeRepairPlan",
+          pieceId,
+          executionMode: BENCH_V2_EXECUTION_MODES.NO_WRITE_PREFLIGHT,
+          noWritePreflight: true,
+          writesExecuted: false,
+          success: !hasPreflightFailures,
+          status: hasPreflightFailures
+            ? "PREFLIGHT_BLOCKED_NO_WRITE"
+            : "NO_WRITE_PREFLIGHT_PASSED",
+          message: hasPreflightFailures
+            ? "No-write preflight completed with blocked or unsupported fields; zero Shopify writes were staged or executed."
+            : `No-write preflight passed (${preflightValidDestinations.length} valid change(s), ${preflightUnchanged.length} unchanged); zero Shopify writes were staged or executed.`,
+          fieldsUpdated: 0,
+          legacyKeysRemoved: 0,
+          currentMetafields,
+          currentMetafieldTypes: currentMetafieldsTypes,
+          metafieldsReadComplete: hasMetafieldsBaseline,
+          primaryVariantId: verifiedSingleVariantGid,
+          variantCount,
+          variantTargetStatus,
+          currentVariantMetafields,
+          currentVariantMetafieldTypes,
+          currentVariantMetafieldIds,
+          variantMetafieldsReadComplete,
+          variantMetafieldsReadError,
+          repairPlan,
+          proposedChanges: {},
+          conflicts: {},
+          blockedFields: preflightBlockedFields,
+          skippedKeys: preflightSkippedKeys,
+          unsupportedKeys: preflightUnsupportedKeys,
+          unchanged: preflightUnchanged,
+          attemptedDestinations: [],
+          preflightValidatedDestinations: preflightValidDestinations,
+          verifiedDestinations: [],
+          unresolvedChanges: {},
+          errors: Object.entries(preflightBlockedFields).map(([dest, msg]) => ({
+            destination: dest,
+            message: msg
+          })),
+          missingFields: [],
+          unknownFields: [],
+          readBackVerified: false,
+          variantTarget: callerVariantTargetId || verifiedSingleVariantGid || null,
+          fenceEvaluation: liveFenceEvaluation,
+          preconditionEvaluation,
+          outcomeReceipt: preflightReceipt,
+          telemetryReceiptMeta
+        });
+      }
+
+      // ── STAGE E: EXISTING SUPPORTED MUTATION STAGING & EXECUTION (PRESERVED VERBATIM) ──
       const proposedChanges = {};
       const setToShopify = [];
       const deleteFromShopify = [];
@@ -614,9 +2018,10 @@ export const action = async ({ request }) => {
             defs,
             defConstraintErrorsByDestination,
             evaluateCategoryEligibility: (liveDefForDest) =>
+              categoryEligibilityByDestination[canonicalDestinationKey] ||
               evaluateStandardizedCategoryEligibility({
                 productId: resolvedServerProductId,
-                destination: fullKey,
+                destination: canonicalDestinationKey,
                 liveDef: liveDefForDest,
                 defsReadComplete,
                 productCategory,
@@ -810,24 +2215,11 @@ export const action = async ({ request }) => {
             continue;
         }
 
-        let evaluatedCatEligForDest = null;
+        let evaluatedCatEligForDest =
+          categoryEligibilityByDestination[canonicalDestinationKey] || null;
         if (ns === "shopify" || (def?.constraints && (def.constraints.hasConstraints || !def.constraints.isComplete))) {
-            let catElig = evaluateStandardizedCategoryEligibility({
-                productId: resolvedServerProductId,
-                destination: canonicalDestinationKey,
-                liveDef: def,
-                defsReadComplete,
-                productCategory,
-                productCategoryReadComplete: productLookupComplete
-            });
-            if (
-                ns === "shopify" &&
-                catElig.status === "incomplete_constraints" &&
-                !def?.constraints?.error &&
-                def?.constraints?.continuation?.stopReason === "max_pages_reached"
-            ) {
-                catElig = await continueProductDefinitionCategoryConstraintMatch({
-                    admin,
+            if (!evaluatedCatEligForDest) {
+                let catElig = evaluateStandardizedCategoryEligibility({
                     productId: resolvedServerProductId,
                     destination: canonicalDestinationKey,
                     liveDef: def,
@@ -835,10 +2227,26 @@ export const action = async ({ request }) => {
                     productCategory,
                     productCategoryReadComplete: productLookupComplete
                 });
+                if (
+                    ns === "shopify" &&
+                    catElig.status === "incomplete_constraints" &&
+                    !def?.constraints?.error &&
+                    def?.constraints?.continuation?.stopReason === "max_pages_reached"
+                ) {
+                    catElig = await continueProductDefinitionCategoryConstraintMatch({
+                        admin,
+                        productId: resolvedServerProductId,
+                        destination: canonicalDestinationKey,
+                        liveDef: def,
+                        defsReadComplete,
+                        productCategory,
+                        productCategoryReadComplete: productLookupComplete
+                    });
+                }
+                evaluatedCatEligForDest = catElig;
             }
-            evaluatedCatEligForDest = catElig;
-            if (!catElig.isComplete || !catElig.isEligible) {
-                blockedFields[fullKey] = catElig.reason;
+            if (!evaluatedCatEligForDest.isComplete || !evaluatedCatEligForDest.isEligible) {
+                blockedFields[fullKey] = evaluatedCatEligForDest.reason;
                 continue;
             }
         }
@@ -1169,17 +2577,35 @@ export const action = async ({ request }) => {
 
         const canonicalDestinationKey = `${ns}.${key}`;
 
+        const allowExplicitCloneFixtureDelete = Boolean(
+          isTestContextActive &&
+            liveFenceEvaluation.allowed === true &&
+            Array.isArray(liveFenceEvaluation.normalizedDeleteDestinations) &&
+            liveFenceEvaluation.normalizedDeleteDestinations.includes(
+              canonicalDestinationKey
+            )
+        );
+
         if (isRetiredProductMetafieldDestination(ns, key, fullKey, canonicalDestinationKey)) {
             skippedKeys.push(fullKey);
             return;
         }
 
-        if (STRICT_CUSTOM_KEYS.includes(key) && ns !== "custom") {
+        if (
+          STRICT_CUSTOM_KEYS.includes(key) &&
+          ns !== "custom" &&
+          !allowExplicitCloneFixtureDelete
+        ) {
             unsupportedKeys.push(fullKey);
             return;
         }
 
-        if (!ALLOWED_TAB3_KEYS.includes(key) && !ALLOWED_TAB3_KEYS.includes(fullKey) && !ALLOWED_TAB3_KEYS.includes(canonicalDestinationKey)) {
+        if (
+          !allowExplicitCloneFixtureDelete &&
+          !ALLOWED_TAB3_KEYS.includes(key) &&
+          !ALLOWED_TAB3_KEYS.includes(fullKey) &&
+          !ALLOWED_TAB3_KEYS.includes(canonicalDestinationKey)
+        ) {
             unsupportedKeys.push(fullKey);
             return;
         }
@@ -1189,12 +2615,22 @@ export const action = async ({ request }) => {
             return;
         }
 
-        if (currentMetafields[fullKey] !== undefined) {
+        const existingKeyInMap =
+          currentMetafields[fullKey] !== undefined
+            ? fullKey
+            : currentMetafields[canonicalDestinationKey] !== undefined
+              ? canonicalDestinationKey
+              : null;
+
+        if (existingKeyInMap !== null) {
            deleteFromShopify.push({ ownerId: productGid, namespace: ns, key: key });
-           proposedChanges[fullKey] = { from: currentMetafields[fullKey], to: null };
-           attemptedDestinations.push(fullKey);
+           proposedChanges[canonicalDestinationKey] = {
+             from: currentMetafields[existingKeyInMap],
+             to: null
+           };
+           attemptedDestinations.push(canonicalDestinationKey);
         } else {
-           unchanged.push(fullKey);
+           unchanged.push(canonicalDestinationKey);
         }
       });
 
@@ -1205,6 +2641,37 @@ export const action = async ({ request }) => {
 
       if (attemptedDestinations.length === 0) {
           const hasIntendedThatFailed = Object.keys(blockedFields).length > 0 || unsupportedKeys.length > 0;
+          const zeroAttemptReceipt = buildRepairOutcomeReceiptSummary({
+            productId: resolvedServerProductId || productGid,
+            variantTargetId: resolvedVariantTargetForResponse,
+            executionMode,
+            isTestContextActive,
+            fenceEvaluation: liveFenceEvaluation,
+            preconditionEvaluation,
+            submittedDestinations: allTrackedDestinationsForReceipt,
+            beforeValuesByDestination,
+            submittedValuesByDestination: collectedSubmission.submittedValuesByDestination,
+            unchangedDestinations: unchanged,
+            blockedFields,
+            skippedKeys,
+            unsupportedKeys,
+            readBackVerified: true,
+            categoryBypassDestinations: activeCategoryBypassDestinations
+          });
+          const telemetryProductGid = resolveTelemetryReceiptProductGid({
+            resolvedServerProductId,
+            productGid,
+            pieceId,
+            isTestContextActive
+          });
+          const telemetryReceiptMeta = publishRepairReceiptToTelemetrySafe({
+            authenticatedShop,
+            telemetryProductGid,
+            productTitle: hasNativeTitleBaseline ? currentNativeTitle : null,
+            submissionId: callerSubmissionId,
+            receiptSummary: zeroAttemptReceipt
+          });
+
           if (hasIntendedThatFailed) {
               return Response.json({
                   intent: "executeRepairPlan", pieceId, success: false, status: "REPAIR_BLOCKED",
@@ -1222,7 +2689,11 @@ export const action = async ({ request }) => {
                   variantMetafieldsReadComplete,
                   variantMetafieldsReadError,
                   repairPlan, proposedChanges, conflicts: {}, blockedFields, skippedKeys, unsupportedKeys, unchanged, attemptedDestinations, verifiedDestinations, unresolvedChanges, missingFields: [], unknownFields: [], readBackVerified: true,
-                  variantTarget: resolvedVariantTargetForResponse
+                  variantTarget: resolvedVariantTargetForResponse,
+                  fenceEvaluation: liveFenceEvaluation,
+                  preconditionEvaluation,
+                  outcomeReceipt: zeroAttemptReceipt,
+                  telemetryReceiptMeta
               });
           }
           return Response.json({
@@ -1240,11 +2711,15 @@ export const action = async ({ request }) => {
               variantMetafieldsReadComplete,
               variantMetafieldsReadError,
               repairPlan, proposedChanges, conflicts: {}, blockedFields, skippedKeys, unsupportedKeys, unchanged, attemptedDestinations, verifiedDestinations, unresolvedChanges, missingFields: [], unknownFields: [], readBackVerified: true,
-              variantTarget: resolvedVariantTargetForResponse
+              variantTarget: resolvedVariantTargetForResponse,
+              fenceEvaluation: liveFenceEvaluation,
+              preconditionEvaluation,
+              outcomeReceipt: zeroAttemptReceipt,
+              telemetryReceiptMeta
           });
       }
 
-      return await executeStagedRepairMutationsAndReadBack({
+      const writerResponse = await executeStagedRepairMutationsAndReadBack({
         admin,
         pieceId,
         productGid,
@@ -1286,6 +2761,145 @@ export const action = async ({ request }) => {
         verifiedDestinations,
         unresolvedChanges
       });
+
+      // ── STAGE F: POST-WRITE HONEST RECEIPT & NON-FATAL CACHE STAMP ──
+      // Never re-invoke `executeStagedRepairMutationsAndReadBack` or downgrade
+      // committed write status (`success` / `status` / `verifiedDestinations`) if
+      // receipt extraction or in-memory cache publication encounters an issue.
+      let writerPayload = null;
+      if (writerResponse instanceof Response) {
+        try {
+          writerPayload = await writerResponse.clone().json();
+        } catch {
+          return writerResponse;
+        }
+      } else if (isPlainRecordObject(writerResponse)) {
+        writerPayload = writerResponse;
+      }
+
+      if (!isPlainRecordObject(writerPayload)) {
+        return writerResponse;
+      }
+
+      const afterValuesByDestination = buildAfterValuesByDestinationSnapshot({
+        trackedDestinations: allTrackedDestinationsForReceipt,
+        writerPayload
+      });
+
+      const returnedVerified = Array.isArray(writerPayload.verifiedDestinations)
+        ? writerPayload.verifiedDestinations
+        : [];
+      const returnedBlocked = isPlainRecordObject(writerPayload.blockedFields)
+        ? writerPayload.blockedFields
+        : {};
+      const returnedUnresolved = isPlainRecordObject(writerPayload.unresolvedChanges)
+        ? writerPayload.unresolvedChanges
+        : {};
+      const returnedConflicts = isPlainRecordObject(writerPayload.conflicts)
+        ? writerPayload.conflicts
+        : {};
+      const returnedSkipped = Array.isArray(writerPayload.skippedKeys)
+        ? writerPayload.skippedKeys
+        : [];
+      const returnedUnsupported = Array.isArray(writerPayload.unsupportedKeys)
+        ? writerPayload.unsupportedKeys
+        : [];
+      const returnedUnchanged = Array.isArray(writerPayload.unchanged)
+        ? writerPayload.unchanged
+        : [];
+
+      const derivedUnconfirmedDestinations = attemptedDestinations.filter((dest) => {
+        if (returnedVerified.includes(dest)) return false;
+        if (Object.prototype.hasOwnProperty.call(returnedBlocked, dest)) return false;
+        if (returnedUnsupported.includes(dest)) return false;
+        if (returnedSkipped.includes(dest)) return false;
+        if (returnedUnchanged.includes(dest)) return false;
+
+        const unresEntry = returnedUnresolved[dest] ?? returnedConflicts[dest] ?? null;
+        if (!unresEntry) {
+          return true;
+        }
+        const reasonStr =
+          typeof unresEntry === "object" && typeof unresEntry.reason === "string"
+            ? unresEntry.reason
+            : JSON.stringify(unresEntry);
+        return /unverified|missing from read-back|unknown|transport error|api error/i.test(
+          reasonStr
+        );
+      });
+
+      const submittedValuesWithDeletes = {
+        ...collectedSubmission.submittedValuesByDestination
+      };
+      for (
+        let i = 0;
+        i < collectedSubmission.normalizedDeleteDestinations.length;
+        i += 1
+      ) {
+        const delDest = collectedSubmission.normalizedDeleteDestinations[i];
+        if (!Object.prototype.hasOwnProperty.call(submittedValuesWithDeletes, delDest)) {
+          submittedValuesWithDeletes[delDest] = null;
+        }
+      }
+
+      const postWriteReceipt = buildRepairOutcomeReceiptSummary({
+        productId: resolvedServerProductId || productGid,
+        variantTargetId: writerPayload.variantTarget || resolvedVariantTargetForResponse,
+        executionMode,
+        isTestContextActive,
+        fenceEvaluation: liveFenceEvaluation,
+        preconditionEvaluation,
+        submittedDestinations: allTrackedDestinationsForReceipt,
+        beforeValuesByDestination,
+        afterValuesByDestination,
+        submittedValuesByDestination: submittedValuesWithDeletes,
+        verifiedDestinations: returnedVerified,
+        unchangedDestinations: returnedUnchanged,
+        blockedFields: returnedBlocked,
+        skippedKeys: returnedSkipped,
+        unsupportedKeys: returnedUnsupported,
+        unresolvedChanges: returnedUnresolved,
+        conflicts: returnedConflicts,
+        unconfirmedDestinations: derivedUnconfirmedDestinations,
+        readBackVerified: writerPayload.readBackVerified === true,
+        categoryBypassDestinations: activeCategoryBypassDestinations
+      });
+
+      const resolvedTitleAfterWrite =
+        typeof writerPayload.nativeTargets?.productTitle === "string"
+          ? writerPayload.nativeTargets.productTitle
+          : hasNativeTitleBaseline
+            ? currentNativeTitle
+            : null;
+
+      const telemetryProductGid = resolveTelemetryReceiptProductGid({
+        resolvedServerProductId,
+        productGid,
+        pieceId,
+        isTestContextActive
+      });
+
+      const telemetryReceiptMeta = publishRepairReceiptToTelemetrySafe({
+        authenticatedShop,
+        telemetryProductGid,
+        productTitle: resolvedTitleAfterWrite,
+        submissionId: callerSubmissionId,
+        receiptSummary: postWriteReceipt
+      });
+
+      return Response.json(
+        {
+          ...writerPayload,
+          fenceEvaluation: liveFenceEvaluation,
+          preconditionEvaluation,
+          outcomeReceipt: postWriteReceipt,
+          telemetryReceiptMeta
+        },
+        {
+          status:
+            writerResponse instanceof Response ? writerResponse.status : 200
+        }
+      );
     }
 
     if (intent === "saveMetafields" || intent === "saveProduct") {

@@ -5,7 +5,9 @@
 // Extracted from app/routes/app.bench-v2.jsx (File 1 of 2 for Save controller
 // extraction). Owns writerFetcher, activeSaveSubmission, lastSaveReport,
 // processedSubmissionIdRef, activeSaveSubmissionRef, derived isWriterBusy,
-// explicit Save prevalidation & submission, and read-back verified baseline
+// explicit Save & optional no-write preflight submission, per-destination
+// approvalPreconditions + scoped testExecutionContext envelope assembly,
+// honest stage-aware cancellation bounds, and read-back verified baseline
 // & draft/approval clearing.
 // ==========================================================================
 
@@ -15,18 +17,37 @@ import {
   BENCH_V2_BATCH_1_WRITABLE_DESTINATIONS,
   BENCH_V2_CONNECTED_VARIANT_DESTINATIONS,
   BENCH_V2_CONNECTED_NATIVE_PRODUCT_DESTINATIONS,
+  BENCH_V2_WRITER_OPT_IN_FIELD,
+  BENCH_V2_WRITER_OPT_IN_VALUE,
+  BENCH_V2_TEST_CONTEXT_FIELD,
+  BENCH_V2_APPROVAL_PRECONDITIONS_FIELD,
+  BENCH_V2_EXECUTION_MODE_FIELD,
+  BENCH_V2_EXECUTION_MODES,
   checkExistingWriterStringFidelity,
   isExactProductVariantGid,
   getFieldContractByDestination,
   evaluateAiHardwareLengthSupport,
   validateBatch1ProposedValue,
   isExactValueApprovalValid,
-  isKeepOriginalRecordValid
+  isKeepOriginalRecordValid,
+  parseTestExecutionContext,
+  evaluateBoundedCloneTestFence,
+  buildApprovalPreconditionsPayload,
+  describeRepairCancellationBounds,
+  buildRepairOutcomeReceiptSummary
 } from "./bench-v2.contract.jsx";
 import {
   getProposalValueString,
   hasExplicitReferenceReplacementFlag
 } from "./bench-v2.json-draft-importer.jsx";
+
+function isPlainRecordObject(val) {
+  if (val === null || typeof val !== "object" || Array.isArray(val)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(val);
+  return proto === Object.prototype || proto === null;
+}
 
 function collectDrawerIdsForDestinations(destinationList) {
   const drawerIds = new Set();
@@ -39,6 +60,27 @@ function collectDrawerIdsForDestinations(destinationList) {
     }
   }
   return drawerIds;
+}
+
+function serializeTestExecutionContextForTransport(rawTestExecutionContext) {
+  if (
+    rawTestExecutionContext === undefined ||
+    rawTestExecutionContext === null ||
+    rawTestExecutionContext === false
+  ) {
+    return null;
+  }
+  if (typeof rawTestExecutionContext === "string") {
+    return rawTestExecutionContext;
+  }
+  if (rawTestExecutionContext === true) {
+    return "true";
+  }
+  try {
+    return JSON.stringify(rawTestExecutionContext);
+  } catch {
+    return "__INVALID_NON_SERIALIZABLE_TEST_EXECUTION_CONTEXT__";
+  }
 }
 
 export function useBenchV2SaveController({
@@ -57,7 +99,8 @@ export function useBenchV2SaveController({
   setBaselineByProduct,
   setKnownProductsById,
   setClientPrevalidationBanner,
-  setOpenDrawersById = null
+  setOpenDrawersById = null,
+  activeTestExecutionContext = null
 }) {
   const writerFetcher = useFetcher();
 
@@ -66,6 +109,8 @@ export function useBenchV2SaveController({
   const [lastSaveReport, setLastSaveReport] = useState(null);
   const processedSubmissionIdRef = useRef(null);
   const activeSaveSubmissionRef = useRef(null);
+  const activeTestExecutionContextRef = useRef(activeTestExecutionContext);
+  activeTestExecutionContextRef.current = activeTestExecutionContext;
 
   useEffect(() => {
     activeSaveSubmissionRef.current = activeSaveSubmission;
@@ -98,6 +143,37 @@ export function useBenchV2SaveController({
     [setOpenDrawersById]
   );
 
+  /**
+   * Honest stage-aware cancellation inspection / notice helper.
+   * - Before dispatch: unchecking Approve or Reset to Saved prevents any store write.
+   * - While `isWriterBusy` (request in flight): explicitly reports that an already-sent
+   *   HTTP POST or Shopify mutation CANNOT be rolled back or cancelled in the browser
+   *   (no universal Undo) and never clears drafts or triggers a retry.
+   */
+  const inspectSaveCancellationBounds = useCallback(
+    ({ showBannerIfInFlight = false } = {}) => {
+      if (isWriterBusy || activeSaveSubmissionRef.current) {
+        const bounds = describeRepairCancellationBounds("request_in_flight");
+        if (showBannerIfInFlight && typeof setClientPrevalidationBanner === "function") {
+          setClientPrevalidationBanner({
+            tone: "warning",
+            title: "Cannot cancel an in-flight request on Shopify (No Universal Undo)",
+            reasons: [
+              bounds.summary,
+              ...bounds.cannotStop.map((item) => `Cannot stop: ${item}`)
+            ]
+          });
+        }
+        return bounds;
+      }
+      if (lastSaveReport && lastSaveReport.verifiedDestinations?.length > 0) {
+        return describeRepairCancellationBounds("post_save_completed");
+      }
+      return describeRepairCancellationBounds("pre_submit");
+    },
+    [isWriterBusy, lastSaveReport, setClientPrevalidationBanner]
+  );
+
   useEffect(() => {
     if (writerFetcher.state !== "idle") return;
     const pendingSub = activeSaveSubmissionRef.current;
@@ -114,6 +190,9 @@ export function useBenchV2SaveController({
     const submittedVariantTargetId = pendingSub.variantTargetId || null;
     const submittedDestinations = pendingSub.submittedDestinations || [];
     const submittedValuesByDest = pendingSub.submittedValuesByDestination || {};
+    const submittedExecutionMode =
+      pendingSub.executionMode || BENCH_V2_EXECUTION_MODES.EXECUTE_WRITE;
+    const submittedIsTestContextActive = Boolean(pendingSub.isTestContextActive);
     const localBlockedFields =
       pendingSub.localBlockedFields &&
       typeof pendingSub.localBlockedFields === "object" &&
@@ -123,6 +202,9 @@ export function useBenchV2SaveController({
     const localBlockedKeys = Object.keys(localBlockedFields);
 
     const recordAbortedSaveReport = (overallOutcome, writerStatus, message, errors) => {
+      const completedIso = new Date().toISOString();
+      const isPreflight =
+        submittedExecutionMode === BENCH_V2_EXECUTION_MODES.NO_WRITE_PREFLIGHT;
       const mergedErrors = [
         ...localBlockedKeys.map((dest) => ({
           destination: dest,
@@ -133,16 +215,36 @@ export function useBenchV2SaveController({
 
       openDrawersForDestinations([...submittedDestinations, ...localBlockedKeys]);
 
+      const unconfirmedList = isPreflight ? [] : [...submittedDestinations];
+      const fallbackOutcomeReceipt = buildRepairOutcomeReceiptSummary({
+        productId: submittedProductId,
+        variantTargetId: submittedVariantTargetId,
+        executionMode: submittedExecutionMode,
+        isTestContextActive: submittedIsTestContextActive,
+        submittedDestinations,
+        submittedValuesByDestination: submittedValuesByDest,
+        blockedFields: localBlockedFields,
+        unconfirmedDestinations: unconfirmedList,
+        readBackVerified: false,
+        networkOrResponseMissing: !isPreflight,
+        completedAt: completedIso
+      });
+
       setLastSaveReport({
         submissionId: pendingSub.submissionId,
         productId: submittedProductId,
         variantTargetId: submittedVariantTargetId,
-        completedAt: new Date().toISOString(),
+        executionMode: submittedExecutionMode,
+        isNoWritePreflight: isPreflight,
+        writesExecuted: false,
+        isTestContextActive: submittedIsTestContextActive,
+        completedAt: completedIso,
         overallOutcome,
         writerStatus,
         message,
         submittedDestinations,
         submittedValuesByDestination: submittedValuesByDest,
+        preflightValidatedDestinations: [],
         verifiedDestinations: [],
         blockedFields: localBlockedFields,
         skippedKeys: [],
@@ -151,18 +253,33 @@ export function useBenchV2SaveController({
         unresolvedChanges: {},
         conflicts: {},
         errors: mergedErrors,
-        unconfirmedDestinations: [...submittedDestinations],
-        readBackVerified: false
+        unconfirmedDestinations: unconfirmedList,
+        readBackVerified: false,
+        fenceEvaluation: null,
+        preconditionEvaluation: null,
+        outcomeReceipt: fallbackOutcomeReceipt,
+        telemetryReceiptMeta: null,
+        cancellationBounds: describeRepairCancellationBounds(
+          isPreflight ? "pre_submit" : "request_in_flight"
+        )
       });
       setActiveSaveSubmission(null);
-      revalidator.revalidate();
+      if (!isPreflight) {
+        revalidator.revalidate();
+      }
     };
 
     if (!rawResponse || typeof rawResponse !== "object") {
+      const isPreflight =
+        submittedExecutionMode === BENCH_V2_EXECUTION_MODES.NO_WRITE_PREFLIGHT;
       recordAbortedSaveReport(
-        "UNCONFIRMED_NETWORK_OR_SERVER_FAILURE",
+        isPreflight
+          ? "PREFLIGHT_UNCONFIRMED_NETWORK_FAILURE"
+          : "UNCONFIRMED_NETWORK_OR_SERVER_FAILURE",
         "NO_RESPONSE_PAYLOAD",
-        "The save request ended without a response. Do not assume zero writes occurred. Reloading live data from Shopify to check what was saved.",
+        isPreflight
+          ? "The no-write preflight request ended without a response. Zero writes were requested, and all drafts remain untouched."
+          : `The save request ended without a response. Do not assume zero writes occurred (${describeRepairCancellationBounds("request_in_flight").summary}) Reloading live data from Shopify to check what was saved.`,
         [{ message: "No structured response returned by writer endpoint." }]
       );
       return;
@@ -179,9 +296,14 @@ export function useBenchV2SaveController({
       return;
     }
 
-    const verifiedList = Array.isArray(rawResponse.verifiedDestinations)
-      ? rawResponse.verifiedDestinations
-      : [];
+    const isNoWritePreflightResponse = Boolean(
+      submittedExecutionMode === BENCH_V2_EXECUTION_MODES.NO_WRITE_PREFLIGHT ||
+        rawResponse.noWritePreflight === true ||
+        rawResponse.executionMode === BENCH_V2_EXECUTION_MODES.NO_WRITE_PREFLIGHT ||
+        rawResponse.status === "NO_WRITE_PREFLIGHT_PASSED" ||
+        rawResponse.status === "PREFLIGHT_BLOCKED_NO_WRITE"
+    );
+
     const serverBlockedFields =
       rawResponse.blockedFields && typeof rawResponse.blockedFields === "object"
         ? rawResponse.blockedFields
@@ -215,9 +337,150 @@ export function useBenchV2SaveController({
       })),
       ...serverErrorsList
     ];
-    const readBackVerified = rawResponse.readBackVerified === true;
     const responseVariantTarget =
       rawResponse.primaryVariantId || rawResponse.variantTarget || null;
+
+    for (const unsupportedDest of unsupportedKeys) {
+      if (
+        typeof unsupportedDest === "string" &&
+        unsupportedDest.trim() !== "" &&
+        !Object.prototype.hasOwnProperty.call(blockedFields, unsupportedDest) &&
+        !Object.prototype.hasOwnProperty.call(unresolvedChanges, unsupportedDest)
+      ) {
+        blockedFields[unsupportedDest] =
+          "Destination reported as unsupported by the writer endpoint.";
+      }
+    }
+
+    // ── GENUINE NO-WRITE PREFLIGHT RESPONSE HANDLING ──
+    // Never treat no-write preflight validation as a saved store write:
+    // keep `verifiedDestinations: []`, never mutate `baselineByProduct`, and
+    // never clear staged drafts or exact-value approvals.
+    if (isNoWritePreflightResponse) {
+      const preflightValidatedDestinations = Array.isArray(
+        rawResponse.preflightValidatedDestinations
+      )
+        ? rawResponse.preflightValidatedDestinations
+        : [];
+
+      for (const skippedDest of skippedKeys) {
+        if (
+          typeof skippedDest === "string" &&
+          skippedDest.trim() !== "" &&
+          submittedDestinations.includes(skippedDest) &&
+          !Object.prototype.hasOwnProperty.call(blockedFields, skippedDest) &&
+          !Object.prototype.hasOwnProperty.call(unresolvedChanges, skippedDest)
+        ) {
+          blockedFields[skippedDest] =
+            "Destination would be skipped without saving during write execution.";
+        }
+      }
+
+      const preflightProblemDestinations = [
+        ...Object.keys(blockedFields),
+        ...Object.keys(unresolvedChanges),
+        ...Object.keys(conflicts),
+        ...unsupportedKeys,
+        ...skippedKeys
+      ];
+      if (preflightProblemDestinations.length > 0) {
+        openDrawersForDestinations(preflightProblemDestinations);
+      }
+
+      const preflightPassedCleanly =
+        rawResponse.success === true &&
+        rawResponse.status === "NO_WRITE_PREFLIGHT_PASSED" &&
+        Object.keys(blockedFields).length === 0 &&
+        unsupportedKeys.length === 0 &&
+        skippedKeys.length === 0;
+
+      const completedIso = new Date().toISOString();
+      const preflightOutcomeReceipt = isPlainRecordObject(rawResponse.outcomeReceipt)
+        ? rawResponse.outcomeReceipt
+        : buildRepairOutcomeReceiptSummary({
+            productId: submittedProductId,
+            variantTargetId: submittedVariantTargetId,
+            executionMode: BENCH_V2_EXECUTION_MODES.NO_WRITE_PREFLIGHT,
+            isTestContextActive: submittedIsTestContextActive,
+            fenceEvaluation: rawResponse.fenceEvaluation || null,
+            preconditionEvaluation: rawResponse.preconditionEvaluation || null,
+            submittedDestinations,
+            submittedValuesByDestination: submittedValuesByDest,
+            unchangedDestinations: unchangedList,
+            blockedFields,
+            skippedKeys,
+            unsupportedKeys,
+            readBackVerified: false,
+            completedAt: completedIso
+          });
+
+      const basePreflightMsg =
+        rawResponse.message ||
+        rawResponse.error ||
+        (preflightPassedCleanly
+          ? `No-write preflight passed (${preflightValidatedDestinations.length} field(s) validated; 0 Shopify writes executed). Drafts and approvals remain staged.`
+          : "No-write preflight reported blocked or invalid fields (0 Shopify writes executed).");
+
+      const combinedPreflightMsg =
+        localBlockedKeys.length > 0
+          ? `${basePreflightMsg} (${localBlockedKeys.length} locally blocked field${
+              localBlockedKeys.length === 1 ? " was" : "s were"
+            } held back: ${localBlockedKeys.join(", ")}.)`
+          : basePreflightMsg;
+
+      setLastSaveReport({
+        submissionId: pendingSub.submissionId,
+        productId: submittedProductId,
+        variantTargetId: submittedVariantTargetId,
+        responseVariantTarget,
+        executionMode: BENCH_V2_EXECUTION_MODES.NO_WRITE_PREFLIGHT,
+        isNoWritePreflight: true,
+        writesExecuted: false,
+        isTestContextActive: submittedIsTestContextActive,
+        completedAt: completedIso,
+        overallOutcome: preflightPassedCleanly
+          ? "NO_WRITE_PREFLIGHT_PASSED"
+          : String(rawResponse.status || "") === "FENCE_REJECTED"
+            ? "FENCE_REJECTED_NO_WRITE"
+            : String(rawResponse.status || "") === "PRECONDITION_BLOCKED"
+              ? "PRECONDITION_BLOCKED_NO_WRITE"
+              : "PREFLIGHT_BLOCKED_NO_WRITE",
+        writerStatus: String(
+          rawResponse.status ||
+            (preflightPassedCleanly
+              ? "NO_WRITE_PREFLIGHT_PASSED"
+              : "PREFLIGHT_BLOCKED_NO_WRITE")
+        ),
+        message: combinedPreflightMsg,
+        submittedDestinations,
+        submittedValuesByDestination: submittedValuesByDest,
+        preflightValidatedDestinations,
+        verifiedDestinations: [],
+        blockedFields,
+        skippedKeys,
+        unsupportedKeys,
+        unchanged: unchangedList,
+        unresolvedChanges,
+        conflicts,
+        errors: errorsList,
+        unconfirmedDestinations: [],
+        readBackVerified: false,
+        fenceEvaluation: rawResponse.fenceEvaluation || null,
+        preconditionEvaluation: rawResponse.preconditionEvaluation || null,
+        outcomeReceipt: preflightOutcomeReceipt,
+        telemetryReceiptMeta: rawResponse.telemetryReceiptMeta || null,
+        cancellationBounds: describeRepairCancellationBounds("pre_submit")
+      });
+
+      setActiveSaveSubmission(null);
+      return;
+    }
+
+    // ── REAL WRITE EXECUTION RESPONSE HANDLING ──
+    const verifiedList = Array.isArray(rawResponse.verifiedDestinations)
+      ? rawResponse.verifiedDestinations
+      : [];
+    const readBackVerified = rawResponse.readBackVerified === true;
 
     const hasReturnedProductMetafields = Boolean(
       rawResponse.currentMetafields &&
@@ -327,18 +590,6 @@ export function useBenchV2SaveController({
         !unchangedList.includes(dest)
     );
 
-    for (const unsupportedDest of unsupportedKeys) {
-      if (
-        typeof unsupportedDest === "string" &&
-        unsupportedDest.trim() !== "" &&
-        !Object.prototype.hasOwnProperty.call(blockedFields, unsupportedDest) &&
-        !Object.prototype.hasOwnProperty.call(unresolvedChanges, unsupportedDest)
-      ) {
-        blockedFields[unsupportedDest] =
-          "Destination reported as unsupported by the writer endpoint.";
-      }
-    }
-
     for (const skippedDest of skippedKeys) {
       if (
         typeof skippedDest === "string" &&
@@ -357,9 +608,10 @@ export function useBenchV2SaveController({
     }
 
     if (
-      hasReturnedProductMetafields ||
-      hasReturnedVariantMetafields ||
-      (hasVerifiedNativeDestination && returnedNativeTargets)
+      confirmedVerifiedList.length > 0 &&
+      (hasReturnedProductMetafields ||
+        hasReturnedVariantMetafields ||
+        (hasVerifiedNativeDestination && returnedNativeTargets))
     ) {
       setBaselineByProduct((prev) => {
         const existingSnap = prev[submittedProductId];
@@ -525,6 +777,8 @@ export function useBenchV2SaveController({
             currentVariantMetafieldTypes: updatedVariantTypes,
             currentVariantMetafieldIds: updatedVariantIds,
             variantMetafieldsReadComplete: nextVariantReadComplete,
+            // Clear revision token until revalidator.revalidate() returns the fresh complete snapshot
+            baselineRevisionToken: null,
             loadedAt: new Date().toISOString()
           }
         };
@@ -554,6 +808,9 @@ export function useBenchV2SaveController({
       }
     }
 
+    // Clear drafts and exact-value approvals ONLY for destinations confirmed
+    // saved & readback-verified whose local draft still matches the submitted value.
+    // Blocked, partial, failed, and unconfirmed destinations stay staged for honest review.
     if (confirmedVerifiedSet.size > 0) {
       setProposedByProduct((prev) => {
         const prodMap = { ...(prev[submittedProductId] || {}) };
@@ -602,21 +859,36 @@ export function useBenchV2SaveController({
       unconfirmedDestinations.length > 0 ||
       unsupportedKeys.length > 0;
 
+    const rawStatusStr = String(
+      rawResponse.status || (rawResponse.success ? "OK" : "FAILED")
+    );
+
     const effectiveOverallOutcome =
       rawResponse.success === true &&
-      rawResponse.status === "REPAIRED" &&
+      rawStatusStr === "REPAIRED" &&
       readBackVerified &&
       !hasAnyBlockedOrUnresolved &&
       confirmedVerifiedList.length === submittedDestinations.length
         ? "ALL_SUBMITTED_DESTINATIONS_VERIFIED"
-        : confirmedVerifiedList.length > 0
-          ? "PARTIAL_OR_UNRESOLVED_WRITE_OUTCOME"
-          : "WRITE_FAILED_OR_BLOCKED";
+        : rawResponse.success === true &&
+            rawStatusStr === "NO_CHANGES_REQUIRED" &&
+            !hasAnyBlockedOrUnresolved &&
+            confirmedVerifiedList.length === 0
+          ? "NO_CHANGES_REQUIRED"
+          : confirmedVerifiedList.length > 0
+            ? "PARTIAL_OR_UNRESOLVED_WRITE_OUTCOME"
+            : rawStatusStr === "FENCE_REJECTED"
+              ? "FENCE_REJECTED_NO_WRITE"
+              : rawStatusStr === "PRECONDITION_BLOCKED"
+                ? "PRECONDITION_BLOCKED_NO_WRITE"
+                : unconfirmedDestinations.length > 0
+                  ? "UNCONFIRMED_WRITE_OUTCOME"
+                  : "WRITE_FAILED_OR_BLOCKED";
 
     const effectiveWriterStatus =
       hasAnyBlockedOrUnresolved && confirmedVerifiedList.length > 0
         ? "PARTIAL_SUCCESS"
-        : String(rawResponse.status || (rawResponse.success ? "OK" : "FAILED"));
+        : rawStatusStr;
 
     const serverBaseMsg =
       rawResponse.message ||
@@ -630,17 +902,54 @@ export function useBenchV2SaveController({
           } not sent: ${localBlockedKeys.join(", ")}.)`
         : serverBaseMsg;
 
+    const completedIso = new Date().toISOString();
+    const resolvedOutcomeReceipt =
+      isPlainRecordObject(rawResponse.outcomeReceipt) && localBlockedKeys.length === 0
+        ? rawResponse.outcomeReceipt
+        : buildRepairOutcomeReceiptSummary({
+            productId: submittedProductId,
+            variantTargetId: submittedVariantTargetId,
+            executionMode: BENCH_V2_EXECUTION_MODES.EXECUTE_WRITE,
+            isTestContextActive: submittedIsTestContextActive,
+            fenceEvaluation: rawResponse.fenceEvaluation || null,
+            preconditionEvaluation: rawResponse.preconditionEvaluation || null,
+            submittedDestinations,
+            submittedValuesByDestination: submittedValuesByDest,
+            verifiedDestinations: confirmedVerifiedList,
+            unchangedDestinations: unchangedList,
+            blockedFields,
+            skippedKeys,
+            unsupportedKeys,
+            unresolvedChanges,
+            conflicts,
+            unconfirmedDestinations,
+            readBackVerified: Boolean(readBackVerified && localBlockedKeys.length === 0),
+            completedAt: completedIso
+          });
+
+    const cancellationStage =
+      confirmedVerifiedList.length > 0
+        ? "post_save_completed"
+        : unconfirmedDestinations.length > 0
+          ? "request_in_flight"
+          : "pre_submit";
+
     setLastSaveReport({
       submissionId: pendingSub.submissionId,
       productId: submittedProductId,
       variantTargetId: submittedVariantTargetId,
       responseVariantTarget,
-      completedAt: new Date().toISOString(),
+      executionMode: BENCH_V2_EXECUTION_MODES.EXECUTE_WRITE,
+      isNoWritePreflight: false,
+      writesExecuted: confirmedVerifiedList.length > 0 || unconfirmedDestinations.length > 0,
+      isTestContextActive: submittedIsTestContextActive,
+      completedAt: completedIso,
       overallOutcome: effectiveOverallOutcome,
       writerStatus: effectiveWriterStatus,
       message: combinedMessage,
       submittedDestinations,
       submittedValuesByDestination: submittedValuesByDest,
+      preflightValidatedDestinations: [],
       verifiedDestinations: confirmedVerifiedList,
       blockedFields,
       skippedKeys,
@@ -650,11 +959,23 @@ export function useBenchV2SaveController({
       conflicts,
       errors: errorsList,
       unconfirmedDestinations,
-      readBackVerified: Boolean(readBackVerified && localBlockedKeys.length === 0)
+      readBackVerified: Boolean(readBackVerified && localBlockedKeys.length === 0),
+      fenceEvaluation: rawResponse.fenceEvaluation || null,
+      preconditionEvaluation: rawResponse.preconditionEvaluation || null,
+      outcomeReceipt: resolvedOutcomeReceipt,
+      telemetryReceiptMeta: rawResponse.telemetryReceiptMeta || null,
+      cancellationBounds: describeRepairCancellationBounds(cancellationStage)
     });
 
     setActiveSaveSubmission(null);
-    revalidator.revalidate();
+    // Avoid redundant store reload when server rejected cleanly before any write
+    if (
+      rawStatusStr !== "FENCE_REJECTED" &&
+      rawStatusStr !== "PRECONDITION_BLOCKED" &&
+      rawStatusStr !== "REPAIR_BLOCKED"
+    ) {
+      revalidator.revalidate();
+    }
   }, [
     writerFetcher.state,
     writerFetcher.data,
@@ -666,18 +987,27 @@ export function useBenchV2SaveController({
     openDrawersForDestinations
   ]);
 
-  const handleExplicitSaveApprovedChanges = () => {
+  const submitApprovedChangesInternal = (options = {}) => {
     setClientPrevalidationBanner(null);
+
+    const safeOptions = isPlainRecordObject(options) ? options : {};
+    const rawRequestedExecutionMode =
+      safeOptions.executionMode !== undefined ? safeOptions.executionMode : null;
+    const effectiveRawTestContext =
+      safeOptions.testExecutionContext !== undefined
+        ? safeOptions.testExecutionContext
+        : activeTestExecutionContextRef.current;
 
     const currentBaseline = currentBaselineRef.current;
     const isAiScanBusy = Boolean(isAiScanBusyRef.current);
     const isRefChoicesBusy = Boolean(isRefChoicesBusyRef.current);
 
     if (isWriterBusy || isAiScanBusy || isRefChoicesBusy || isJsonImportBusy) {
+      const inFlightCancelBounds = describeRepairCancellationBounds("request_in_flight");
       setClientPrevalidationBanner({
         tone: "warning",
         title: isWriterBusy
-          ? "Save already in progress"
+          ? "Save or preflight request already in progress"
           : isAiScanBusy
             ? "AI Scan in progress"
             : isJsonImportBusy
@@ -685,7 +1015,7 @@ export function useBenchV2SaveController({
               : "Reference choices load in progress",
         reasons: [
           isWriterBusy
-            ? "Wait for the current save request to finish before clicking Save again."
+            ? `Wait for the current request to finish before submitting again. ${inFlightCancelBounds.summary}`
             : isAiScanBusy
               ? "Wait for the current AI Scan to finish before saving."
               : isJsonImportBusy
@@ -696,10 +1026,102 @@ export function useBenchV2SaveController({
       return;
     }
 
+    // Parse explicit `testExecutionContext` & `executionMode` fail-closed.
+    // NEVER infer Clone Test Mode from product title, and NEVER drop or downgrade
+    // a malformed active test context into normal unfenced mode.
+    const parsedContext = parseTestExecutionContext(
+      effectiveRawTestContext,
+      rawRequestedExecutionMode
+    );
+
+    if (!parsedContext.contextValid) {
+      const errReason =
+        parsedContext.errorMessage ||
+        "Invalid testExecutionContext or executionMode configuration.";
+      const invalidCtxId = `bench_v2_ctx_rejected_${Date.now()}_${Math.random()
+        .toString(36)
+        .slice(2, 8)}`;
+
+      setClientPrevalidationBanner({
+        tone: "error",
+        title: parsedContext.isTestContextActive
+          ? "Clone Test Fence blocked submission (nothing was sent)"
+          : "Invalid execution mode (nothing was sent)",
+        reasons: [
+          errReason,
+          describeRepairCancellationBounds("pre_submit").summary
+        ]
+      });
+
+      const rejectedFenceObj = Object.freeze({
+        isTestContextActive: parsedContext.isTestContextActive,
+        executionMode: parsedContext.executionMode,
+        isNoWritePreflight: false,
+        allowed: false,
+        status: parsedContext.isTestContextActive
+          ? "FENCE_REJECTED"
+          : "INVALID_EXECUTION_MODE",
+        code: parsedContext.errorCode,
+        reason: errReason,
+        violations: Object.freeze([
+          Object.freeze({ code: parsedContext.errorCode, message: errReason })
+        ])
+      });
+
+      setLastSaveReport({
+        submissionId: invalidCtxId,
+        productId: activeProductId,
+        variantTargetId: null,
+        responseVariantTarget: null,
+        executionMode: parsedContext.executionMode,
+        isNoWritePreflight: false,
+        writesExecuted: false,
+        isTestContextActive: parsedContext.isTestContextActive,
+        completedAt: new Date().toISOString(),
+        overallOutcome: parsedContext.isTestContextActive
+          ? "FENCE_REJECTED_NO_WRITE"
+          : "WRITE_FAILED_OR_BLOCKED",
+        writerStatus: rejectedFenceObj.status,
+        message: `${errReason} Zero changes were sent to Shopify.`,
+        submittedDestinations: [],
+        submittedValuesByDestination: {},
+        preflightValidatedDestinations: [],
+        verifiedDestinations: [],
+        blockedFields: {},
+        skippedKeys: [],
+        unsupportedKeys: [],
+        unchanged: [],
+        unresolvedChanges: {},
+        conflicts: {},
+        errors: [{ code: parsedContext.errorCode, message: errReason }],
+        unconfirmedDestinations: [],
+        readBackVerified: true,
+        fenceEvaluation: rejectedFenceObj,
+        preconditionEvaluation: null,
+        outcomeReceipt: buildRepairOutcomeReceiptSummary({
+          productId: activeProductId,
+          executionMode: parsedContext.executionMode,
+          isTestContextActive: parsedContext.isTestContextActive,
+          fenceEvaluation: rejectedFenceObj,
+          readBackVerified: true
+        }),
+        telemetryReceiptMeta: null,
+        cancellationBounds: describeRepairCancellationBounds("pre_submit")
+      });
+      return;
+    }
+
+    const effectiveExecutionMode = parsedContext.executionMode;
+    const isNoWritePreflight =
+      effectiveExecutionMode === BENCH_V2_EXECUTION_MODES.NO_WRITE_PREFLIGHT;
+    const isTestContextActive = parsedContext.isTestContextActive;
+
     if (!currentBaseline || currentBaseline.productId !== activeProductId) {
       setClientPrevalidationBanner({
         tone: "error",
-        title: "Cannot save: Product data not loaded",
+        title: isNoWritePreflight
+          ? "Cannot run preflight: Product data not loaded"
+          : "Cannot save: Product data not loaded",
         reasons: [`Live product baseline is not loaded for ${activeProductTitle}.`]
       });
       return;
@@ -709,9 +1131,11 @@ export function useBenchV2SaveController({
     if (approvalEntries.length === 0) {
       setClientPrevalidationBanner({
         tone: "warning",
-        title: "Nothing approved to save",
+        title: isNoWritePreflight
+          ? "Nothing approved for no-write preflight"
+          : "Nothing approved to save",
         reasons: [
-          "No fields are approved for this product. Edit or review a connected field (where ready on this product) and check Approve before clicking Save."
+          "No fields are approved for this product. Edit or review a connected field (where ready on this product) and check Approve first."
         ]
       });
       return;
@@ -722,6 +1146,7 @@ export function useBenchV2SaveController({
     const safePlanToSubmit = {};
     const safeNativeChangesToSubmit = {};
     const safeExplicitReferenceReplacementsToSubmit = {};
+    const verifiedApprovalsForPreconditions = {};
     let requiredVariantTargetId = null;
 
     const recordLocalPreflightBlock = (destKey, reasonText) => {
@@ -878,6 +1303,54 @@ export function useBenchV2SaveController({
       }
 
       if (
+        typeof approvalRec?.baselineSignature !== "string" ||
+        approvalRec.baselineSignature.trim() === "" ||
+        approvalRec.baselineSignature !== validation.baselineObservation?.signature ||
+        approvalRec.approvedValue !== validation.normalizedValue ||
+        approvalRec.verifiedType !== validation.verifiedActualType
+      ) {
+        recordLocalPreflightBlock(
+          destKey,
+          "Approval precondition signature or verified type no longer matches current baseline observation. Please re-approve before saving."
+        );
+        continue;
+      }
+
+      if (isTestContextActive) {
+        const perFieldFenceCheck = evaluateBoundedCloneTestFence({
+          rawTestExecutionContext: effectiveRawTestContext,
+          rawExecutionMode: effectiveExecutionMode,
+          intent: "executeRepairPlan",
+          isBenchV2OptIn: true,
+          rawPieceId: activeProductId,
+          resolvedProductGid: activeProductId,
+          productLookupComplete: true,
+          resolvedServerProductId: currentBaseline.productId,
+          liveProductStatus:
+            currentBaseline.statusReadComplete === true
+              ? currentBaseline.productStatus
+              : currentBaseline.nativeTargets?.status || null,
+          repairPlan: { [destKey]: validation.normalizedValue },
+          nativeChanges:
+            destKey === "native_title" ? { title: validation.normalizedValue } : {},
+          legacyKeysToRemove: [],
+          rawApprovalPreconditions: { [destKey]: approvalRec },
+          requireLiveServerProductRead: Boolean(
+            currentBaseline.statusReadComplete === true ||
+              typeof currentBaseline.nativeTargets?.status === "string"
+          )
+        });
+
+        if (!perFieldFenceCheck.allowed) {
+          recordLocalPreflightBlock(
+            destKey,
+            perFieldFenceCheck.reason || "Blocked by Clone Test Fence."
+          );
+          continue;
+        }
+      }
+
+      if (
         contract.namespace === "shopify" &&
         validation.allowExplicitReferenceListReplacement === true &&
         Array.isArray(validation.removedStoredReferenceGids) &&
@@ -966,6 +1439,7 @@ export function useBenchV2SaveController({
       }
 
       safePlanToSubmit[destKey] = validation.normalizedValue;
+      verifiedApprovalsForPreconditions[destKey] = approvalRec;
     }
 
     const submittedDestinations = Object.keys(safePlanToSubmit);
@@ -981,10 +1455,26 @@ export function useBenchV2SaveController({
 
         setClientPrevalidationBanner({
           tone: "error",
-          title: `Save stopped (${prevalidationErrors.length} issue${
-            prevalidationErrors.length === 1 ? "" : "s"
-          } found — nothing was sent)`,
-          reasons: prevalidationErrors
+          title: `${isNoWritePreflight ? "Preflight" : "Save"} stopped (${
+            prevalidationErrors.length
+          } issue${prevalidationErrors.length === 1 ? "" : "s"} found — nothing was sent)`,
+          reasons: [
+            ...prevalidationErrors,
+            describeRepairCancellationBounds("pre_submit").summary
+          ]
+        });
+
+        const completedIso = new Date().toISOString();
+        const localBlockedOutcomeReceipt = buildRepairOutcomeReceiptSummary({
+          productId: activeProductId,
+          variantTargetId: null,
+          executionMode: effectiveExecutionMode,
+          isTestContextActive,
+          submittedDestinations: [],
+          submittedValuesByDestination: {},
+          blockedFields: { ...localBlockedFields },
+          readBackVerified: true,
+          completedAt: completedIso
         });
 
         setLastSaveReport({
@@ -992,14 +1482,21 @@ export function useBenchV2SaveController({
           productId: activeProductId,
           variantTargetId: null,
           responseVariantTarget: null,
-          completedAt: new Date().toISOString(),
-          overallOutcome: "WRITE_FAILED_OR_BLOCKED",
+          executionMode: effectiveExecutionMode,
+          isNoWritePreflight,
+          writesExecuted: false,
+          isTestContextActive,
+          completedAt: completedIso,
+          overallOutcome: isNoWritePreflight
+            ? "PREFLIGHT_BLOCKED_NO_WRITE"
+            : "WRITE_FAILED_OR_BLOCKED",
           writerStatus: "REPAIR_BLOCKED",
           message: `No changes were sent to Shopify because ${localBlockedDestKeys.length} approved field${
             localBlockedDestKeys.length === 1 ? " was" : "s were"
           } blocked during preflight checks (${localBlockedDestKeys.join(", ")}).`,
           submittedDestinations: [],
           submittedValuesByDestination: {},
+          preflightValidatedDestinations: [],
           verifiedDestinations: [],
           blockedFields: { ...localBlockedFields },
           skippedKeys: [],
@@ -1012,7 +1509,12 @@ export function useBenchV2SaveController({
             message: localBlockedFields[dest]
           })),
           unconfirmedDestinations: [],
-          readBackVerified: true
+          readBackVerified: true,
+          fenceEvaluation: null,
+          preconditionEvaluation: null,
+          outcomeReceipt: localBlockedOutcomeReceipt,
+          telemetryReceiptMeta: null,
+          cancellationBounds: describeRepairCancellationBounds("pre_submit")
         });
         return;
       }
@@ -1025,11 +1527,131 @@ export function useBenchV2SaveController({
       return;
     }
 
+    const approvalPreconditionsPayload = buildApprovalPreconditionsPayload({
+      productId: activeProductId,
+      submittedValuesByDestination: safePlanToSubmit,
+      approvalsMapForProduct: verifiedApprovalsForPreconditions
+    });
+
+    const missingPreconditionKeys = submittedDestinations.filter(
+      (dKey) => !isPlainRecordObject(approvalPreconditionsPayload[dKey])
+    );
+    if (missingPreconditionKeys.length > 0) {
+      setClientPrevalidationBanner({
+        tone: "error",
+        title: "Save stopped — missing exact approval preconditions (nothing was sent)",
+        reasons: missingPreconditionKeys.map(
+          (dKey) =>
+            `[${dKey}] Approval precondition record could not be assembled; please uncheck and re-check Approve.`
+        )
+      });
+      return;
+    }
+
+    // Final whole-bundle Clone Test Fence check when Clone Test Mode is active
+    if (isTestContextActive) {
+      const bundleFenceEval = evaluateBoundedCloneTestFence({
+        rawTestExecutionContext: effectiveRawTestContext,
+        rawExecutionMode: effectiveExecutionMode,
+        intent: "executeRepairPlan",
+        isBenchV2OptIn: true,
+        rawPieceId: activeProductId,
+        resolvedProductGid: activeProductId,
+        productLookupComplete: true,
+        resolvedServerProductId: currentBaseline.productId,
+        liveProductStatus:
+          currentBaseline.statusReadComplete === true
+            ? currentBaseline.productStatus
+            : currentBaseline.nativeTargets?.status || null,
+        repairPlan: safePlanToSubmit,
+        nativeChanges: safeNativeChangesToSubmit,
+        legacyKeysToRemove: [],
+        rawApprovalPreconditions: approvalPreconditionsPayload,
+        requireLiveServerProductRead: Boolean(
+          currentBaseline.statusReadComplete === true ||
+            typeof currentBaseline.nativeTargets?.status === "string"
+        )
+      });
+
+      if (!bundleFenceEval.allowed) {
+        const fenceBlockMap = { ...localBlockedFields };
+        for (const destKey of submittedDestinations) {
+          fenceBlockMap[destKey] =
+            bundleFenceEval.reason || "Blocked by Clone Test Fence.";
+        }
+        const fenceStopId = `bench_v2_fence_blocked_${Date.now()}_${Math.random()
+          .toString(36)
+          .slice(2, 8)}`;
+
+        openDrawersForDestinations(Object.keys(fenceBlockMap));
+
+        setClientPrevalidationBanner({
+          tone: "error",
+          title: "Clone Test Fence blocked submission (nothing was sent)",
+          reasons: [
+            ...bundleFenceEval.violations.map((v) => v.message),
+            describeRepairCancellationBounds("pre_submit").summary
+          ]
+        });
+
+        const completedIso = new Date().toISOString();
+        setLastSaveReport({
+          submissionId: fenceStopId,
+          productId: activeProductId,
+          variantTargetId: requiredVariantTargetId,
+          responseVariantTarget: null,
+          executionMode: effectiveExecutionMode,
+          isNoWritePreflight,
+          writesExecuted: false,
+          isTestContextActive: true,
+          completedAt: completedIso,
+          overallOutcome: "FENCE_REJECTED_NO_WRITE",
+          writerStatus: "FENCE_REJECTED",
+          message: `${bundleFenceEval.reason} Zero changes were sent to Shopify.`,
+          submittedDestinations: [],
+          submittedValuesByDestination: {},
+          preflightValidatedDestinations: [],
+          verifiedDestinations: [],
+          blockedFields: fenceBlockMap,
+          skippedKeys: [],
+          unsupportedKeys: [],
+          unchanged: [],
+          unresolvedChanges: {},
+          conflicts: {},
+          errors: bundleFenceEval.violations.map((v) => ({
+            code: v.code,
+            message: v.message
+          })),
+          unconfirmedDestinations: [],
+          readBackVerified: true,
+          fenceEvaluation: bundleFenceEval,
+          preconditionEvaluation: null,
+          outcomeReceipt: buildRepairOutcomeReceiptSummary({
+            productId: activeProductId,
+            variantTargetId: requiredVariantTargetId,
+            executionMode: effectiveExecutionMode,
+            isTestContextActive: true,
+            fenceEvaluation: bundleFenceEval,
+            submittedDestinations,
+            submittedValuesByDestination: safePlanToSubmit,
+            blockedFields: fenceBlockMap,
+            readBackVerified: true,
+            completedAt: completedIso
+          }),
+          telemetryReceiptMeta: null,
+          cancellationBounds: describeRepairCancellationBounds("pre_submit")
+        });
+        return;
+      }
+    }
+
     if (localBlockedDestKeys.length > 0) {
       openDrawersForDestinations(localBlockedDestKeys);
       setClientPrevalidationBanner({
         tone: "warning",
-        title: `Saving ${submittedDestinations.length} valid approved field${
+        title: `${isNoWritePreflight ? "Validating" : "Saving"} ${
+          submittedDestinations.length
+        } valid approved field${
           submittedDestinations.length === 1 ? "" : "s"
         }; ${localBlockedDestKeys.length} blocked field${
           localBlockedDestKeys.length === 1 ? "" : "s were"
@@ -1038,16 +1660,27 @@ export function useBenchV2SaveController({
       });
     }
 
-    const submissionId = `bench_v2_save_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const submissionPrefix = isNoWritePreflight ? "bench_v2_preflight" : "bench_v2_save";
+    const submissionId = `${submissionPrefix}_${Date.now()}_${Math.random()
+      .toString(36)
+      .slice(2, 8)}`;
+
     const submissionMeta = {
       submissionId,
       productId: activeProductId,
       variantTargetId: requiredVariantTargetId,
+      executionMode: effectiveExecutionMode,
+      isNoWritePreflight,
+      isTestContextActive,
       submittedDestinations,
       submittedValuesByDestination: { ...safePlanToSubmit },
       submittedNativeChanges: { ...safeNativeChangesToSubmit },
       submittedExplicitReferenceReplacements: { ...safeExplicitReferenceReplacementsToSubmit },
+      submittedApprovalPreconditions: approvalPreconditionsPayload,
       localBlockedFields: { ...localBlockedFields },
+      cancellationBounds: describeRepairCancellationBounds(
+        isNoWritePreflight ? "pre_submit" : "request_in_flight"
+      ),
       startedAt: new Date().toISOString()
     };
 
@@ -1055,13 +1688,32 @@ export function useBenchV2SaveController({
 
     const formData = new FormData();
     formData.append("intent", "executeRepairPlan");
-    formData.append("benchV2OptIn", "true");
+    formData.append(BENCH_V2_WRITER_OPT_IN_FIELD, BENCH_V2_WRITER_OPT_IN_VALUE);
+    formData.append("submissionId", submissionId);
     formData.append("pieceId", activeProductId);
     if (requiredVariantTargetId) {
       formData.append("variantTargetId", requiredVariantTargetId);
     }
     formData.append("repairPlan", JSON.stringify(safePlanToSubmit));
     formData.append("nativeChanges", JSON.stringify(safeNativeChangesToSubmit));
+    formData.append(
+      BENCH_V2_APPROVAL_PRECONDITIONS_FIELD,
+      JSON.stringify(approvalPreconditionsPayload)
+    );
+    if (isNoWritePreflight) {
+      formData.append(
+        BENCH_V2_EXECUTION_MODE_FIELD,
+        BENCH_V2_EXECUTION_MODES.NO_WRITE_PREFLIGHT
+      );
+    }
+    if (isTestContextActive) {
+      const serializedTestCtx = serializeTestExecutionContextForTransport(
+        effectiveRawTestContext
+      );
+      if (serializedTestCtx !== null) {
+        formData.append(BENCH_V2_TEST_CONTEXT_FIELD, serializedTestCtx);
+      }
+    }
     if (Object.keys(safeExplicitReferenceReplacementsToSubmit).length > 0) {
       formData.append(
         "explicitReferenceReplacements",
@@ -1076,10 +1728,46 @@ export function useBenchV2SaveController({
     });
   };
 
+  const handleExplicitSaveApprovedChanges = (overrideOptions = undefined) => {
+    const cleanOverrides =
+      overrideOptions &&
+      typeof overrideOptions === "object" &&
+      !Array.isArray(overrideOptions) &&
+      typeof overrideOptions.preventDefault !== "function"
+        ? overrideOptions
+        : {};
+    submitApprovedChangesInternal({
+      ...cleanOverrides,
+      executionMode:
+        cleanOverrides.executionMode !== undefined
+          ? cleanOverrides.executionMode
+          : BENCH_V2_EXECUTION_MODES.EXECUTE_WRITE
+    });
+  };
+
+  const handleExplicitNoWritePreflightApprovedChanges = (
+    overrideOptions = undefined
+  ) => {
+    const cleanOverrides =
+      overrideOptions &&
+      typeof overrideOptions === "object" &&
+      !Array.isArray(overrideOptions) &&
+      typeof overrideOptions.preventDefault !== "function"
+        ? overrideOptions
+        : {};
+    submitApprovedChangesInternal({
+      ...cleanOverrides,
+      executionMode: BENCH_V2_EXECUTION_MODES.NO_WRITE_PREFLIGHT
+    });
+  };
+
   return {
     isWriterBusy,
+    activeSaveSubmission,
     lastSaveReport,
     setLastSaveReport,
-    handleExplicitSaveApprovedChanges
+    handleExplicitSaveApprovedChanges,
+    handleExplicitNoWritePreflightApprovedChanges,
+    inspectSaveCancellationBounds
   };
 }
