@@ -1227,7 +1227,7 @@ export function useMetaInjectorExecution({
       }
 
       if (pendingOperation) {
-        const productIntents = ["loadProductData", "executeRepairPlan", "batchAuditItem", "saveMetafields", "titleParse", "tab3FullRescan", "generateDescription"];
+        const productIntents = ["loadProductData", "executeRepairPlan", "titleParse", "tab3FullRescan", "generateDescription"];
         if (productIntents.includes(intent)) {
           if (!targetId || targetId !== pendingOperation.id) {
             if (pendingOperation.intent === "loadProductData" && pendingOperation.id) {
@@ -1461,53 +1461,51 @@ export function useMetaInjectorExecution({
         }
       }
 
-      if ((intent === "executeRepairPlan" || intent === "batchAuditItem" || intent === "saveMetafields") && targetId && (!pendingOperation || pendingOperation.intent === intent)) {
+      if (intent === "executeRepairPlan" && targetId && (!pendingOperation || pendingOperation.intent === intent)) {
         const submittedSnapForOp =
           validObj(pendingOperation?.submittedSnapshot || activeOperationCycleRef.current?.submittedSnapshot);
 
         // Verify that any decoupled native destinations actually submitted in this request (e.g. native_seo_title, native_description)
         // were processed by the backend rather than silently ignored or falsely treated as "NO_CHANGES_REQUIRED".
-        if (intent === "executeRepairPlan") {
-          const decoupledNativeKeysToVerify = [
-            "native_description",
-            "native_seo_title",
-            "native_seo_description",
-            "native_title",
-            "native_shipping_weight"
-          ];
-          decoupledNativeKeysToVerify.forEach((nKey) => {
-            if (!Object.prototype.hasOwnProperty.call(submittedSnapForOp, nKey)) return;
-            const submittedVal = submittedSnapForOp[nKey];
-            const wasAttempted = attemptedDestinations.includes(nKey);
-            const wasVerified = verifiedDestinations.includes(nKey);
-            const wasUnchanged = unchangedDestinations.includes(nKey);
-            const wasBlocked = Object.prototype.hasOwnProperty.call(blockedFields, nKey);
-            const wasUnresolved = Object.prototype.hasOwnProperty.call(unresolvedChanges, nKey);
-            const wasConflict = Object.prototype.hasOwnProperty.call(conflicts, nKey);
+        const decoupledNativeKeysToVerify = [
+          "native_description",
+          "native_seo_title",
+          "native_seo_description",
+          "native_title",
+          "native_shipping_weight"
+        ];
+        decoupledNativeKeysToVerify.forEach((nKey) => {
+          if (!Object.prototype.hasOwnProperty.call(submittedSnapForOp, nKey)) return;
+          const submittedVal = submittedSnapForOp[nKey];
+          const wasAttempted = attemptedDestinations.includes(nKey);
+          const wasVerified = verifiedDestinations.includes(nKey);
+          const wasUnchanged = unchangedDestinations.includes(nKey);
+          const wasBlocked = Object.prototype.hasOwnProperty.call(blockedFields, nKey);
+          const wasUnresolved = Object.prototype.hasOwnProperty.call(unresolvedChanges, nKey);
+          const wasConflict = Object.prototype.hasOwnProperty.call(conflicts, nKey);
 
-            if (!wasAttempted && !wasVerified && !wasUnchanged && !wasBlocked && !wasUnresolved && !wasConflict) {
-              const unrecMsg = `Submitted native destination '${nKey}' was not processed or verified by backend executeRepairPlan handler.`;
-              unresolvedChanges[nKey] = {
-                reason: unrecMsg,
-                expected: submittedVal,
-                actual: "Unprocessed by backend"
-              };
-              conflicts[nKey] = {
-                expected: submittedVal,
-                actual: "Unprocessed by backend"
-              };
-              const unrecEntry = normalizeReturnedErrorEntry({
-                destination: nKey,
-                code: "UNPROCESSED_NATIVE_DESTINATION",
-                message: unrecMsg
-              });
-              if (unrecEntry && !formattedErrorStrings.includes(unrecEntry.formatted)) {
-                normalizedErrorObjects.push(unrecEntry);
-                formattedErrorStrings.push(unrecEntry.formatted);
-              }
+          if (!wasAttempted && !wasVerified && !wasUnchanged && !wasBlocked && !wasUnresolved && !wasConflict) {
+            const unrecMsg = `Submitted native destination '${nKey}' was not processed or verified by backend executeRepairPlan handler.`;
+            unresolvedChanges[nKey] = {
+              reason: unrecMsg,
+              expected: submittedVal,
+              actual: "Unprocessed by backend"
+            };
+            conflicts[nKey] = {
+              expected: submittedVal,
+              actual: "Unprocessed by backend"
+            };
+            const unrecEntry = normalizeReturnedErrorEntry({
+              destination: nKey,
+              code: "UNPROCESSED_NATIVE_DESTINATION",
+              message: unrecMsg
+            });
+            if (unrecEntry && !formattedErrorStrings.includes(unrecEntry.formatted)) {
+              normalizedErrorObjects.push(unrecEntry);
+              formattedErrorStrings.push(unrecEntry.formatted);
             }
-          });
-        }
+          }
+        });
 
         const specificErrorSummary = formattedErrorStrings.join(" | ");
         const safeGenericMessage = sanitizeDiagString(typeof message === "string" ? message : "");
@@ -1524,19 +1522,16 @@ export function useMetaInjectorExecution({
         const effectiveFieldsUpdated = Math.max(rawNumericUpdated, verifiedChangedDestinationsCount);
 
         const hasExplicitConfirmationEvidence =
-          intent === "executeRepairPlan" &&
-          (typeof readBackVerified === "boolean" ||
-            verifiedDestinations.length > 0 ||
-            attemptedDestinations.length > 0 ||
-            status === "NO_CHANGES_REQUIRED" ||
-            status === "REPAIRED" ||
-            status === "PARTIAL_SUCCESS" ||
-            status === "REPAIR_BLOCKED" ||
-            status === "REPAIR_FAILED");
+          typeof readBackVerified === "boolean" ||
+          verifiedDestinations.length > 0 ||
+          attemptedDestinations.length > 0 ||
+          status === "NO_CHANGES_REQUIRED" ||
+          status === "REPAIRED" ||
+          status === "PARTIAL_SUCCESS" ||
+          status === "REPAIR_BLOCKED" ||
+          status === "REPAIR_FAILED";
 
-        const isUnverifiedNoOpResponse =
-          intent === "saveMetafields" ||
-          (intent === "executeRepairPlan" && !hasExplicitConfirmationEvidence);
+        const isUnverifiedNoOpResponse = !hasExplicitConfirmationEvidence;
 
         const hasUnresolvedOrConflicts =
           Object.keys(unresolvedChanges).length > 0 ||
@@ -1550,161 +1545,159 @@ export function useMetaInjectorExecution({
           !hasUnresolvedOrConflicts &&
           !isUnverifiedNoOpResponse;
 
-        if (intent === "executeRepairPlan" || intent === "saveMetafields") {
-          const ts = new Date().toISOString();
-          const isFailedOrPartial =
-            !success ||
-            isUnverifiedNoOpResponse ||
-            hasUnresolvedOrConflicts ||
-            hasBlockedOrUnsupported ||
-            status === "REPAIR_FAILED" ||
-            status === "REPAIR_BLOCKED" ||
-            status === "PARTIAL_SUCCESS" ||
-            finalStatus === "PARTIAL_SUCCESS" ||
-            effectiveReadBackVerified === false;
+        const ts = new Date().toISOString();
+        const isFailedOrPartial =
+          !success ||
+          isUnverifiedNoOpResponse ||
+          hasUnresolvedOrConflicts ||
+          hasBlockedOrUnsupported ||
+          status === "REPAIR_FAILED" ||
+          status === "REPAIR_BLOCKED" ||
+          status === "PARTIAL_SUCCESS" ||
+          finalStatus === "PARTIAL_SUCCESS" ||
+          effectiveReadBackVerified === false;
 
-          const effectiveHistoryStatus = isUnverifiedNoOpResponse
-            ? "UNVERIFIED_RESPONSE"
-            : hasUnresolvedOrConflicts || (hasBlockedOrUnsupported && effectiveFieldsUpdated > 0)
-              ? "PARTIAL_SUCCESS"
-              : (status === "NO_CHANGES_REQUIRED" && effectiveFieldsUpdated > 0
-                  ? "REPAIRED"
-                  : status);
+        const effectiveHistoryStatus = isUnverifiedNoOpResponse
+          ? "UNVERIFIED_RESPONSE"
+          : hasUnresolvedOrConflicts || (hasBlockedOrUnsupported && effectiveFieldsUpdated > 0)
+            ? "PARTIAL_SUCCESS"
+            : (status === "NO_CHANGES_REQUIRED" && effectiveFieldsUpdated > 0
+                ? "REPAIRED"
+                : status);
 
-          const effectiveHistorySuccess =
-            Boolean(success) &&
-            !isUnverifiedNoOpResponse &&
-            !hasUnresolvedOrConflicts &&
-            effectiveHistoryStatus !== "REPAIR_FAILED" &&
-            effectiveHistoryStatus !== "REPAIR_BLOCKED";
+        const effectiveHistorySuccess =
+          Boolean(success) &&
+          !isUnverifiedNoOpResponse &&
+          !hasUnresolvedOrConflicts &&
+          effectiveHistoryStatus !== "REPAIR_FAILED" &&
+          effectiveHistoryStatus !== "REPAIR_BLOCKED";
 
-          setRepairHistory(prev => {
-            const priorHistory = prev[targetId] || {};
+        setRepairHistory(prev => {
+          const priorHistory = prev[targetId] || {};
+          const unverifiedMsg = isUnverifiedNoOpResponse
+            ? `Missing persistence confirmation: Backend returned generic response for '${intent}' without verified destinations or read-back evidence.`
+            : null;
+          const preservedErrors = normalizedErrorObjects.length > 0
+            ? normalizedErrorObjects
+            : (unverifiedMsg
+                ? [{ message: unverifiedMsg, field: null, code: "UNVERIFIED_PERSISTENCE", destination: null, formatted: unverifiedMsg }]
+                : (isFailedOrPartial ? validArray(priorHistory.errors) : []));
+          const preservedErrorStrings = formattedErrorStrings.length > 0
+            ? formattedErrorStrings
+            : (unverifiedMsg
+                ? [unverifiedMsg]
+                : (isFailedOrPartial ? validArray(priorHistory.errorMessages) : []));
+          const effectiveMessage = unverifiedMsg
+            || (specificErrorSummary
+              ? (safeGenericMessage && safeGenericMessage !== specificErrorSummary
+                  ? `${specificErrorSummary} (${safeGenericMessage})`
+                  : specificErrorSummary)
+              : (safeGenericMessage || priorHistory.message || null));
+
+          return {
+            ...prev,
+            [targetId]: {
+              status: effectiveHistoryStatus,
+              success: effectiveHistorySuccess,
+              message: effectiveMessage,
+              rawMessage: safeGenericMessage || null,
+              errors: preservedErrors,
+              errorMessages: preservedErrorStrings,
+              fieldsUpdated: (!effectiveHistorySuccess && effectiveFieldsUpdated === 0) ? 0 : effectiveFieldsUpdated,
+              legacyKeysRemoved: (!effectiveHistorySuccess || isUnverifiedNoOpResponse) ? (legacyKeysRemoved !== undefined ? legacyKeysRemoved : 0) : legacyKeysRemoved,
+              unsupportedKeys,
+              attemptedDestinations,
+              verifiedDestinations,
+              unresolvedChanges,
+              blockedFields,
+              conflicts,
+              readBackVerified: effectiveHistorySuccess ? effectiveReadBackVerified : false,
+              proposedChanges,
+              completedAt: ts,
+              variantTarget: variantTarget || null
+            }
+          };
+        });
+
+        if (data.currentMetafields || returnedNativeTargets || !success || isFailedOrPartial || normalizedErrorObjects.length > 0) {
+          setManifestData(prev => {
+            const existing = prev[targetId];
+            if (!existing) return prev;
+
+            const existingDiag = existing.diagnostics || {};
+            const updatedNativeTargets = returnedNativeTargets
+              ? mergeReadBackNativeTargets(existing.nativeTargets, returnedNativeTargets)
+              : existing.nativeTargets;
+
+            const updatedCanonicalFields = { ...(existing.canonicalFields || {}) };
+            if (returnedNativeTargets) {
+              const unverifiedNative = validArray(returnedNativeTargets.unverifiedFields);
+              if (unverifiedNative.includes("productTitle") || typeof returnedNativeTargets.productTitle !== "string") {
+                delete updatedCanonicalFields.shopify_title;
+              } else {
+                updatedCanonicalFields.shopify_title = returnedNativeTargets.productTitle;
+              }
+            }
+
             const unverifiedMsg = isUnverifiedNoOpResponse
-              ? `Missing persistence confirmation: Backend returned generic response for '${intent}' without verified destinations or read-back evidence.`
+              ? `Missing persistence confirmation for '${intent}': No verified destinations or read-back evidence returned.`
               : null;
-            const preservedErrors = normalizedErrorObjects.length > 0
+            const preservedDiagErrors = normalizedErrorObjects.length > 0
               ? normalizedErrorObjects
               : (unverifiedMsg
                   ? [{ message: unverifiedMsg, field: null, code: "UNVERIFIED_PERSISTENCE", destination: null, formatted: unverifiedMsg }]
-                  : (isFailedOrPartial ? validArray(priorHistory.errors) : []));
-            const preservedErrorStrings = formattedErrorStrings.length > 0
-              ? formattedErrorStrings
-              : (unverifiedMsg
-                  ? [unverifiedMsg]
-                  : (isFailedOrPartial ? validArray(priorHistory.errorMessages) : []));
-            const effectiveMessage = unverifiedMsg
-              || (specificErrorSummary
-                ? (safeGenericMessage && safeGenericMessage !== specificErrorSummary
-                    ? `${specificErrorSummary} (${safeGenericMessage})`
-                    : specificErrorSummary)
-                : (safeGenericMessage || priorHistory.message || null));
+                  : (isFailedOrPartial ? validArray(existingDiag.errors) : []));
+            const preservedDiagErrorText = unverifiedMsg
+              || specificErrorSummary
+              || (isFailedOrPartial ? (safeGenericMessage || existingDiag.error || null) : null);
+
+            const readBackDiagStatus = (!success || isUnverifiedNoOpResponse || hasUnresolvedOrConflicts)
+              ? (returnedNativeTargets || hasUnresolvedOrConflicts ? "Failed" : "Not called")
+              : (effectiveReadBackVerified ? "Success" : (data.readBackVerified === false ? "Failed" : "Not called"));
+
+            // Replace conflicts for destinations that succeeded on read-back while preserving alias conflicts on unattempted fields
+            const nextConflicts = { ...(existing.conflicts || {}) };
+            verifiedDestinations.forEach((vKey) => {
+              delete nextConflicts[vKey];
+            });
+            Object.assign(nextConflicts, conflicts);
 
             return {
               ...prev,
               [targetId]: {
-                status: effectiveHistoryStatus,
-                success: effectiveHistorySuccess,
-                message: effectiveMessage,
-                rawMessage: safeGenericMessage || null,
-                errors: preservedErrors,
-                errorMessages: preservedErrorStrings,
-                fieldsUpdated: (!effectiveHistorySuccess && effectiveFieldsUpdated === 0) ? 0 : effectiveFieldsUpdated,
-                legacyKeysRemoved: (!effectiveHistorySuccess || isUnverifiedNoOpResponse) ? (legacyKeysRemoved !== undefined ? legacyKeysRemoved : 0) : legacyKeysRemoved,
-                unsupportedKeys,
-                attemptedDestinations,
-                verifiedDestinations,
-                unresolvedChanges,
-                blockedFields,
-                conflicts,
-                readBackVerified: effectiveHistorySuccess ? effectiveReadBackVerified : false,
-                proposedChanges,
-                completedAt: ts,
-                variantTarget: variantTarget || null
+                ...existing,
+                currentMetafields: (success && !isUnverifiedNoOpResponse && data.currentMetafields) ? data.currentMetafields : existing.currentMetafields,
+                nativeTargets: updatedNativeTargets,
+                canonicalFields: updatedCanonicalFields,
+                productTitle:
+                  returnedNativeTargets && typeof returnedNativeTargets.productTitle === "string"
+                    ? returnedNativeTargets.productTitle
+                    : existing.productTitle,
+                descriptionHtml:
+                  returnedNativeTargets && typeof returnedNativeTargets.descriptionHtml === "string"
+                    ? returnedNativeTargets.descriptionHtml
+                    : existing.descriptionHtml,
+                seo:
+                  returnedNativeTargets && returnedNativeTargets.seo && typeof returnedNativeTargets.seo === "object"
+                    ? returnedNativeTargets.seo
+                    : existing.seo,
+                fieldsUpdated: (!isUnverifiedNoOpResponse && (effectiveFieldsUpdated > 0 || data.fieldsUpdated !== undefined))
+                  ? effectiveFieldsUpdated
+                  : existing.fieldsUpdated,
+                legacyKeysRemoved: (success && !isUnverifiedNoOpResponse && data.legacyKeysRemoved !== undefined) ? data.legacyKeysRemoved : existing.legacyKeysRemoved,
+                blockedFields: blockedFields,
+                conflicts: nextConflicts,
+                diagnostics: {
+                  ...existingDiag,
+                  shopifyRead: existingDiag.shopifyRead || "Success",
+                  readBack: readBackDiagStatus,
+                  stage: intent,
+                  error: preservedDiagErrorText,
+                  errors: preservedDiagErrors
+                }
               }
             };
           });
-
-          if (data.currentMetafields || returnedNativeTargets || !success || isFailedOrPartial || normalizedErrorObjects.length > 0) {
-            setManifestData(prev => {
-              const existing = prev[targetId];
-              if (!existing) return prev;
-
-              const existingDiag = existing.diagnostics || {};
-              const updatedNativeTargets = returnedNativeTargets
-                ? mergeReadBackNativeTargets(existing.nativeTargets, returnedNativeTargets)
-                : existing.nativeTargets;
-
-              const updatedCanonicalFields = { ...(existing.canonicalFields || {}) };
-              if (returnedNativeTargets) {
-                const unverifiedNative = validArray(returnedNativeTargets.unverifiedFields);
-                if (unverifiedNative.includes("productTitle") || typeof returnedNativeTargets.productTitle !== "string") {
-                  delete updatedCanonicalFields.shopify_title;
-                } else {
-                  updatedCanonicalFields.shopify_title = returnedNativeTargets.productTitle;
-                }
-              }
-
-              const unverifiedMsg = isUnverifiedNoOpResponse
-                ? `Missing persistence confirmation for '${intent}': No verified destinations or read-back evidence returned.`
-                : null;
-              const preservedDiagErrors = normalizedErrorObjects.length > 0
-                ? normalizedErrorObjects
-                : (unverifiedMsg
-                    ? [{ message: unverifiedMsg, field: null, code: "UNVERIFIED_PERSISTENCE", destination: null, formatted: unverifiedMsg }]
-                    : (isFailedOrPartial ? validArray(existingDiag.errors) : []));
-              const preservedDiagErrorText = unverifiedMsg
-                || specificErrorSummary
-                || (isFailedOrPartial ? (safeGenericMessage || existingDiag.error || null) : null);
-
-              const readBackDiagStatus = (!success || isUnverifiedNoOpResponse || hasUnresolvedOrConflicts)
-                ? (returnedNativeTargets || hasUnresolvedOrConflicts ? "Failed" : "Not called")
-                : (effectiveReadBackVerified ? "Success" : (data.readBackVerified === false ? "Failed" : "Not called"));
-
-              // Replace conflicts for destinations that succeeded on read-back while preserving alias conflicts on unattempted fields
-              const nextConflicts = { ...(existing.conflicts || {}) };
-              verifiedDestinations.forEach((vKey) => {
-                delete nextConflicts[vKey];
-              });
-              Object.assign(nextConflicts, conflicts);
-
-              return {
-                ...prev,
-                [targetId]: {
-                  ...existing,
-                  currentMetafields: (success && !isUnverifiedNoOpResponse && data.currentMetafields) ? data.currentMetafields : existing.currentMetafields,
-                  nativeTargets: updatedNativeTargets,
-                  canonicalFields: updatedCanonicalFields,
-                  productTitle:
-                    returnedNativeTargets && typeof returnedNativeTargets.productTitle === "string"
-                      ? returnedNativeTargets.productTitle
-                      : existing.productTitle,
-                  descriptionHtml:
-                    returnedNativeTargets && typeof returnedNativeTargets.descriptionHtml === "string"
-                      ? returnedNativeTargets.descriptionHtml
-                      : existing.descriptionHtml,
-                  seo:
-                    returnedNativeTargets && returnedNativeTargets.seo && typeof returnedNativeTargets.seo === "object"
-                      ? returnedNativeTargets.seo
-                      : existing.seo,
-                  fieldsUpdated: (!isUnverifiedNoOpResponse && (effectiveFieldsUpdated > 0 || data.fieldsUpdated !== undefined))
-                    ? effectiveFieldsUpdated
-                    : existing.fieldsUpdated,
-                  legacyKeysRemoved: (success && !isUnverifiedNoOpResponse && data.legacyKeysRemoved !== undefined) ? data.legacyKeysRemoved : existing.legacyKeysRemoved,
-                  blockedFields: blockedFields,
-                  conflicts: nextConflicts,
-                  diagnostics: {
-                    ...existingDiag,
-                    shopifyRead: existingDiag.shopifyRead || "Success",
-                    readBack: readBackDiagStatus,
-                    stage: intent,
-                    error: preservedDiagErrorText,
-                    errors: preservedDiagErrors
-                  }
-                }
-              };
-            });
-          }
         }
 
         if (!success || isUnverifiedNoOpResponse || hasUnresolvedOrConflicts) {
@@ -1730,40 +1723,6 @@ export function useMetaInjectorExecution({
           }
           updateProductState(targetId, STATUS.FAILED, failureLogs);
         } else {
-          if (intent === "batchAuditItem") {
-            updateProductState(targetId, STATUS.SCANNING, ["AI Run complete. Fetching fresh data..."]);
-            setSafetyMessage("Single AI Run complete. Reloading manifest to display new data...");
-            setManifestData(prev => {
-              const existing = prev[targetId];
-              if (!existing) return prev;
-              return {
-                ...prev,
-                [targetId]: {
-                  ...existing,
-                  diagnostics: {
-                    ...existing.diagnostics, gemini: "Success", vision: "Success", stage: "batchAuditItem"
-                  }
-                }
-              };
-            });
-
-            let loadLockActive = true;
-            if (!pendingOperation) {
-              setPendingOperation({ id: targetId, intent: "loadProductData", token: "audit-reload" });
-            } else {
-              loadLockActive = false;
-            }
-
-            setTimeout(() => {
-              if (loadLockActive) {
-                const fd = new FormData();
-                fd.append("intent", "loadProductData");
-                fd.append("pieceId", targetId);
-                batchFetcher.submit(fd, { method: "post", action: "/app/meta-injector-api" });
-              }
-            }, 500);
-          }
-
           const successLogs = Array.isArray(logs) && logs.length > 0
             ? [...logs]
             : [safeGenericMessage || "Operation applied successfully."];
