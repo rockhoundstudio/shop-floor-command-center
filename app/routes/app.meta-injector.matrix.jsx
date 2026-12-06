@@ -2139,7 +2139,6 @@ export function OperationsMatrixTab({ products }) {
       [targetProductId]: matchRecord
     }));
 
-    let eligibleProposalCount = 0;
     const categoryBlockedDestinations = [];
 
     VERIFIED_STANDARDIZED_DESTINATIONS.forEach((destKey) => {
@@ -2147,8 +2146,6 @@ export function OperationsMatrixTab({ products }) {
       if (!resEntry) return;
       if (resEntry.isCategoryEligible === false || resEntry.status === "category_ineligible") {
         categoryBlockedDestinations.push(destKey);
-      } else if (resEntry.isCategoryEligible === true && resEntry.isComplete === true) {
-        eligibleProposalCount++;
       }
     });
 

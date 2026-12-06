@@ -6,8 +6,7 @@ import {
   REMOVED_PARKED_CANONICAL_IDENTITIES,
   REMOVED_PARKED_DESTINATIONS,
   REMOVED_PARKED_CUSTOM_INPUT_ALIASES,
-  FIELD_CATALOG,
-  ROCKHOUND_FIELDS
+  FIELD_CATALOG
 } from "./meta-injector.constants.jsx";
 import { data as json } from "react-router";
 import React, { useEffect } from "react";
@@ -76,15 +75,6 @@ const GET_SNAPSHOTS_QUERY = `
   }
 `;
 
-const PRODUCT_CREATE_MUTATION = `
-  mutation ProductCreate($input: ProductInput!) {
-    productCreate(input: $input) {
-      product { id }
-      userErrors { field message }
-    }
-  }
-`;
-
 const SET_METAFIELDS_MUTATION = `
   mutation MetafieldsSet($metafields: [MetafieldsSetInput!]!) {
     metafieldsSet(metafields: $metafields) {
@@ -93,27 +83,6 @@ const SET_METAFIELDS_MUTATION = `
     }
   }
 `;
-
-const COLLECTION_ADD_PRODUCTS_MUTATION = `
-  mutation CollectionAddProducts($id: ID!, $productIds: [ID!]!) {
-    collectionAddProducts(id: $id, productIds: $productIds) {
-      collection { id }
-      userErrors { field message }
-    }
-  }
-`;
-
-const COLLECTION_MAP = {
-  "Spokane River": "gid://shopify/Collection/454794117371",
-  "Yakima Canyon": "gid://shopify/Collection/452884922619",
-  "Yellowstone River": "gid://shopify/Collection/454795886843",
-  "Richardson's Rock Ranch": "gid://shopify/Collection/452912972027",
-  "The 3,000-Mile Run": "gid://shopify/Collection/452913135867",
-  "Nickel Back": "gid://shopify/Collection/454794871035",
-  "Rufus Serpentine": "gid://shopify/Collection/454841237755",
-  "The Shopped Rock": "gid://shopify/Collection/454840615163",
-  "The Gallery": "gid://shopify/Collection/452886495483"
-};
 
 const RETIRED_SAVE_KEYS = new Set([
   "artist_notes", "bench_notes", "handcrafted_by", "color",
