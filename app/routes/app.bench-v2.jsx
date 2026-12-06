@@ -42,7 +42,6 @@ import {
   evaluateAiHardwareLengthSupport,
   createExactValueApprovalRecord,
   createKeepOriginalRecord,
-  isKeepOriginalRecordValid,
   canonicalizeSubmittedRepairKey,
   parseTestExecutionContext,
   describeRepairCancellationBounds,
@@ -60,6 +59,7 @@ import {
   isExactMetaobjectGid
 } from "../utils/meta-injector.standardized.jsx";
 import {
+  buildStandardizedBaselineContextSignature,
   useBenchV2StandardizedReferenceLoader
 } from "../utils/bench-v2.reference-loader.jsx";
 import {
@@ -100,6 +100,64 @@ export {
 };
 
 export const CANYON_RED_PRODUCT_GID = "gid://shopify/Product/9226849616123";
+
+const POST_SCAN_LIVE_TELEMETRY_HISTORY_MAX_ENTRIES = 64;
+
+function pruneClonePolicyExceptionApprovalsFromState(prevApprovalsByProduct) {
+  if (
+    !prevApprovalsByProduct ||
+    typeof prevApprovalsByProduct !== "object" ||
+    Array.isArray(prevApprovalsByProduct)
+  ) {
+    return prevApprovalsByProduct;
+  }
+
+  const cloneProdMap =
+    prevApprovalsByProduct[BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID];
+  if (!cloneProdMap || typeof cloneProdMap !== "object" || Array.isArray(cloneProdMap)) {
+    return prevApprovalsByProduct;
+  }
+
+  let removedAny = false;
+  const nextCloneProdMap = {};
+  for (const [destKey, approvalRec] of Object.entries(cloneProdMap)) {
+    const isCloneExceptionApproval = Boolean(
+      approvalRec &&
+        typeof approvalRec === "object" &&
+        !Array.isArray(approvalRec) &&
+        approvalRec.clonePolicyExceptionRequired === true
+    );
+    if (isCloneExceptionApproval) {
+      removedAny = true;
+    } else {
+      nextCloneProdMap[destKey] = approvalRec;
+    }
+  }
+
+  if (!removedAny) {
+    return prevApprovalsByProduct;
+  }
+
+  return {
+    ...prevApprovalsByProduct,
+    [BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID]: nextCloneProdMap
+  };
+}
+
+function recordBoundedPostScanTelemetryHistoryEntry(historyMap, phaseKey, entry) {
+  if (!(historyMap instanceof Map) || typeof phaseKey !== "string" || !phaseKey) {
+    return;
+  }
+  if (historyMap.has(phaseKey)) {
+    historyMap.delete(phaseKey);
+  }
+  historyMap.set(phaseKey, entry);
+  while (historyMap.size > POST_SCAN_LIVE_TELEMETRY_HISTORY_MAX_ENTRIES) {
+    const oldestKey = historyMap.keys().next().value;
+    if (oldestKey === undefined) break;
+    historyMap.delete(oldestKey);
+  }
+}
 
 const GET_LIGHTWEIGHT_PRODUCT_PAGE_QUERY = `
   query GetLightweightProductsPage($cursor: String, $searchQuery: String) {
@@ -2860,6 +2918,60 @@ export default function BenchV2Route() {
     keepOriginalByProductRef.current = keepOriginalByProduct;
   }, [keepOriginalByProduct]);
 
+  const pruneCloneExceptionApprovalsOnly = useCallback(() => {
+    const prunedRefSnapshot = pruneClonePolicyExceptionApprovalsFromState(
+      approvalsByProductRef.current
+    );
+    if (prunedRefSnapshot !== approvalsByProductRef.current) {
+      approvalsByProductRef.current = prunedRefSnapshot;
+    }
+
+    setApprovalsByProduct((prev) => {
+      const next = pruneClonePolicyExceptionApprovalsFromState(prev);
+      if (next === prev) {
+        return prev;
+      }
+      approvalsByProductRef.current = next;
+      return next;
+    });
+  }, []);
+
+  // F10.2: Whenever effective clone policy-held permission is inactive (Clone Test Mode OFF,
+  // Allow 10 Clone Policy-Held Fields OFF, explicit product switch away, URL/browser navigation
+  // away from 15455045550331, or pending URL transition away), synchronize allowClonePolicyHeldFieldsFlag
+  // and retire ONLY approval records explicitly carrying `clonePolicyExceptionRequired === true`
+  // under `gid://shopify/Product/15455045550331`. Preserves ALL dirty drafts in `proposedByProduct`,
+  // ALL `KeepOriginal` decisions, and ALL ordinary approvals with zero effect loops.
+  useEffect(() => {
+    const isNavigatingAwayFromClone = Boolean(
+      (requestedUrlProductId &&
+        requestedUrlProductId !== BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID) ||
+        (pendingNavigationProductId &&
+          pendingNavigationProductId !== BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID)
+    );
+    const hasEffectiveCloneExceptionPermission = Boolean(
+      effectiveClonePolicyContext && !isNavigatingAwayFromClone
+    );
+
+    if (
+      activeProductId !== BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID &&
+      allowClonePolicyHeldFieldsFlag
+    ) {
+      setAllowClonePolicyHeldFieldsFlag(false);
+    }
+
+    if (!hasEffectiveCloneExceptionPermission) {
+      pruneCloneExceptionApprovalsOnly();
+    }
+  }, [
+    activeProductId,
+    requestedUrlProductId,
+    pendingNavigationProductId,
+    effectiveClonePolicyContext,
+    allowClonePolicyHeldFieldsFlag,
+    pruneCloneExceptionApprovalsOnly
+  ]);
+
   const applyIncomingBaselineSnapshotReconciled = useCallback(
     (snap, sourceLabel = "loader") => {
       if (!snap || typeof snap !== "object" || !isExactProductGid(snap.productId)) {
@@ -3474,19 +3586,19 @@ export default function BenchV2Route() {
   const currentKeepOriginalMap = keepOriginalByProduct[activeProductId] || {};
 
   /**
-- Evaluates AI-derived `custom.chain_cord_length_in` support against the
-- NEXT effective `proposedMapForProduct` and `keepOriginalMapForProduct`
-- whenever `custom.chain_material` is manually edited, reset, or toggled in
-- Keep Original.
+   * Evaluates AI-derived `custom.chain_cord_length_in` support against the
+   * NEXT effective `proposedMapForProduct` and `keepOriginalMapForProduct`
+   * whenever `custom.chain_material` is manually edited, reset, or toggled in
+   * Keep Original.
    *
-- - Complete no-op if `custom.chain_cord_length_in` is absent, Manual-origin,
--   or has no recorded AI-basis-bound approval (`aiHardwareBasisSignature`).
-- - Never deletes the `custom.chain_cord_length_in` proposal or any manual/saved
--   measurement: clears ONLY the stale AI-basis-bound approval record on
--   `custom.chain_cord_length_in` when support is removed or when
--   `effectiveHardwareSignature` changes (so a compatible hardware correction
--   leaves `"18"` reviewable and unapproved, while an incompatible hardware
--   change holds it via `evaluateBenchV2FieldRow` and Save preflight).
+   * - Complete no-op if `custom.chain_cord_length_in` is absent, Manual-origin,
+   *   or has no recorded AI-basis-bound approval (`aiHardwareBasisSignature`).
+   * - Never deletes the `custom.chain_cord_length_in` proposal or any manual/saved
+   *   measurement: clears ONLY the stale AI-basis-bound approval record on
+   *   `custom.chain_cord_length_in` when support is removed or when
+   *   `effectiveHardwareSignature` changes (so a compatible hardware correction
+   *   leaves `"18"` reviewable and unapproved, while an incompatible hardware
+   *   change holds it via `evaluateBenchV2FieldRow` and Save preflight).
    */
   const syncAiHardwareLengthApprovalForNextHardwareState = useCallback(
     (productId, nextProposedForProduct, nextKeepOriginalForProduct) => {
@@ -3701,6 +3813,7 @@ export default function BenchV2Route() {
     setIsJsonImportPanelOpen(false);
     if (nextProductGid !== BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID) {
       setAllowClonePolicyHeldFieldsFlag(false);
+      pruneCloneExceptionApprovalsOnly();
     }
     const nextParams = new URLSearchParams(searchParams);
     nextParams.set("productId", nextProductGid);
@@ -3792,10 +3905,10 @@ export default function BenchV2Route() {
   };
 
   /**
-- Stages a verified inert `shopify.*` reference remedy from the Channel Flow
-- Inspector strictly through `stageManualProposalForDestination`, bound to
-- the current product, baseline revision, and fresh reference choices,
-- keeping it UNAPPROVED for explicit human review in its drawer.
+   * Stages a verified inert `shopify.*` reference remedy from the Channel Flow
+   * Inspector strictly through `stageManualProposalForDestination`, bound to
+   * the current product, baseline revision, and fresh reference choices,
+   * keeping it UNAPPROVED for explicit human review in its drawer.
    */
   const handleStageVerifiedFlowReferenceRemedy = (remedy, expectedRevisionKey) => {
     if (!remedy || typeof remedy !== "object") return;
@@ -3868,10 +3981,10 @@ export default function BenchV2Route() {
   };
 
   /**
-- Stages an unapproved Manual draft that removes a single Metaobject GID
-- from a writable `shopify.*` (`list.metaobject_reference`) field's active
-- selection (current draft when present, otherwise saved baseline).
-- Requires a valid non-empty active list with > 1 entries.
+   * Stages an unapproved Manual draft that removes a single Metaobject GID
+   * from a writable `shopify.*` (`list.metaobject_reference`) field's active
+   * selection (current draft when present, otherwise saved baseline).
+   * Requires a valid non-empty active list with > 1 entries.
    */
   const handleRemoveReferenceChoiceGid = (row, gidToRemove) => {
     if (!row || !row.contract) return;
@@ -3963,7 +4076,7 @@ export default function BenchV2Route() {
   };
 
   /**
-- Handles selecting a preset option from the dropdown.
+   * Handles selecting a preset option from the dropdown.
    */
   const handleSelectPresetOption = (row, selectedOptionValue) => {
     const destKey = row.contract.destinationKey;
@@ -4422,31 +4535,430 @@ export default function BenchV2Route() {
     allowClonePolicyHeldFields: effectiveAllowClonePolicyHeldFields
   });
 
-  // Automatic post-scan working-state publication (once per completed scan on active product)
-  // without loops, duplicate publishers, or clearing staged drafts.
-  const publishedPostScanKeyRef = useRef(null);
-  useEffect(() => {
+  const telemetrySyncStatusRef = useRef(telemetrySyncStatus);
+  telemetrySyncStatusRef.current = telemetrySyncStatus;
+  const currentAiScanReportRef = useRef(currentAiScanReport);
+  currentAiScanReportRef.current = currentAiScanReport;
+  const isForegroundProductSwitchLoadingRef = useRef(isForegroundProductSwitchLoading);
+  isForegroundProductSwitchLoadingRef.current = isForegroundProductSwitchLoading;
+
+  // F4: Bounded session-owned per-scan settled `live_bench_state` auto-publication.
+  // - Waits until any deferred standardized reference resolution for the scan has
+  //   genuinely settled against the committed working state (including partial/failed
+  //   ref loads where `lastAttemptedRefRequestId` matches the bound `currentRefChoicesRecord.requestId`,
+  //   zero-eligible/ineligible cases, failed prerequisite loads, or stale-idle cases,
+  //   remaining retryable if the operator later triggers a new Retry Reference Choices request).
+  // - Matches `handleSyncForSidekick()` (`Promise<void>`) and `telemetrySyncStatus` exactly
+  //   without inventing return fields: records attempt metadata synchronously before invoking,
+  //   verifies exact server acknowledgment for the attempted session/product/scan/revision
+  //   (advancing past `priorAckRevision`), rejects stale completions after product switches or
+  //   newer scans, avoids automatic retry loops (including early skip without error), and
+  //   leaves manual `Sync for Sidekick` force/retry intact at all times.
+  const activePostScanPublishAttemptRef = useRef(null);
+  const postScanPublishHistoryMapRef = useRef(new Map());
+  const postScanPublishAttemptSeqRef = useRef(0);
+
+  const currentPostScanSettlementDescriptor = React.useMemo(() => {
+    const scanReport = currentAiScanReport;
+    const currentSessionId = benchSessionIdRef.current;
+
     if (
-      !currentAiScanReport ||
-      currentAiScanReport.productId !== activeProductId ||
-      typeof currentAiScanReport.requestId !== "string" ||
-      currentAiScanReport.requestId.trim() === ""
+      !scanReport ||
+      !isExactProductGid(activeProductId) ||
+      scanReport.productId !== activeProductId ||
+      typeof scanReport.requestId !== "string" ||
+      scanReport.requestId.trim() === "" ||
+      typeof currentSessionId !== "string" ||
+      currentSessionId.trim() === "" ||
+      isForegroundProductSwitchLoading ||
+      isSwitchingSelectedProduct ||
+      isAiScanBusy
     ) {
-      return;
+      return null;
     }
-    const scanPubKey = `${activeProductId}::${currentAiScanReport.requestId.trim()}`;
-    if (publishedPostScanKeyRef.current === scanPubKey) {
-      return;
+
+    if (
+      !rawCurrentBaseline ||
+      rawCurrentBaseline.productId !== activeProductId ||
+      !currentBaseline ||
+      currentBaseline.productId !== activeProductId
+    ) {
+      return null;
     }
-    if (!telemetrySyncStatus.canSyncCurrentProduct) {
-      return;
+
+    const scanRequestId = scanReport.requestId.trim();
+    const baselineContextSig = buildStandardizedBaselineContextSignature(rawCurrentBaseline);
+    if (!baselineContextSig || baselineContextSig === "no_baseline") {
+      return null;
     }
-    publishedPostScanKeyRef.current = scanPubKey;
-    void handleSyncForSidekick();
+
+    const pendingRefMap = deferredResolverContext?.pendingGeologyRefCandidatesByProduct;
+    const pendingBundleForProduct =
+      pendingRefMap && typeof pendingRefMap === "object"
+        ? pendingRefMap[activeProductId] || null
+        : null;
+
+    const matchingPendingBundle = Boolean(
+      pendingBundleForProduct &&
+        typeof pendingBundleForProduct === "object" &&
+        pendingBundleForProduct.requestId === scanRequestId &&
+        pendingBundleForProduct.sessionId === currentSessionId &&
+        pendingBundleForProduct.productId === activeProductId &&
+        pendingBundleForProduct.baselineContextSig === baselineContextSig &&
+        pendingBundleForProduct.candidatesByDest &&
+        typeof pendingBundleForProduct.candidatesByDest === "object" &&
+        Object.keys(pendingBundleForProduct.candidatesByDest).length > 0
+    )
+      ? pendingBundleForProduct
+      : null;
+
+    // Case 1: Zero pending deferred standardized reference candidates remain for this scan
+    // (either none were produced, all eligible/ineligible candidates resolved synchronously
+    // during scan completion, or `useBenchV2DeferredAiReferenceResolver` finished resolving
+    // and removed the bundle). Wait only if an initial ref-choices load is actively in flight
+    // before settling.
+    if (!matchingPendingBundle) {
+      if (isRefChoicesBusy) {
+        return {
+          settled: false,
+          reason: "waiting_in_flight_ref_choices"
+        };
+      }
+      const boundRefTag =
+        isCurrentRefChoicesBoundAndFresh &&
+        currentRefChoicesRecord &&
+        currentRefChoicesRecord.productId === activeProductId &&
+        typeof currentRefChoicesRecord.requestId === "string" &&
+        currentRefChoicesRecord.requestId.trim() !== ""
+          ? `resolved_or_none:${currentRefChoicesRecord.requestId.trim()}`
+          : "no_pending_deferred_refs";
+
+      return {
+        settled: true,
+        sessionId: currentSessionId,
+        productId: activeProductId,
+        scanRequestId,
+        baselineContextSig,
+        settlementTag: boundRefTag,
+        phaseKey: `${currentSessionId}::${activeProductId}::${scanRequestId}::${baselineContextSig}::${boundRefTag}`
+      };
+    }
+
+    // Case 2: Scan retained pending standardized reference candidates.
+    // Wait while reference choices are actively loading.
+    if (isRefChoicesBusy) {
+      return {
+        settled: false,
+        reason: "waiting_deferred_ref_choices_load"
+      };
+    }
+
+    const isPrerequisiteMissingForLookup =
+      rawCurrentBaseline.metafieldsReadComplete !== true ||
+      rawCurrentBaseline.defsReadComplete !== true ||
+      rawCurrentBaseline.productCategoryReadComplete !== true;
+
+    if (isPrerequisiteMissingForLookup) {
+      return {
+        settled: true,
+        sessionId: currentSessionId,
+        productId: activeProductId,
+        scanRequestId,
+        baselineContextSig,
+        settlementTag: "ref_prerequisites_incomplete",
+        phaseKey: `${currentSessionId}::${activeProductId}::${scanRequestId}::${baselineContextSig}::ref_prerequisites_incomplete`
+      };
+    }
+
+    const currentRefReqId =
+      currentRefChoicesRecord &&
+      currentRefChoicesRecord.productId === activeProductId &&
+      typeof currentRefChoicesRecord.requestId === "string" &&
+      currentRefChoicesRecord.requestId.trim() !== ""
+        ? currentRefChoicesRecord.requestId.trim()
+        : null;
+
+    // When reference choices are bound and fresh for the current baseline context:
+    // - If `useBenchV2DeferredAiReferenceResolver` has NOT yet processed `currentRefReqId`,
+    //   wait for its effect pass to commit resulting drafts/approvals/report updates.
+    // - Once `lastAttemptedRefRequestId === currentRefReqId`, any remaining entries in
+    //   `matchingPendingBundle` are honestly incomplete/failed on that ref request and
+    //   will not change until a future manual Retry Reference Choices issues a new `requestId`.
+    if (isCurrentRefChoicesBoundAndFresh && currentRefReqId) {
+      if (matchingPendingBundle.lastAttemptedRefRequestId !== currentRefReqId) {
+        return {
+          settled: false,
+          reason: "waiting_deferred_resolver_commit"
+        };
+      }
+      return {
+        settled: true,
+        sessionId: currentSessionId,
+        productId: activeProductId,
+        scanRequestId,
+        baselineContextSig,
+        settlementTag: `partial_or_incomplete_ref:${currentRefReqId}`,
+        phaseKey: `${currentSessionId}::${activeProductId}::${scanRequestId}::${baselineContextSig}::partial_or_incomplete_ref:${currentRefReqId}`
+      };
+    }
+
+    // Idle with unbound/failed/stale reference choices (e.g., global prerequisite failure on
+    // `/app/meta-injector-api` or exhausted stale-discard recovery): settle honestly for the
+    // current failed/unbound ref state without hanging, while remaining publishable under a
+    // distinct phaseKey if a later Retry Reference Choices succeeds with a fresh `requestId`.
+    if (
+      currentRefChoicesRecord &&
+      currentRefChoicesRecord.productId === activeProductId &&
+      (currentRefChoicesRecord.sessionId ?? currentRefChoicesRecord.benchSessionId) ===
+        currentSessionId
+    ) {
+      const failedOrStaleState = currentRefChoicesRecord.state || "unbound";
+      if (
+        failedOrStaleState === "failed_or_incomplete" ||
+        failedOrStaleState === "discarded_stale"
+      ) {
+        const refTag = `${failedOrStaleState}:${currentRefReqId || "no_req"}`;
+        return {
+          settled: true,
+          sessionId: currentSessionId,
+          productId: activeProductId,
+          scanRequestId,
+          baselineContextSig,
+          settlementTag: refTag,
+          phaseKey: `${currentSessionId}::${activeProductId}::${scanRequestId}::${baselineContextSig}::${refTag}`
+        };
+      }
+    }
+
+    // Otherwise, automatic reference choice loader effect has not yet launched on initial
+    // mount/context transition; wait for it to start rather than publishing prematurely.
+    return {
+      settled: false,
+      reason: "waiting_auto_ref_loader_dispatch"
+    };
   }, [
     currentAiScanReport,
     activeProductId,
+    isForegroundProductSwitchLoading,
+    isSwitchingSelectedProduct,
+    isAiScanBusy,
+    rawCurrentBaseline,
+    currentBaseline,
+    deferredResolverContext?.pendingGeologyRefCandidatesByProduct,
+    isRefChoicesBusy,
+    isCurrentRefChoicesBoundAndFresh,
+    currentRefChoicesRecord
+  ]);
+
+  useEffect(() => {
+    // Supersede any active attempt immediately if session, product, or active scan changed
+    const existingActiveAttempt = activePostScanPublishAttemptRef.current;
+    if (existingActiveAttempt) {
+      const latestScanForActive = currentAiScanReportRef.current;
+      const latestScanReqId =
+        latestScanForActive &&
+        latestScanForActive.productId === activeProductId &&
+        typeof latestScanForActive.requestId === "string"
+          ? latestScanForActive.requestId.trim()
+          : null;
+      if (
+        existingActiveAttempt.sessionId !== benchSessionIdRef.current ||
+        existingActiveAttempt.productId !== activeProductId ||
+        isForegroundProductSwitchLoading ||
+        isSwitchingSelectedProduct ||
+        (latestScanReqId !== null && latestScanReqId !== existingActiveAttempt.scanRequestId)
+      ) {
+        activePostScanPublishAttemptRef.current = null;
+      }
+    }
+
+    if (!currentPostScanSettlementDescriptor || !currentPostScanSettlementDescriptor.settled) {
+      return;
+    }
+
+    const {
+      sessionId: targetSessionId,
+      productId: targetProductId,
+      scanRequestId: targetScanRequestId,
+      baselineContextSig: targetBaselineContextSig,
+      settlementTag,
+      phaseKey
+    } = currentPostScanSettlementDescriptor;
+
+    // Wait until telemetry publisher's passive snapshot effect has committed `latestSpec`
+    // and `canSyncCurrentProduct` is true for this settled render state.
+    if (
+      !telemetrySyncStatus.canSyncCurrentProduct ||
+      telemetrySyncStatus.isSyncInFlight ||
+      telemetrySyncStatus.benchSessionId !== targetSessionId
+    ) {
+      return;
+    }
+
+    // Enforce at-most-once auto-attempt per settled scan phase within bounded session history
+    // (prevents retry loops on failed/oversize/early-skipped attempts and deduplicates A->B->A
+    // switches within retained bounded history while keeping manual Sync for Sidekick available).
+    if (postScanPublishHistoryMapRef.current.has(phaseKey)) {
+      return;
+    }
+    if (activePostScanPublishAttemptRef.current) {
+      return;
+    }
+
+    const priorAckRevision =
+      typeof telemetrySyncStatus.acknowledgedRevision === "number"
+        ? telemetrySyncStatus.acknowledgedRevision
+        : 0;
+    const priorReportId = telemetrySyncStatus.reportId || null;
+    const priorCapturedAt = telemetrySyncStatus.capturedAt || null;
+
+    postScanPublishAttemptSeqRef.current += 1;
+    const attemptId = postScanPublishAttemptSeqRef.current;
+    const startedAt = new Date().toISOString();
+
+    const attemptRecord = {
+      attemptId,
+      phaseKey,
+      sessionId: targetSessionId,
+      productId: targetProductId,
+      scanRequestId: targetScanRequestId,
+      baselineContextSig: targetBaselineContextSig,
+      settlementTag,
+      priorAckRevision,
+      priorReportId,
+      priorCapturedAt,
+      startedAt,
+      status: "in_flight"
+    };
+
+    activePostScanPublishAttemptRef.current = attemptRecord;
+    recordBoundedPostScanTelemetryHistoryEntry(
+      postScanPublishHistoryMapRef.current,
+      phaseKey,
+      attemptRecord
+    );
+
+    Promise.resolve()
+      .then(() => handleSyncForSidekick())
+      .then(() => {
+        if (!isMountedRef.current) {
+          if (activePostScanPublishAttemptRef.current?.attemptId === attemptId) {
+            activePostScanPublishAttemptRef.current = null;
+          }
+          return;
+        }
+
+        const currentActive = activePostScanPublishAttemptRef.current;
+        const latestSessionId = benchSessionIdRef.current;
+        const latestProductId = activeProductIdRef.current;
+        const latestScan = currentAiScanReportRef.current;
+        const latestScanReqId =
+          latestScan &&
+          latestScan.productId === latestProductId &&
+          typeof latestScan.requestId === "string"
+            ? latestScan.requestId.trim()
+            : null;
+
+        const wasSuperseded = Boolean(
+          !currentActive ||
+            currentActive.attemptId !== attemptId ||
+            latestSessionId !== targetSessionId ||
+            latestProductId !== targetProductId ||
+            isForegroundProductSwitchLoadingRef.current ||
+            isSwitchingSelectedProductRef.current ||
+            latestScanReqId !== targetScanRequestId
+        );
+
+        if (activePostScanPublishAttemptRef.current?.attemptId === attemptId) {
+          activePostScanPublishAttemptRef.current = null;
+        }
+
+        if (wasSuperseded) {
+          // Remove superseded history entry so returning to A does not claim an unacknowledged
+          // stale attempt was published, while avoiding any background retry loop during B.
+          const recorded = postScanPublishHistoryMapRef.current.get(phaseKey);
+          if (recorded && recorded.attemptId === attemptId) {
+            postScanPublishHistoryMapRef.current.delete(phaseKey);
+          }
+          return;
+        }
+
+        const liveStatus = telemetrySyncStatusRef.current;
+        const nextAckRevision =
+          typeof liveStatus?.acknowledgedRevision === "number"
+            ? liveStatus.acknowledgedRevision
+            : 0;
+        const nextReportId =
+          typeof liveStatus?.reportId === "string" && liveStatus.reportId.trim() !== ""
+            ? liveStatus.reportId.trim()
+            : null;
+
+        // Exact valid acknowledgment check for THIS attempt:
+        // Requires a newly acknowledged revision strictly greater than `priorAckRevision`
+        // bound to `targetSessionId` and `targetProductId` with a non-empty `reportId` and
+        // `slotExposureState === "acknowledged"`. Note: if the operator edited fields while
+        // the POST was in flight, `liveStatus.state` honestly remains `"unsynced"` even
+        // though this scan snapshot's revision was acknowledged, preserving newer local
+        // changes as unsynced without re-triggering an automatic loop.
+        const isExactValidAckForAttempt = Boolean(
+          liveStatus &&
+            liveStatus.benchSessionId === targetSessionId &&
+            liveStatus.productId === targetProductId &&
+            liveStatus.slotExposureState === "acknowledged" &&
+            nextReportId &&
+            nextAckRevision > priorAckRevision
+        );
+
+        const terminalOutcome = isExactValidAckForAttempt
+          ? "acknowledged"
+          : liveStatus?.errorCode
+            ? "failed_no_auto_retry"
+            : "skipped_or_unconfirmed_no_auto_retry";
+
+        recordBoundedPostScanTelemetryHistoryEntry(
+          postScanPublishHistoryMapRef.current,
+          phaseKey,
+          {
+            ...attemptRecord,
+            status: terminalOutcome,
+            completedAt: new Date().toISOString(),
+            acknowledgedRevision: isExactValidAckForAttempt ? nextAckRevision : null,
+            acknowledgedReportId: isExactValidAckForAttempt ? nextReportId : null,
+            errorCode: liveStatus?.errorCode || null
+          }
+        );
+      })
+      .catch((err) => {
+        if (activePostScanPublishAttemptRef.current?.attemptId === attemptId) {
+          activePostScanPublishAttemptRef.current = null;
+        }
+        if (!isMountedRef.current) {
+          return;
+        }
+        recordBoundedPostScanTelemetryHistoryEntry(
+          postScanPublishHistoryMapRef.current,
+          phaseKey,
+          {
+            ...attemptRecord,
+            status: "rejected_no_auto_retry",
+            completedAt: new Date().toISOString(),
+            acknowledgedRevision: null,
+            acknowledgedReportId: null,
+            errorCode: err?.message || "sync_promise_rejected"
+          }
+        );
+      });
+  }, [
+    currentPostScanSettlementDescriptor,
+    activeProductId,
+    isForegroundProductSwitchLoading,
+    isSwitchingSelectedProduct,
     telemetrySyncStatus.canSyncCurrentProduct,
+    telemetrySyncStatus.isSyncInFlight,
+    telemetrySyncStatus.benchSessionId,
+    telemetrySyncStatus.acknowledgedRevision,
+    telemetrySyncStatus.reportId,
+    telemetrySyncStatus.capturedAt,
     handleSyncForSidekick
   ]);
 
@@ -4885,6 +5397,7 @@ export default function BenchV2Route() {
                     setIsCloneTestModeEnabled(checked);
                     if (!checked) {
                       setAllowClonePolicyHeldFieldsFlag(false);
+                      pruneCloneExceptionApprovalsOnly();
                     }
                   }}
                   style={{ width: "18px", height: "18px" }}
@@ -4924,14 +5437,16 @@ export default function BenchV2Route() {
                       isWriterBusy ||
                       activeProductId !== BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID
                     }
-                    onChange={(e) =>
-                      setAllowClonePolicyHeldFieldsFlag(
-                        Boolean(
-                          e.target.checked &&
-                            activeProductId === BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID
-                        )
-                      )
-                    }
+                    onChange={(e) => {
+                      const nextAllow = Boolean(
+                        e.target.checked &&
+                          activeProductId === BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID
+                      );
+                      setAllowClonePolicyHeldFieldsFlag(nextAllow);
+                      if (!nextAllow) {
+                        pruneCloneExceptionApprovalsOnly();
+                      }
+                    }}
                   />
                   <span>
                     Allow 10 Clone Policy-Held Fields (15455045550331 only)
@@ -5313,13 +5828,6 @@ export default function BenchV2Route() {
           allowClonePolicyHeldFields={
             effectiveAllowClonePolicyHeldFields ? true : undefined
           }
-          currentProposedMap={currentProposedMap}
-          currentAiAlternativesMap={currentAiAlternativesMap}
-          currentApprovalsMap={currentApprovalsMap}
-          currentKeepOriginalMap={currentKeepOriginalMap}
-          currentScanProposalsMetaMap={currentScanProposalsMetaMap}
-          retainedFieldEditorsByProduct={retainedFieldEditorsByProduct}
-          lastSaveReport={lastSaveReport}
         />
       </div>
     </div>

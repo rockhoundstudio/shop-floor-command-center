@@ -524,11 +524,7 @@ export function inspectAndValidateProposedMediaAltCollectionJson(exactValue, bas
     };
   }
 
-  const isExactFullUnchanged =
-    allEntriesMatchBaseline &&
-    (typeof baselineObs.rawValue === "string" && baselineObs.rawValue === exactValue
-      ? true
-      : true);
+  const isExactFullUnchanged = allEntriesMatchBaseline;
 
   return {
     valid: true,
@@ -4544,17 +4540,24 @@ export function buildServerBaselineSnapshotForPreconditions({
   variantDefReadErrors = [],
   variantConstraintErrorsByDestination = {}
 } = {}) {
-  const unverifiedNativeFields = [];
-  if (!hasNativeTitleBaseline) unverifiedNativeFields.push("productTitle");
-  if (!hasNativeBodyBaseline) unverifiedNativeFields.push("descriptionHtml");
+  const coreUnverifiedNativeFields = [];
+  if (!hasNativeTitleBaseline) coreUnverifiedNativeFields.push("productTitle");
+  if (!hasNativeBodyBaseline) coreUnverifiedNativeFields.push("descriptionHtml");
   if (!(hasNativeSeoTitleBaseline && hasNativeSeoDescriptionBaseline)) {
-    unverifiedNativeFields.push("seo");
+    coreUnverifiedNativeFields.push("seo");
   }
   if (!variantsEnumerationComplete) {
-    unverifiedNativeFields.push("variants");
-  } else if (variantCount === 1 && typeof rawPrimaryVariantPrice !== "string") {
-    unverifiedNativeFields.push("price");
+    coreUnverifiedNativeFields.push("variants");
+  } else if (variantCount === 1) {
+    if (!isExactProductVariantGid(verifiedSingleVariantGid)) {
+      coreUnverifiedNativeFields.push("variants");
+    }
+    if (typeof rawPrimaryVariantPrice !== "string") {
+      coreUnverifiedNativeFields.push("price");
+    }
   }
+
+  const unverifiedNativeFields = [...coreUnverifiedNativeFields];
 
   if (hasPrimaryVariantInventoryItemBaseline === false) {
     unverifiedNativeFields.push("shippingWeight");
@@ -4564,12 +4567,22 @@ export function buildServerBaselineSnapshotForPreconditions({
     typeof mediaEnumerationComplete === "boolean"
       ? mediaEnumerationComplete
       : undefined;
-  if (resolvedMediaCompleteFlag === false) {
+  const hasExplicitMediaEdges = Array.isArray(mediaEdges);
+  if (
+    resolvedMediaCompleteFlag === false ||
+    (hasExplicitMediaEdges && resolvedMediaCompleteFlag !== true)
+  ) {
     unverifiedNativeFields.push("media");
   }
 
+  // Core native completeness reflects verified product/title/description/SEO/
+  // variant/price baseline evidence without letting unrelated shippingWeight or
+  // media flags poison ordinary-product native_price preconditions. Destination-
+  // specific `unverifiedNativeFields` ("shippingWeight", "media") and
+  // `mediaReadComplete` remain explicitly tracked so neither `native_shipping_weight`
+  // nor `native_image_alt` can pass when its own baseline read is unverified.
   const nativeIsComplete =
-    Boolean(productLookupComplete) && unverifiedNativeFields.length === 0;
+    Boolean(productLookupComplete) && coreUnverifiedNativeFields.length === 0;
 
   const resolvedPrimaryShippingWeight =
     variantsEnumerationComplete &&
@@ -4618,12 +4631,11 @@ export function buildServerBaselineSnapshotForPreconditions({
         ]
       : [];
 
-  const hasExplicitMediaEdges = Array.isArray(mediaEdges);
   const mediaConnectionObj = hasExplicitMediaEdges
     ? Object.freeze({
         edges: Object.freeze([...mediaEdges]),
         pageInfo: Object.freeze({
-          hasNextPage: resolvedMediaCompleteFlag === false
+          hasNextPage: resolvedMediaCompleteFlag !== true
         })
       })
     : undefined;

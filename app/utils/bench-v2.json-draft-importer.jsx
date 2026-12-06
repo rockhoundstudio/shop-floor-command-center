@@ -34,6 +34,7 @@ import {
   parseTestExecutionContext,
   buildBaselineObservation,
   evaluateDestinationTypeAndCompleteness,
+  inspectAndSerializeBaselineMediaAltCollection,
   inspectVerifiedReferenceEvidenceForDestination,
   validateBatch1ProposedValue,
   isExactValueApprovalValid,
@@ -1055,9 +1056,14 @@ export function useBenchV2JsonDraftImporter({
       }
 
       if (hasMediaAltCollectionEntry) {
-        if (liveMergedBaseline.mediaReadComplete !== true) {
+        const mediaAltBaselineCheck =
+          inspectAndSerializeBaselineMediaAltCollection(liveMergedBaseline);
+        if (mediaAltBaselineCheck.complete !== true) {
           rejectionReasons.push(
-            'Packet includes "native_image_alt", but product media pagination/read is not confirmed complete on the active baseline.'
+            `Packet includes "native_image_alt", but product media baseline is not confirmed complete: ${
+              mediaAltBaselineCheck.error ||
+              "product media pagination/read is not confirmed complete on the active baseline."
+            }`
           );
         }
       }

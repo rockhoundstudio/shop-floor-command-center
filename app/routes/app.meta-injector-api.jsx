@@ -20,14 +20,12 @@ import {
   BENCH_V2_STAGE_TEST_CLONE_PRODUCT_GID,
   BENCH_V2_CLONE_POLICY_EXCEPTION_PRODUCT_GID,
   BENCH_V2_CLONE_POLICY_EXCEPTION_FLAG_FIELD,
-  BENCH_V2_CLONE_TEST_UNLOCKABLE_POLICY_DESTINATIONS,
   BENCH_V2_TEST_CONTEXT_FIELD,
   BENCH_V2_APPROVAL_PRECONDITIONS_FIELD,
   BENCH_V2_EXECUTION_MODE_FIELD,
   BENCH_V2_EXECUTION_MODES,
   BENCH_V2_REPAIR_RECEIPT_TELEMETRY_MODE,
   buildContractPolicyContext,
-  resolveEffectiveFieldContract,
   isExactProductGid,
   isExactProductVariantGid,
   isExactMediaImageGid,
@@ -2146,28 +2144,52 @@ export const action = async ({ request }) => {
       let newPriceString = null;
       let attemptedVariantMetafieldWrite = false;
 
-      // Clone-only `native_shipping_weight` and `native_image_alt` are evaluated
-      // with strict server ownership/isolation/type checks rather than routed
-      // through generic `stageNativeAndShippingAndMediaChanges` (which lacks
-      // single-variant/OUNCES/collection/media-isolation guards).
-      const hasCloneShippingWeightInPlan = Boolean(
-        Object.prototype.hasOwnProperty.call(repairPlan, "native_shipping_weight") ||
-          (isPlainRecordObject(nativeChanges) &&
-            nativeChanges.shippingWeight !== undefined)
+      // `native_shipping_weight` and `native_image_alt` / `nativeChanges.imageAlts`
+      // are evaluated with strict server ownership/isolation/type checks rather than
+      // routed through generic `stageNativeAndShippingAndMediaChanges` (which lacks
+      // single-variant/OUNCES/collection/media-isolation guards). Own supplied
+      // `nativeChanges.shippingWeight` or `nativeChanges.imageAlts` without a valid
+      // corresponding `repairPlan` entry are explicitly recorded in `blockedFields`
+      // below so they never disappear silently into `NO_CHANGES_REQUIRED`.
+      const hasOwnNativeShippingWeightKey = Boolean(
+        isPlainRecordObject(nativeChanges) &&
+          Object.prototype.hasOwnProperty.call(nativeChanges, "shippingWeight")
       );
-      const hasCloneMediaAltInPlan = Boolean(
-        Object.prototype.hasOwnProperty.call(repairPlan, "native_image_alt") ||
-          Object.keys(repairPlan).some((k) => k.startsWith("native_image_alts_")) ||
-          (isPlainRecordObject(nativeChanges) &&
-            nativeChanges.imageAlts !== undefined)
+      const hasSuppliedNativeShippingWeight = Boolean(
+        hasOwnNativeShippingWeightKey &&
+          nativeChanges.shippingWeight !== undefined &&
+          nativeChanges.shippingWeight !== null
+      );
+      const hasValidRepairPlanShippingWeight = Boolean(
+        isPlainRecordObject(repairPlan) &&
+          Object.prototype.hasOwnProperty.call(repairPlan, "native_shipping_weight") &&
+          typeof repairPlan["native_shipping_weight"] === "string" &&
+          repairPlan["native_shipping_weight"].trim() !== ""
+      );
+
+      const hasOwnNativeImageAltsKey = Boolean(
+        isPlainRecordObject(nativeChanges) &&
+          Object.prototype.hasOwnProperty.call(nativeChanges, "imageAlts")
+      );
+      const hasSuppliedNativeImageAlts = Boolean(
+        hasOwnNativeImageAltsKey &&
+          nativeChanges.imageAlts !== undefined &&
+          nativeChanges.imageAlts !== null &&
+          (!Array.isArray(nativeChanges.imageAlts) || nativeChanges.imageAlts.length > 0)
+      );
+      const hasValidRepairPlanMediaAltCollection = Boolean(
+        isPlainRecordObject(repairPlan) &&
+          Object.prototype.hasOwnProperty.call(repairPlan, "native_image_alt") &&
+          typeof repairPlan["native_image_alt"] === "string" &&
+          repairPlan["native_image_alt"].trim() !== ""
       );
 
       const sanitizedNativeChangesForExistingHelper =
         isPlainRecordObject(nativeChanges)
           ? (() => {
               const copy = { ...nativeChanges };
-              if (hasCloneShippingWeightInPlan) delete copy.shippingWeight;
-              if (hasCloneMediaAltInPlan) delete copy.imageAlts;
+              if (hasOwnNativeShippingWeightKey) delete copy.shippingWeight;
+              if (hasOwnNativeImageAltsKey) delete copy.imageAlts;
               return copy;
             })()
           : nativeChanges;
@@ -2209,6 +2231,79 @@ export const action = async ({ request }) => {
       const shippingWeightInput = null;
       const doImageAltUpdates = false;
       const imageAltInputs = [];
+
+      const evaluateFailClosedNativeShippingWeight = (rawShippingVal) => {
+        if (
+          Object.prototype.hasOwnProperty.call(
+            collectedSubmission.conflictingNativeEntries,
+            "native_shipping_weight"
+          )
+        ) {
+          blockedFields["native_shipping_weight"] =
+            collectedSubmission.conflictingNativeEntries["native_shipping_weight"];
+          return;
+        }
+        if (!serverClonePolicyContext) {
+          blockedFields["native_shipping_weight"] =
+            "Shipping weight changes are task-restricted read-only unless authorized on Stage Test clone with allowClonePolicyHeldFields === true.";
+          return;
+        }
+        const shipObs = buildBaselineObservation(
+          serverBaselineSnapshotForPreconditions,
+          "native_shipping_weight",
+          serverClonePolicyContext
+        );
+        if (!shipObs.evidenceAvailable) {
+          blockedFields["native_shipping_weight"] =
+            shipObs.destinationDefError ||
+            `Single-variant shipping weight baseline is unavailable or incomplete (${shipObs.presence}).`;
+          return;
+        }
+        if (!callerVariantTargetId || !isExactProductVariantGid(callerVariantTargetId)) {
+          blockedFields["native_shipping_weight"] =
+            "Missing or invalid caller variantTargetId for native_shipping_weight.";
+          return;
+        }
+        if (
+          shipObs.variantTargetStatus !== "single_variant_verified" ||
+          !verifiedSingleVariantGid ||
+          shipObs.variantId !== verifiedSingleVariantGid ||
+          callerVariantTargetId !== verifiedSingleVariantGid
+        ) {
+          blockedFields["native_shipping_weight"] =
+            "Single-variant / inventory ownership is not verified for native_shipping_weight.";
+          return;
+        }
+        if (typeof rawShippingVal !== "string" || !CANONICAL_DECIMAL_NUMBER_REGEX.test(rawShippingVal)) {
+          blockedFields["native_shipping_weight"] =
+            `Proposal for native_shipping_weight must be a canonical non-negative OUNCES decimal string (received "${String(rawShippingVal ?? "")}").`;
+          return;
+        }
+        const weightSer = serializeVerifiedInventoryShippingWeightOunces({
+          value: Number(rawShippingVal),
+          unit: "OUNCES"
+        });
+        if (!weightSer.valid || weightSer.canonicalOuncesString !== rawShippingVal) {
+          blockedFields["native_shipping_weight"] =
+            weightSer.error ||
+            `Proposal for native_shipping_weight ("${rawShippingVal}") is not in canonical OUNCES decimal form.`;
+          return;
+        }
+        if (
+          shipObs.presence === "present" &&
+          shipObs.shippingWeightUnit === "OUNCES" &&
+          shipObs.rawValue === rawShippingVal
+        ) {
+          unchanged.push("native_shipping_weight");
+          return;
+        }
+        // Existing `executeStagedRepairMutationsAndReadBack` only accepts
+        // `shippingWeightInput` as `{ value: Number, unit: "OUNCES" }` or
+        // `null`, without a verified single-variant inventoryItemId write contract;
+        // block cleanly without manufacturing a parallel mutation.
+        blockedFields["native_shipping_weight"] =
+          "Unsupported writer adapter for single-variant native_shipping_weight write execution; no parallel or unverified inventory mutation is authored.";
+      };
 
       const moValidationCache = new Map();
       const hasBothPriceAndNativePriceInPlan = Boolean(
@@ -2258,70 +2353,22 @@ export const action = async ({ request }) => {
         }
 
         if (fullKey === "native_shipping_weight") {
-          if (!serverClonePolicyContext) {
-            blockedFields["native_shipping_weight"] =
-              "Shipping weight changes are task-restricted read-only unless authorized on Stage Test clone with allowClonePolicyHeldFields === true.";
-            continue;
-          }
-          const shipObs = buildBaselineObservation(
-            serverBaselineSnapshotForPreconditions,
-            "native_shipping_weight",
-            serverClonePolicyContext
-          );
-          if (!shipObs.evidenceAvailable) {
-            blockedFields["native_shipping_weight"] =
-              shipObs.destinationDefError ||
-              `Single-variant shipping weight baseline is unavailable or incomplete (${shipObs.presence}).`;
-            continue;
-          }
-          if (!callerVariantTargetId || !isExactProductVariantGid(callerVariantTargetId)) {
-            blockedFields["native_shipping_weight"] =
-              "Missing or invalid caller variantTargetId for native_shipping_weight.";
-            continue;
-          }
-          if (
-            shipObs.variantTargetStatus !== "single_variant_verified" ||
-            !verifiedSingleVariantGid ||
-            shipObs.variantId !== verifiedSingleVariantGid ||
-            callerVariantTargetId !== verifiedSingleVariantGid
-          ) {
-            blockedFields["native_shipping_weight"] =
-              "Single-variant / inventory ownership is not verified for native_shipping_weight.";
-            continue;
-          }
-          if (typeof val !== "string" || !CANONICAL_DECIMAL_NUMBER_REGEX.test(val)) {
-            blockedFields["native_shipping_weight"] =
-              `Proposal for native_shipping_weight must be a canonical non-negative OUNCES decimal string (received "${String(val ?? "")}").`;
-            continue;
-          }
-          const weightSer = serializeVerifiedInventoryShippingWeightOunces({
-            value: Number(val),
-            unit: "OUNCES"
-          });
-          if (!weightSer.valid || weightSer.canonicalOuncesString !== val) {
-            blockedFields["native_shipping_weight"] =
-              weightSer.error ||
-              `Proposal for native_shipping_weight ("${val}") is not in canonical OUNCES decimal form.`;
-            continue;
-          }
-          if (
-            shipObs.presence === "present" &&
-            shipObs.shippingWeightUnit === "OUNCES" &&
-            shipObs.rawValue === val
-          ) {
-            unchanged.push("native_shipping_weight");
-            continue;
-          }
-          // Existing `executeStagedRepairMutationsAndReadBack` only accepts
-          // `shippingWeightInput` as `{ value: Number, unit: "OUNCES" }` or
-          // `null`, without a verified single-variant inventoryItemId write contract;
-          // block cleanly without manufacturing a parallel mutation.
-          blockedFields["native_shipping_weight"] =
-            "Unsupported writer adapter for single-variant native_shipping_weight write execution; no parallel or unverified inventory mutation is authored.";
+          evaluateFailClosedNativeShippingWeight(val);
           continue;
         }
 
         if (fullKey === "native_image_alt" || fullKey.startsWith("native_image_alts_")) {
+          if (
+            fullKey === "native_image_alt" &&
+            Object.prototype.hasOwnProperty.call(
+              collectedSubmission.conflictingNativeEntries,
+              "native_image_alt"
+            )
+          ) {
+            blockedFields["native_image_alt"] =
+              collectedSubmission.conflictingNativeEntries["native_image_alt"];
+            continue;
+          }
           if (!serverClonePolicyContext || fullKey !== "native_image_alt") {
             blockedFields[fullKey] =
               fullKey !== "native_image_alt"
@@ -2604,28 +2651,12 @@ export const action = async ({ request }) => {
           ns === "custom" &&
           canonicalDestinationKey === "custom.whole_product_weight_grams";
 
-        const isActiveCloneCustomException = Boolean(
-          serverClonePolicyContext &&
-            ns === "custom" &&
-            BENCH_V2_CLONE_TEST_UNLOCKABLE_POLICY_DESTINATIONS.has(
-              canonicalDestinationKey
-            ) &&
-            resolveEffectiveFieldContract(
-              canonicalDestinationKey,
-              serverClonePolicyContext
-            )?.isClonePolicyExceptionActive === true
-        );
-
-        if (
-          !isActiveCloneCustomException &&
-          isRetiredProductMetafieldDestination(ns, key, fullKey, canonicalDestinationKey)
-        ) {
+        if (isRetiredProductMetafieldDestination(ns, key, fullKey, canonicalDestinationKey)) {
             skippedKeys.push(fullKey);
             continue;
         }
 
         if (
-          !isActiveCloneCustomException &&
           ns === "custom" &&
           (key === "is_ooak" ||
             key === "stone_family" ||
@@ -2658,7 +2689,6 @@ export const action = async ({ request }) => {
         }
 
         if (
-          !isActiveCloneCustomException &&
           !ALLOWED_TAB3_KEYS.includes(key) &&
           !ALLOWED_TAB3_KEYS.includes(fullKey) &&
           !ALLOWED_TAB3_KEYS.includes(canonicalDestinationKey)
@@ -2672,7 +2702,7 @@ export const action = async ({ request }) => {
             continue;
         }
 
-        if ((isBenchV2OptIn || isWholeProductWeightGramsTarget || isActiveCloneCustomException) && !defsReadComplete) {
+        if ((isBenchV2OptIn || isWholeProductWeightGramsTarget) && !defsReadComplete) {
             blockedFields[fullKey] = `Live PRODUCT metafield definition read did not complete for ${canonicalDestinationKey}; reload product data before saving.`;
             continue;
         }
@@ -2716,7 +2746,7 @@ export const action = async ({ request }) => {
           def?.error ||
           null;
 
-        if ((isBenchV2OptIn || isWholeProductWeightGramsTarget || isActiveCloneCustomException) && destinationDefErr) {
+        if ((isBenchV2OptIn || isWholeProductWeightGramsTarget) && destinationDefErr) {
             blockedFields[fullKey] = `Definition or constraint error on ${canonicalDestinationKey}: ${destinationDefErr}`;
             continue;
         }
@@ -3122,6 +3152,80 @@ export const action = async ({ request }) => {
             attemptedDestinations.push(fullKey);
         } else {
             unchanged.push(fullKey);
+        }
+      }
+
+      // Explicitly block own supplied `nativeChanges.shippingWeight` when not handled
+      // by a valid `repairPlan["native_shipping_weight"]` entry so sanitized native
+      // shipping changes never vanish into `NO_CHANGES_REQUIRED`.
+      if (
+        hasSuppliedNativeShippingWeight &&
+        !hasValidRepairPlanShippingWeight &&
+        !Object.prototype.hasOwnProperty.call(blockedFields, "native_shipping_weight") &&
+        !unchanged.includes("native_shipping_weight")
+      ) {
+        evaluateFailClosedNativeShippingWeight(
+          collectedSubmission.submittedValuesByDestination["native_shipping_weight"]
+        );
+      }
+
+      // Explicitly block own supplied `nativeChanges.imageAlts` when malformed or not
+      // handled by a valid `repairPlan["native_image_alt"]` or valid per-image
+      // `repairPlan["native_image_alts_<MediaImageGid>"]` entry so sanitized native
+      // media alt changes never vanish into `NO_CHANGES_REQUIRED`.
+      if (hasSuppliedNativeImageAlts) {
+        if (!Array.isArray(nativeChanges.imageAlts)) {
+          if (!Object.prototype.hasOwnProperty.call(blockedFields, "native_image_alt")) {
+            blockedFields["native_image_alt"] =
+              collectedSubmission.conflictingNativeEntries["native_image_alt"] ||
+              "nativeChanges.imageAlts must be an array when provided.";
+          }
+        } else if (
+          !hasValidRepairPlanMediaAltCollection &&
+          !Object.prototype.hasOwnProperty.call(blockedFields, "native_image_alt")
+        ) {
+          for (let i = 0; i < nativeChanges.imageAlts.length; i += 1) {
+            const imgItem = nativeChanges.imageAlts[i];
+            const isValidItemObj = isPlainRecordObject(imgItem);
+            const mediaKeySuffix =
+              imgItem && typeof imgItem.imageId === "string"
+                ? imgItem.imageId.trim()
+                : `index_${i}`;
+            const hasExactGid = Boolean(
+              isValidItemObj &&
+                typeof imgItem.imageId === "string" &&
+                isExactMediaImageGid(mediaKeySuffix)
+            );
+            const mediaKey = `native_image_alts_${mediaKeySuffix}`;
+
+            const hasValidPlanEntryForItem = Boolean(
+              hasExactGid &&
+                isPlainRecordObject(repairPlan) &&
+                Object.prototype.hasOwnProperty.call(repairPlan, mediaKey) &&
+                typeof repairPlan[mediaKey] === "string"
+            );
+
+            if (
+              hasValidPlanEntryForItem &&
+              Object.prototype.hasOwnProperty.call(blockedFields, mediaKey)
+            ) {
+              continue;
+            }
+
+            if (!Object.prototype.hasOwnProperty.call(blockedFields, mediaKey)) {
+              if (!isValidItemObj || !hasExactGid || typeof imgItem.altText !== "string") {
+                blockedFields[mediaKey] =
+                  `Malformed nativeChanges.imageAlts entry at index ${i}: expected plain object with exact MediaImage GID "imageId" and string "altText".`;
+              } else if (!serverClonePolicyContext) {
+                blockedFields[mediaKey] =
+                  `Blocked nativeChanges.imageAlts write for "${mediaKeySuffix}": media alt writes are read-only unless authorized on Stage Test clone with allowClonePolicyHeldFields === true using canonical destination "native_image_alt".`;
+              } else {
+                blockedFields[mediaKey] =
+                  cloneMediaIsolationCheck.reason ||
+                  `Blocked nativeChanges.imageAlts write for "${mediaKeySuffix}": direct per-image writes are not supported and server-side clone/source MediaImage isolation is not verified.`;
+              }
+            }
+          }
         }
       }
 

@@ -47,23 +47,41 @@ export function isExactMediaImageGid(value) {
 }
 
 /**
--Resolves an observation context normalized to the snapshot's verified `productId`
--(when `context` omits `productId`, inherits `snapshotProductId` only if exact; if
--`context.productId` is explicitly supplied and mismatches `snapshotProductId`,
--preserves the mismatch so `isClonePolicyHeldExceptionContextActive` fails closed).
+- Resolves an observation context strictly bound to the snapshot's verified `productId`.
+- - Returns `null` fail-closed if `snapshotProductId` is missing or not an exact Product GID.
+- - When `rawContext` omits `productId` (`undefined` or absent), inherits exact `snapshotProductId`.
+- - When `rawContext` explicitly supplies `productId` (including `null`, non-string, untrimmed,
+-   or any other product GID) that does not strictly equal `snapshotProductId`, returns `null`
+-   so stale or cross-product caller contexts can NEVER unlock clone policy authority.
  */
 function buildEffectiveObservationContext(snapshotProductId, rawContext = null) {
-  if (rawContext === null || rawContext === undefined || typeof rawContext !== "object" || Array.isArray(rawContext)) {
+  if (!isExactProductGid(snapshotProductId)) {
+    return null;
+  }
+  if (
+    rawContext === null ||
+    rawContext === undefined ||
+    typeof rawContext !== "object" ||
+    Array.isArray(rawContext)
+  ) {
     return null;
   }
   const hasExplicitProductId =
     Object.prototype.hasOwnProperty.call(rawContext, "productId") &&
-    rawContext.productId !== undefined &&
-    rawContext.productId !== null;
+    rawContext.productId !== undefined;
+
+  if (hasExplicitProductId) {
+    if (
+      typeof rawContext.productId !== "string" ||
+      rawContext.productId !== snapshotProductId
+    ) {
+      return null;
+    }
+  }
 
   return {
     ...rawContext,
-    productId: hasExplicitProductId ? rawContext.productId : snapshotProductId
+    productId: snapshotProductId
   };
 }
 
@@ -1471,11 +1489,14 @@ export function buildBaselineObservation(
             ? singleVariantEdgeNode.price
             : undefined;
 
+      // Verify price and single-variant completeness directly rather than relying
+      // on global `nt.isComplete`, so unrelated unverified `shippingWeight` or
+      // `media` flags cannot block ordinary single-variant `native_price` saves.
       const isNativePriceUnverified =
-        nt.isComplete !== true ||
         Boolean(nt.loadError) ||
         unverifiedNative.includes("price") ||
-        unverifiedNative.includes("variants");
+        unverifiedNative.includes("variants") ||
+        nt.variants?.pageInfo?.hasNextPage === true;
 
       if (isNativePriceUnverified || rawNativePrice === undefined) {
         return makeNativePriceUnavailable(
@@ -1794,7 +1815,11 @@ export function buildBaselineObservation(
       isNativeFieldUnverified = unverifiedNative.includes("seo");
       rawNative = nt.seo?.description;
     } else if (contract.destinationKey === "native_shipping_weight") {
-      isNativeFieldUnverified = nt.isComplete !== true || Boolean(nt.loadError);
+      isNativeFieldUnverified =
+        nt.isComplete !== true ||
+        Boolean(nt.loadError) ||
+        unverifiedNative.includes("variants") ||
+        unverifiedNative.includes("shippingWeight");
       rawNative = nt.shippingWeight;
     }
 

@@ -5,10 +5,12 @@
 
 import React, { useState, useCallback } from "react";
 import {
+  isExactProductGid,
   isParkedOrProtectedDrawerId,
   isProtectedOnlyDrawerId,
   isDrawerLockedInContext,
   getEffectiveDrawerGroups,
+  resolveEffectiveFieldContract,
   buildContractPolicyContext,
   isManualOnlyNoAiDestination
 } from "./bench-v2.contract.jsx";
@@ -65,6 +67,87 @@ function resolveValidatedDrawersViewPolicyContext({
     rawPolicyContext,
     rawAllowClonePolicyHeldFields
   );
+}
+
+function isEvaluatedRowAlignedWithPolicyContext(row, effectivePolicyContext) {
+  const destKey = row?.contract?.destinationKey;
+  if (
+    !row ||
+    typeof row !== "object" ||
+    typeof destKey !== "string" ||
+    !row.baselineObservation ||
+    typeof row.baselineObservation !== "object"
+  ) {
+    return false;
+  }
+
+  const expectedContract = resolveEffectiveFieldContract(
+    destKey,
+    effectivePolicyContext
+  );
+  if (!expectedContract) {
+    return false;
+  }
+
+  return (
+    row.contract.isWritableInBatch1 === expectedContract.isWritableInBatch1 &&
+    Boolean(row.contract.isClonePolicyExceptionActive) ===
+      Boolean(expectedContract.isClonePolicyExceptionActive)
+  );
+}
+
+function areEvaluatedDrawerGroupsAlignedWithPolicyContext(
+  drawerGroups,
+  effectivePolicyContext
+) {
+  if (!Array.isArray(drawerGroups)) {
+    return false;
+  }
+
+  for (let i = 0; i < drawerGroups.length; i += 1) {
+    const drawer = drawerGroups[i];
+    if (
+      !drawer ||
+      typeof drawer !== "object" ||
+      typeof drawer.drawerId !== "string" ||
+      !Array.isArray(drawer.evaluatedRows) ||
+      !Array.isArray(drawer.visibleRows)
+    ) {
+      return false;
+    }
+
+    if (
+      typeof drawer.isLockedInContext === "boolean" &&
+      drawer.isLockedInContext !==
+        isDrawerLockedInContext(drawer.drawerId, effectivePolicyContext)
+    ) {
+      return false;
+    }
+
+    for (let r = 0; r < drawer.evaluatedRows.length; r += 1) {
+      if (
+        !isEvaluatedRowAlignedWithPolicyContext(
+          drawer.evaluatedRows[r],
+          effectivePolicyContext
+        )
+      ) {
+        return false;
+      }
+    }
+
+    for (let v = 0; v < drawer.visibleRows.length; v += 1) {
+      if (
+        !isEvaluatedRowAlignedWithPolicyContext(
+          drawer.visibleRows[v],
+          effectivePolicyContext
+        )
+      ) {
+        return false;
+      }
+    }
+  }
+
+  return true;
 }
 
 function formatExactLoadedBaselineForDrawerCopy(row) {
@@ -548,16 +631,44 @@ export function BenchV2DrawersView({
 
   const resolvedDrawerGroupsForView = React.useMemo(() => {
     const baseGroups = Array.isArray(visibleDrawerGroups) ? visibleDrawerGroups : [];
+
+    // Primary path: caller already ran evaluateAndFilterBenchV2Drawers under the
+    // matching effectivePolicyContext. Reuse the single authoritative evaluation
+    // directly with zero redundant re-evaluation and zero contract-only remapping.
+    if (
+      areEvaluatedDrawerGroupsAlignedWithPolicyContext(
+        baseGroups,
+        effectivePolicyContext
+      )
+    ) {
+      return baseGroups;
+    }
+
     const hasWorkingStateInputs = Boolean(
       currentProposedMap &&
         typeof currentProposedMap === "object" &&
         !Array.isArray(currentProposedMap)
     );
+    const hasRawUnevaluatedDrawers = baseGroups.some(
+      (drawer) =>
+        !drawer ||
+        typeof drawer !== "object" ||
+        !Array.isArray(drawer.evaluatedRows) ||
+        !Array.isArray(drawer.visibleRows)
+    );
 
-    if (hasWorkingStateInputs && isExactProductGid(activeProductId)) {
-      const targetGroupIds = new Set(
-        baseGroups.map((g) => g?.drawerId).filter(Boolean)
-      );
+    // Authoritative fallback path: when a caller supplies raw/unevaluated drawers
+    // or drawers evaluated under a different policyContext, re-evaluate through
+    // evaluateAndFilterBenchV2Drawers so contract, observation, validation,
+    // approval, and actionable scan metadata remain strictly consistent.
+    if (
+      isExactProductGid(activeProductId) &&
+      (hasWorkingStateInputs || hasRawUnevaluatedDrawers)
+    ) {
+      const targetGroupIds =
+        activeFilter === "All"
+          ? new Set(baseGroups.map((g) => g?.drawerId).filter(Boolean))
+          : new Set();
       const sourceGroups = getEffectiveDrawerGroups(effectivePolicyContext).filter(
         (g) => targetGroupIds.size === 0 || targetGroupIds.has(g.drawerId)
       );
@@ -565,7 +676,7 @@ export function BenchV2DrawersView({
       const evaluated = evaluateAndFilterBenchV2Drawers({
         activeProductId,
         currentBaseline,
-        currentProposedMap,
+        currentProposedMap: hasWorkingStateInputs ? currentProposedMap : {},
         currentAiAlternativesMap:
           currentAiAlternativesMap && typeof currentAiAlternativesMap === "object"
             ? currentAiAlternativesMap
@@ -596,40 +707,13 @@ export function BenchV2DrawersView({
       return evaluated.visibleDrawerGroups;
     }
 
-    if (!effectivePolicyContext) {
-      return baseGroups;
+    // Fail-closed: never perform a contract-only remap that decouples contract
+    // writability from observation, validation, and approval metadata.
+    if (hasRawUnevaluatedDrawers) {
+      return [];
     }
 
-    return baseGroups.map((drawer) => {
-      const effectiveGroup = getEffectiveDrawerGroups(effectivePolicyContext).find(
-        (g) => g.drawerId === drawer.drawerId
-      );
-      const effectiveContractByDest = new Map(
-        (effectiveGroup?.fields || []).map((f) => [f.destinationKey, f])
-      );
-      const remapRow = (row) => {
-        const destKey = row?.contract?.destinationKey;
-        const projContract = destKey ? effectiveContractByDest.get(destKey) : null;
-        if (!projContract || projContract === row.contract) return row;
-        return {
-          ...row,
-          contract: projContract
-        };
-      };
-      return {
-        ...drawer,
-        isLockedInContext: isDrawerLockedInContext(
-          drawer.drawerId,
-          effectivePolicyContext
-        ),
-        evaluatedRows: Array.isArray(drawer.evaluatedRows)
-          ? drawer.evaluatedRows.map(remapRow)
-          : [],
-        visibleRows: Array.isArray(drawer.visibleRows)
-          ? drawer.visibleRows.map(remapRow)
-          : []
-      };
-    });
+    return baseGroups;
   }, [
     visibleDrawerGroups,
     currentProposedMap,
@@ -882,8 +966,8 @@ export function BenchV2DrawersView({
           const isLockedParkedOrProtectedDrawer =
             isProtectedDrawer ||
             (isParkedOrProtectedDrawerId(drawer.drawerId) &&
-              !hasWritableRowInDrawer &&
-              isDrawerLockedInContext(drawer.drawerId, effectivePolicyContext));
+              (isDrawerLockedInContext(drawer.drawerId, effectivePolicyContext) ||
+                !hasWritableRowInDrawer));
 
           const hasWritableShopifyRefInDrawer = evaluatedRows.some(
             (r) => r.contract.namespace === "shopify" && r.contract.isWritableInBatch1 === true

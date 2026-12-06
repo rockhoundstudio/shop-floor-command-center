@@ -18,11 +18,16 @@ import {
   BENCH_V2_CLONE_POLICY_EXCEPTION_FLAG_FIELD,
   BENCH_V2_CLONE_TEST_UNLOCKABLE_POLICY_DESTINATIONS,
   buildContractPolicyContext,
+  isDrawerLockedInContext,
   resolveEffectiveFieldContract,
   isDestinationWritableForContext,
   isManualMeasurementDestination,
   isManualOnlyNoAiDestination,
-  isExactProductGid
+  isExactProductGid,
+  buildBaselineObservation,
+  checkExistingWriterStringFidelity,
+  validateBatch1ProposedValue,
+  isKeepOriginalRecordValid
 } from "./bench-v2.contract.jsx";
 import {
   evaluateActionableScanProposalMeta,
@@ -374,9 +379,12 @@ export function useBenchV2LiveTelemetryPublisher({
       const nextRevision = benchRevisionRef.current;
       const nowIso = new Date().toISOString();
 
-      // Clear prior product acknowledgment digest because the slot is being cleared;
-      // keep slot exposure as "exposed_unconfirmed" until the server confirms clear.
+      // Invalidate local acknowledgment digests and ack metadata synchronously
+      // when dispatching a slot clear so returning to a prior product cannot
+      // advertise cleared reportId/revision/timestamps; keep slot exposure as
+      // "exposed_unconfirmed" until the server confirms clear.
       lastAckFingerprintByProductRef.current.clear();
+      lastAckMetaByProductRef.current.clear();
       slotExposureStateRef.current = "exposed_unconfirmed";
 
       const currentProdForUi = activeProductIdRef.current || null;
@@ -624,6 +632,10 @@ export function useBenchV2LiveTelemetryPublisher({
       const drawer = evaluatedDrawerGroups[dIdx];
       const sectionTitle = plainDrawerTitles?.[drawer.drawerId] || drawer.heading;
       const drawerFieldKeys = [];
+      const isDrawerAlignedWithPolicyContext =
+        typeof drawer.isLockedInContext !== "boolean" ||
+        drawer.isLockedInContext ===
+          isDrawerLockedInContext(drawer.drawerId, effectivePolicyContext);
 
       for (let rIdx = 0; rIdx < drawer.evaluatedRows.length; rIdx += 1) {
         const row = drawer.evaluatedRows[rIdx];
@@ -659,6 +671,30 @@ export function useBenchV2LiveTelemetryPublisher({
         const contract =
           resolveEffectiveFieldContract(destKey, effectivePolicyContext) ||
           rawContract;
+        const isRowContractAligned = Boolean(
+          rawContract &&
+            contract &&
+            rawContract.destinationKey === contract.destinationKey &&
+            rawContract.owner === contract.owner &&
+            rawContract.batchStage === contract.batchStage &&
+            rawContract.writeCapability === contract.writeCapability &&
+            rawContract.isWritableInBatch1 === contract.isWritableInBatch1 &&
+            Boolean(rawContract.isClonePolicyExceptionActive) ===
+              Boolean(contract.isClonePolicyExceptionActive) &&
+            (rawContract.clonePolicyExceptionProductId || null) ===
+              (contract.clonePolicyExceptionProductId || null)
+        );
+        const isObsProductAligned = Boolean(
+          !obs ||
+            obs.evidenceAvailable !== true ||
+            (typeof obs.signature === "string" &&
+              obs.signature.startsWith(`${activeProductId}::`))
+        );
+        const isRowAlignedWithEffectiveContext = Boolean(
+          isDrawerAlignedWithPolicyContext &&
+            isRowContractAligned &&
+            isObsProductAligned
+        );
         const isWritableInCtx = isDestinationWritableForContext(
           contract,
           effectivePolicyContext
@@ -710,35 +746,147 @@ export function useBenchV2LiveTelemetryPublisher({
           activeSaveReportForCurrentProduct?.unconfirmedDestinations?.includes(destKey)
         );
 
+        const effectiveObsForScanMeta = isRowAlignedWithEffectiveContext
+          ? obs
+          : hasMatchedBaseline
+            ? buildBaselineObservation(currentBaseline, destKey, effectivePolicyContext)
+            : obs;
+
         const resolvedConfirmedCategoryIneligible =
+          isRowAlignedWithEffectiveContext &&
           typeof isConfirmedCategoryIneligible === "boolean"
             ? isConfirmedCategoryIneligible
             : isRowConfirmedCategoryIneligible({
                 contract,
-                baselineObservation: obs,
+                baselineObservation: effectiveObsForScanMeta,
                 currentBaseline,
                 activeProductId
               });
 
-        const resolvedActionableScanMeta =
-          rawActionableScanMetaFromRow !== undefined && !effectivePolicyContext
-            ? rawActionableScanMetaFromRow
-            : evaluateActionableScanProposalMeta({
-                contract,
-                baselineObservation: obs,
-                hasProposalKey,
-                proposedValue,
-                scanProposalMeta,
-                verifiedInLastSave: Boolean(!hasProposalKey && verifiedInLastRepair),
-                currentBaseline,
-                activeProductId,
-                isConfirmedCategoryIneligible: resolvedConfirmedCategoryIneligible,
-                heldAiAlternative,
-                isApproved,
-                isKeepOriginal,
-                hasSaveErrorOrConflict,
+        let resolvedActionableScanMeta;
+        if (
+          isRowAlignedWithEffectiveContext &&
+          rawActionableScanMetaFromRow !== undefined
+        ) {
+          resolvedActionableScanMeta = rawActionableScanMetaFromRow;
+        } else {
+          const fallbackKeepOrigRec = currentKeepOriginalMap?.[destKey] || null;
+          const fallbackStagedKeepOriginal = Boolean(
+            hasProposalKey &&
+              typeof proposedValue === "string" &&
+              proposedValue.trim() !== "" &&
+              (isRowAlignedWithEffectiveContext
+                ? isKeepOriginal
+                : isKeepOriginalRecordValid({
+                    keepOriginalRecord: fallbackKeepOrigRec,
+                    productId: activeProductId,
+                    destinationKey: destKey,
+                    currentProposedValue: proposedValue,
+                    baselineSnapshot: currentBaseline,
+                    policyContext: effectivePolicyContext
+                  }))
+          );
+          const rawUnstagedScanCandidateValue =
+            !hasProposalKey &&
+            scanProposalMeta &&
+            typeof scanProposalMeta === "object" &&
+            !Array.isArray(scanProposalMeta) &&
+            typeof scanProposalMeta.value === "string"
+              ? scanProposalMeta.value.trim()
+              : "";
+          const hasValidKeepOriginalForScanCandidate = Boolean(
+            !hasProposalKey &&
+              rawUnstagedScanCandidateValue !== "" &&
+              isKeepOriginalRecordValid({
+                keepOriginalRecord: fallbackKeepOrigRec,
+                productId: activeProductId,
+                destinationKey: destKey,
+                currentProposedValue: rawUnstagedScanCandidateValue,
+                baselineSnapshot: currentBaseline,
                 policyContext: effectivePolicyContext
-              });
+              })
+          );
+          const hasAnyKeepOriginalDecision = Boolean(
+            fallbackStagedKeepOriginal ||
+              hasValidKeepOriginalForScanCandidate ||
+              (isRowAlignedWithEffectiveContext && isKeepOriginal)
+          );
+
+          const rawFallbackActionableScanMeta = evaluateActionableScanProposalMeta({
+            contract,
+            baselineObservation: effectiveObsForScanMeta,
+            hasProposalKey,
+            proposedValue,
+            scanProposalMeta,
+            verifiedInLastSave: Boolean(!hasProposalKey && verifiedInLastRepair),
+            currentBaseline,
+            activeProductId,
+            isConfirmedCategoryIneligible: resolvedConfirmedCategoryIneligible,
+            heldAiAlternative,
+            isApproved,
+            isKeepOriginal: hasAnyKeepOriginalDecision,
+            hasSaveErrorOrConflict,
+            policyContext: effectivePolicyContext
+          });
+
+          const unstagedCandidateValue =
+            !hasProposalKey &&
+            rawFallbackActionableScanMeta &&
+            typeof rawFallbackActionableScanMeta.candidateValue === "string"
+              ? rawFallbackActionableScanMeta.candidateValue.trim()
+              : "";
+          const isKeepOriginalForUnstagedCandidate = Boolean(
+            !hasProposalKey &&
+              unstagedCandidateValue !== "" &&
+              hasValidKeepOriginalForScanCandidate
+          );
+          const effectiveFallbackIsKeepOriginal = Boolean(
+            fallbackStagedKeepOriginal ||
+              isKeepOriginalForUnstagedCandidate ||
+              (isRowAlignedWithEffectiveContext && isKeepOriginal)
+          );
+
+          const fallbackFidelityCheck =
+            hasProposalKey && typeof proposedValue === "string" && proposedValue !== ""
+              ? isRowAlignedWithEffectiveContext &&
+                fidelityCheck &&
+                typeof fidelityCheck.faithful === "boolean"
+                ? fidelityCheck
+                : checkExistingWriterStringFidelity(proposedValue)
+              : { faithful: true, reason: null };
+
+          const fallbackValidation =
+            hasProposalKey &&
+            typeof proposedValue === "string" &&
+            proposedValue.trim() !== ""
+              ? isRowAlignedWithEffectiveContext &&
+                validation &&
+                typeof validation.valid === "boolean"
+                ? validation
+                : validateBatch1ProposedValue({
+                    productId: activeProductId,
+                    destinationKey: destKey,
+                    proposedValue,
+                    baselineSnapshot: currentBaseline,
+                    allowExplicitReferenceListReplacement: Boolean(
+                      row.allowExplicitReferenceListReplacement
+                    ),
+                    policyContext: effectivePolicyContext
+                  })
+              : null;
+
+          const hasValidStagedProposal = Boolean(
+            hasProposalKey &&
+              fallbackValidation?.valid === true &&
+              !fallbackValidation?.isUnchangedFromStored &&
+              fallbackFidelityCheck.faithful === true
+          );
+
+          resolvedActionableScanMeta =
+            effectiveFallbackIsKeepOriginal || hasValidStagedProposal
+              ? null
+              : rawFallbackActionableScanMeta;
+        }
 
         const hasActionableUnresolvedScanCandidate = Boolean(
           !regMeta.isParkedExcluded &&
@@ -1644,10 +1792,6 @@ export function useBenchV2LiveTelemetryPublisher({
     activeClearRequestTokenRef.current = null;
     isSyncInFlightRef.current = true;
 
-    // Mark slot exposure BEFORE fetch() because a dispatched request can
-    // still reach/store on the server even if aborted later on the client.
-    slotExposureStateRef.current = "exposed_unconfirmed";
-    exposedProductIdRef.current = targetProductId;
     lastErrorByProductRef.current.delete(targetProductId);
 
     benchRevisionRef.current = Math.max(1, benchRevisionRef.current + 1);
@@ -1669,6 +1813,15 @@ export function useBenchV2LiveTelemetryPublisher({
         }
       }
     }, TELEMETRY_SYNC_TIMEOUT_MS);
+
+    const isStillCurrentRequest = () =>
+      Boolean(
+        isMountedRef.current &&
+          benchSessionIdRef.current === targetSessionId &&
+          activeProductIdRef.current === targetProductId &&
+          !isSwitchingSelectedProductRef.current &&
+          activeSyncRequestTokenRef.current === requestToken
+      );
 
     const postOnce = async (revisionToSend) => {
       const fullSnapshotObj = {
@@ -1733,6 +1886,19 @@ export function useBenchV2LiveTelemetryPublisher({
         };
       }
 
+      if (!isStillCurrentRequest()) {
+        return {
+          supersededBeforeDispatch: true
+        };
+      }
+
+      // Mark slot exposure immediately before actual fetch() dispatch so
+      // local pre-dispatch oversize rejections preserve prior server-slot
+      // ownership while any dispatched request can still be cleared on
+      // product switch or unmount even if aborted or timed out.
+      slotExposureStateRef.current = "exposed_unconfirmed";
+      exposedProductIdRef.current = targetProductId;
+
       const response = await fetch(TELEMETRY_ENDPOINT_PATH, {
         method: "POST",
         credentials: "same-origin",
@@ -1762,15 +1928,6 @@ export function useBenchV2LiveTelemetryPublisher({
       };
     };
 
-    const isStillCurrentRequest = () =>
-      Boolean(
-        isMountedRef.current &&
-          benchSessionIdRef.current === targetSessionId &&
-          activeProductIdRef.current === targetProductId &&
-          !isSwitchingSelectedProductRef.current &&
-          activeSyncRequestTokenRef.current === requestToken
-      );
-
     try {
       let attemptRes = await postOnce(activeRevision);
 
@@ -1778,6 +1935,7 @@ export function useBenchV2LiveTelemetryPublisher({
       // request is still the active un-superseded sync request.
       if (
         isStillCurrentRequest() &&
+        !attemptRes.supersededBeforeDispatch &&
         !attemptRes.localOversize &&
         attemptRes.httpStatus === 409 &&
         attemptRes.parsedJson?.code === "stale_bench_revision" &&
@@ -1790,13 +1948,11 @@ export function useBenchV2LiveTelemetryPublisher({
         attemptRes = await postOnce(activeRevision);
       }
 
-      if (!isStillCurrentRequest()) {
+      if (!isStillCurrentRequest() || attemptRes.supersededBeforeDispatch) {
         return;
       }
 
       if (attemptRes.localOversize) {
-        slotExposureStateRef.current = "never_dispatched";
-        exposedProductIdRef.current = null;
         lastErrorByProductRef.current.set(targetProductId, {
           code: "payload_too_large_unclipped",
           message: attemptRes.message

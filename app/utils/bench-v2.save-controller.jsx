@@ -14,7 +14,6 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { useFetcher } from "react-router";
 import {
-  BENCH_V2_BATCH_1_WRITABLE_DESTINATIONS,
   BENCH_V2_CONNECTED_VARIANT_DESTINATIONS,
   BENCH_V2_CONNECTED_NATIVE_PRODUCT_DESTINATIONS,
   BENCH_V2_WRITER_OPT_IN_FIELD,
@@ -23,6 +22,9 @@ import {
   BENCH_V2_APPROVAL_PRECONDITIONS_FIELD,
   BENCH_V2_EXECUTION_MODE_FIELD,
   BENCH_V2_EXECUTION_MODES,
+  buildContractPolicyContext,
+  resolveEffectiveFieldContract,
+  isDestinationWritableForContext,
   checkExistingWriterStringFidelity,
   isExactProductVariantGid,
   getFieldContractByDestination,
@@ -144,11 +146,11 @@ export function useBenchV2SaveController({
   );
 
   /**
-   * Honest stage-aware cancellation inspection / notice helper.
-   * - Before dispatch: unchecking Approve or Reset to Saved prevents any store write.
-   * - While `isWriterBusy` (request in flight): explicitly reports that an already-sent
-   *   HTTP POST or Shopify mutation CANNOT be rolled back or cancelled in the browser
-   *   (no universal Undo) and never clears drafts or triggers a retry.
+- Honest stage-aware cancellation inspection / notice helper.
+- - Before dispatch: unchecking Approve or Reset to Saved prevents any store write.
+- - While `isWriterBusy` (request in flight): explicitly reports that an already-sent
+-   HTTP POST or Shopify mutation CANNOT be rolled back or cancelled in the browser
+-   (no universal Undo) and never clears drafts or triggers a retry.
    */
   const inspectSaveCancellationBounds = useCallback(
     ({ showBannerIfInFlight = false } = {}) => {
@@ -505,6 +507,13 @@ export function useBenchV2SaveController({
         : null;
 
     const canConfirmClientSideVerifiedDest = (vDest) => {
+      if (
+        vDest === "native_shipping_weight" ||
+        vDest === "native_image_alt" ||
+        (typeof vDest === "string" && vDest.startsWith("native_image_alts_"))
+      ) {
+        return false;
+      }
       const contract = getFieldContractByDestination(vDest);
       if (vDest === "native_price") {
         if (!returnedNativeTargets) return false;
@@ -1127,6 +1136,16 @@ export function useBenchV2SaveController({
       return;
     }
 
+    // Derive fail-closed clone policy exception context ONLY when activeProductId
+    // matches the authorized Stage Test clone AND validated testExecutionContext
+    // explicitly specifies strict boolean `allowClonePolicyHeldFields === true`.
+    const effectivePolicyContext =
+      isTestContextActive &&
+      parsedContext.contextValid &&
+      parsedContext.context?.allowClonePolicyHeldFields === true
+        ? buildContractPolicyContext(activeProductId, null, true)
+        : null;
+
     const approvalEntries = Object.entries(currentApprovalsMap || {});
     if (approvalEntries.length === 0) {
       setClientPrevalidationBanner({
@@ -1159,11 +1178,12 @@ export function useBenchV2SaveController({
     };
 
     for (const [destKey, approvalRec] of approvalEntries) {
-      const contract = getFieldContractByDestination(destKey);
+      const contract = effectivePolicyContext
+        ? resolveEffectiveFieldContract(destKey, effectivePolicyContext)
+        : getFieldContractByDestination(destKey);
       if (
         !contract ||
-        !contract.isWritableInBatch1 ||
-        !BENCH_V2_BATCH_1_WRITABLE_DESTINATIONS.has(destKey)
+        !isDestinationWritableForContext(contract, effectivePolicyContext)
       ) {
         recordLocalPreflightBlock(
           destKey,
@@ -1188,7 +1208,8 @@ export function useBenchV2SaveController({
           productId: activeProductId,
           destinationKey: destKey,
           currentProposedValue,
-          baselineSnapshot: currentBaseline
+          baselineSnapshot: currentBaseline,
+          policyContext: effectivePolicyContext
         })
       ) {
         recordLocalPreflightBlock(
@@ -1209,7 +1230,8 @@ export function useBenchV2SaveController({
         destinationKey: destKey,
         proposedValue: currentProposedValue,
         baselineSnapshot: currentBaseline,
-        allowExplicitReferenceListReplacement: allowExplicitReplacement
+        allowExplicitReferenceListReplacement: allowExplicitReplacement,
+        policyContext: effectivePolicyContext
       });
 
       if (!validation.valid) {
@@ -1291,7 +1313,8 @@ export function useBenchV2SaveController({
         allowExplicitReferenceListReplacement: allowExplicitReplacement,
         rawProposalEntry: rawPropEntry,
         proposedMapForProduct: currentProposedMap,
-        keepOriginalMapForProduct: currentKeepOriginalMap
+        keepOriginalMapForProduct: currentKeepOriginalMap,
+        policyContext: effectivePolicyContext
       });
 
       if (!stillValidApproval) {
@@ -1384,25 +1407,34 @@ export function useBenchV2SaveController({
         };
       }
 
-      if (contract.owner === "PRODUCTVARIANT") {
+      const isNativeShippingWeightDest =
+        contract.owner === "INVENTORYITEM" &&
+        contract.namespace === "native" &&
+        destKey === "native_shipping_weight";
+
+      if (contract.owner === "PRODUCTVARIANT" || isNativeShippingWeightDest) {
         const obsVariantId = validation.baselineObservation?.variantId || null;
         const baselinePrimaryVariantId = currentBaseline?.primaryVariantId || null;
         const isNativeVariantPriceDest =
-          contract.namespace === "native" && destKey === "native_price";
+          contract.owner === "PRODUCTVARIANT" &&
+          contract.namespace === "native" &&
+          destKey === "native_price";
 
-        if (isNativeVariantPriceDest) {
+        if (isNativeVariantPriceDest || isNativeShippingWeightDest) {
           if (
             currentBaseline?.variantsReadComplete !== true ||
             currentBaseline?.variantTargetStatus !== "single_variant_verified" ||
             !isExactProductVariantGid(baselinePrimaryVariantId) ||
             !isExactProductVariantGid(obsVariantId) ||
             obsVariantId !== baselinePrimaryVariantId ||
-            approvalRec?.owner !== "PRODUCTVARIANT" ||
+            approvalRec?.owner !== contract.owner ||
             approvalRec?.variantId !== baselinePrimaryVariantId
           ) {
             recordLocalPreflightBlock(
               destKey,
-              "Single-variant target identity is not verified for this price approval. Reload product data and re-approve."
+              isNativeShippingWeightDest
+                ? "Single-variant target identity is not verified for this shipping weight approval. Reload product data and re-approve."
+                : "Single-variant target identity is not verified for this price approval. Reload product data and re-approve."
             );
             continue;
           }
@@ -1427,7 +1459,7 @@ export function useBenchV2SaveController({
         if (requiredVariantTargetId && requiredVariantTargetId !== baselinePrimaryVariantId) {
           recordLocalPreflightBlock(
             destKey,
-            `Conflicting variantTargetId detected across approved variant fields (${requiredVariantTargetId} vs. ${baselinePrimaryVariantId}).`
+            `Conflicting variantTargetId detected across approved variant/inventory fields (${requiredVariantTargetId} vs. ${baselinePrimaryVariantId}).`
           );
           continue;
         }
