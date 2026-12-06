@@ -194,6 +194,13 @@ async function fetchAllProducts(graphql) {
   return allProducts;
 }
 
+export async function metaInjectorLoader({ request }) {
+  const { admin } = await authenticate.admin(request);
+  const products = await fetchAllProducts(admin.graphql);
+  console.log("PRODUCTS LOADED:", products.length, products.slice(0,3).map(p => p.title));
+  return json({ products, pageInfo: { hasNextPage: false, endCursor: null } });
+}
+
 export async function loader({ request }) {
   const { admin } = await authenticate.admin(request);
   const products = await fetchAllProducts(admin.graphql);

@@ -6,7 +6,7 @@ import {
 } from "@shopify/polaris";
 
 // --- IMPORT THE ENGINE (Loader & Action) ---
-import { loader as engineLoader, action as engineAction } from "../utils/meta-injector.loader.jsx";
+import { metaInjectorLoader as engineLoader, action as engineAction } from "../utils/meta-injector.loader.jsx";
 
 // --- IMPORT OPERATIONS MATRIX ---
 import { OperationsMatrixTab } from "./app.meta-injector.matrix.jsx";
