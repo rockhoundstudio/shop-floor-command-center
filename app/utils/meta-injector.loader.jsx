@@ -59,6 +59,27 @@ const GET_PRODUCTS_QUERY = `
   }
 `;
 
+const GET_META_INJECTOR_PAGE_PRODUCTS_QUERY = `
+  query GetMetaInjectorPageProducts($cursor: String) {
+    products(first: 50, after: $cursor) {
+      pageInfo { hasNextPage endCursor }
+      edges {
+        node {
+          id
+          title
+          images(first: 1) {
+            edges {
+              node {
+                url
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+`;
+
 const GET_METAFIELD_DEFINITIONS_QUERY = `
   query GetMetafieldDefinitions {
     metafieldDefinitions(first: 50, ownerType: PRODUCT, namespace: "custom") {
@@ -194,9 +215,90 @@ async function fetchAllProducts(graphql) {
   return allProducts;
 }
 
+async function fetchMetaInjectorPageProducts(graphql) {
+  let allProducts = [];
+  let cursor = null;
+  let hasNextPage = true;
+  const seenCursors = new Set();
+
+  while (hasNextPage) {
+    const response = await graphql(GET_META_INJECTOR_PAGE_PRODUCTS_QUERY, {
+      variables: { cursor }
+    });
+    if (!response || typeof response.json !== "function") {
+      throw new Error("Invalid GraphQL response while loading Meta Injector page products.");
+    }
+    const payload = await response.json();
+
+    if (payload?.errors) {
+      const errList = Array.isArray(payload.errors) ? payload.errors : [payload.errors];
+      if (errList.length > 0) {
+        const errMsg = errList
+          .map(e => (e && typeof e.message === "string" ? e.message.trim() : String(e || "")))
+          .filter(Boolean)
+          .join("; ");
+        throw new Error(
+          `GraphQL error loading Meta Injector page products: ${errMsg || "Unspecified GraphQL error"}`
+        );
+      }
+    }
+
+    const productsConnection = payload?.data?.products;
+    if (
+      !productsConnection ||
+      typeof productsConnection !== "object" ||
+      !Array.isArray(productsConnection.edges) ||
+      !productsConnection.pageInfo ||
+      typeof productsConnection.pageInfo !== "object" ||
+      typeof productsConnection.pageInfo.hasNextPage !== "boolean"
+    ) {
+      throw new Error(
+        "Missing or invalid products connection data while loading Meta Injector page products."
+      );
+    }
+
+    const pageNodes = productsConnection.edges.map(edge => {
+      if (
+        !edge ||
+        !edge.node ||
+        typeof edge.node !== "object" ||
+        typeof edge.node.id !== "string" ||
+        !edge.node.id ||
+        typeof edge.node.title !== "string"
+      ) {
+        throw new Error(
+          "Invalid product edge node while loading Meta Injector page products."
+        );
+      }
+      return edge.node;
+    });
+
+    allProducts = allProducts.concat(pageNodes);
+    hasNextPage = productsConnection.pageInfo.hasNextPage;
+
+    if (hasNextPage) {
+      const nextCursor = productsConnection.pageInfo.endCursor;
+      if (typeof nextCursor !== "string" || nextCursor.trim() === "") {
+        throw new Error(
+          "Pagination error loading Meta Injector page products: hasNextPage is true but endCursor is missing."
+        );
+      }
+      if (nextCursor === cursor || seenCursors.has(nextCursor)) {
+        throw new Error(
+          `Pagination error loading Meta Injector page products: non-advancing cursor "${nextCursor}".`
+        );
+      }
+      seenCursors.add(nextCursor);
+      cursor = nextCursor;
+    }
+  }
+
+  return allProducts;
+}
+
 export async function metaInjectorLoader({ request }) {
   const { admin } = await authenticate.admin(request);
-  const products = await fetchAllProducts(admin.graphql);
+  const products = await fetchMetaInjectorPageProducts(admin.graphql);
   console.log("PRODUCTS LOADED:", products.length, products.slice(0,3).map(p => p.title));
   return json({ products, pageInfo: { hasNextPage: false, endCursor: null } });
 }
