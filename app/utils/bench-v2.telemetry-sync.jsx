@@ -7,10 +7,11 @@
 // session ID generation, actual event ordering, field registry/applicability
 // metadata resolution, and the client-safe useBenchV2LiveTelemetryPublisher
 // hook for passive dirty/timestamp tracking, explicit manual Sidekick
-// snapshot publishing, and race-safe slot invalidation.
+// snapshot publishing, structured transport outcome reporting, and race-safe
+// slot invalidation.
 // ==========================================================================
 
-import React, { useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import {
   BENCH_V2_CONTRACT_VERSION,
   BENCH_V2_CONNECTED_STANDARDIZED_DESTINATIONS,
@@ -53,6 +54,84 @@ const TELEMETRY_MAX_FULL_TEXT_CODE_UNITS = 1024 * 1024;
 const TELEMETRY_MAX_FULL_TEXT_UTF8_BYTES = 1024 * 1024;
 const TELEMETRY_MAX_POST_BODY_BYTES = 2 * 1024 * 1024;
 const TELEMETRY_SYNC_TIMEOUT_MS = 8000;
+
+function isPlainSyncOptionsObject(val) {
+  if (val === null || typeof val !== "object" || Array.isArray(val)) {
+    return false;
+  }
+  // Distinguish React SyntheticEvents / DOM Events from plain caller option objects
+  if (
+    typeof val.preventDefault === "function" ||
+    typeof val.stopPropagation === "function" ||
+    Object.prototype.hasOwnProperty.call(val, "nativeEvent") ||
+    (typeof Event !== "undefined" && val instanceof Event)
+  ) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(val);
+  return proto === Object.prototype || proto === null;
+}
+
+function parseSyncCallOptions(rawOptionsOrEvent) {
+  if (!isPlainSyncOptionsObject(rawOptionsOrEvent)) {
+    return {
+      trigger: "manual",
+      signal: null
+    };
+  }
+  const rawTrigger = rawOptionsOrEvent.trigger;
+  const trigger =
+    typeof rawTrigger === "string" && rawTrigger.trim() !== ""
+      ? rawTrigger.trim().slice(0, 64)
+      : "manual";
+  const rawSignal = rawOptionsOrEvent.signal;
+  const signal =
+    rawSignal &&
+    typeof rawSignal === "object" &&
+    typeof rawSignal.aborted === "boolean" &&
+    typeof rawSignal.addEventListener === "function" &&
+    typeof rawSignal.removeEventListener === "function"
+      ? rawSignal
+      : null;
+  return {
+    trigger,
+    signal
+  };
+}
+
+function buildStructuredSyncOutcome({
+  status,
+  trigger = "manual",
+  acknowledgedRevision = null,
+  reportId = null,
+  productId = null,
+  benchSessionId = null,
+  sentFingerprint = null,
+  ackFingerprint = null,
+  errorCode = null,
+  message = null
+}) {
+  return Object.freeze({
+    status,
+    trigger,
+    acknowledgedRevision:
+      typeof acknowledgedRevision === "number" &&
+      Number.isSafeInteger(acknowledgedRevision) &&
+      acknowledgedRevision > 0
+        ? acknowledgedRevision
+        : null,
+    reportId: typeof reportId === "string" && reportId.trim() !== "" ? reportId.trim() : null,
+    productId: typeof productId === "string" && productId.trim() !== "" ? productId.trim() : null,
+    benchSessionId:
+      typeof benchSessionId === "string" && benchSessionId.trim() !== ""
+        ? benchSessionId.trim()
+        : null,
+    sentFingerprint: typeof sentFingerprint === "string" ? sentFingerprint : null,
+    ackFingerprint: typeof ackFingerprint === "string" ? ackFingerprint : null,
+    errorCode: typeof errorCode === "string" && errorCode.trim() !== "" ? errorCode.trim() : null,
+    message: typeof message === "string" && message.trim() !== "" ? message.trim() : null
+  });
+}
 
 export function measureUtf8BytesClient(str) {
   if (typeof str !== "string" || str.length === 0) return 0;
@@ -298,9 +377,9 @@ export function useBenchV2LiveTelemetryPublisher({
   // Monotonic client revision counter (0 before any sync/clear POST is dispatched)
   const benchRevisionRef = useRef(0);
 
-  // Generation / request token incremented on every manual sync click, product
-  // switch, or explicit clear so late responses from superseded requests or
-  // prior generations never mutate state or clear newer edits.
+  // Generation / request token incremented on every manual/auto sync invocation,
+  // product switch, or explicit clear so late responses from superseded requests
+  // or prior generations never mutate state or clear newer edits.
   const generationTokenRef = useRef(0);
   const activeSyncRequestTokenRef = useRef(null);
   const activeClearRequestTokenRef = useRef(null);
@@ -1746,295 +1825,456 @@ export function useBenchV2LiveTelemetryPublisher({
     bumpSyncVersion
   ]);
 
-  const handleSyncForSidekick = useCallback(async () => {
-    if (isSyncInFlightRef.current) {
-      return;
-    }
-    if (
-      isSwitchingSelectedProductRef.current ||
-      isWriterBusy ||
-      isAiScanBusy ||
-      isRefChoicesBusy ||
-      isBaselineReloading
-    ) {
-      return;
-    }
-
-    const targetProductId = activeProductIdRef.current;
-    const targetSessionId = benchSessionIdRef.current;
-    if (!isExactProductGid(targetProductId) || typeof targetSessionId !== "string" || !targetSessionId.trim()) {
-      return;
-    }
-    if (!currentBaseline || currentBaseline.productId !== targetProductId) {
-      return;
-    }
-
-    const candidateSpec = latestSpecByProductRef.current.get(targetProductId);
-    if (!candidateSpec || candidateSpec.productId !== targetProductId) {
-      return;
-    }
-
-    // Freeze immutable click snapshot candidate
-    const sentFingerprint = candidateSpec.contentFingerprint;
-    const sentClientStateChangedAt =
-      lastClientStateChangedAtByProductRef.current.get(targetProductId) ||
-      candidateSpec.clientStateChangedAt;
-    const sentCapturedAt = buildClickCaptureIso(sentClientStateChangedAt);
-    const sentSnapshotBody = candidateSpec.snapshotBodyWithoutRevision;
-    const sentProductTitle = candidateSpec.productTitle;
-    const sentBaselineLoadedAt = candidateSpec.baselineLoadedAt;
-    const sentRunIdentity = candidateSpec.runIdentity;
-    const sentRunTimestamp = candidateSpec.runTimestamp;
-
-    generationTokenRef.current += 1;
-    const requestToken = generationTokenRef.current;
-    activeSyncRequestTokenRef.current = requestToken;
-    activeClearRequestTokenRef.current = null;
-    isSyncInFlightRef.current = true;
-
-    lastErrorByProductRef.current.delete(targetProductId);
-
-    benchRevisionRef.current = Math.max(1, benchRevisionRef.current + 1);
-    let activeRevision = benchRevisionRef.current;
-
-    bumpSyncVersion();
-
-    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-    activeSyncAbortControllerRef.current = controller;
-
-    let timedOut = false;
-    const timeoutId = setTimeout(() => {
-      timedOut = true;
-      if (controller) {
-        try {
-          controller.abort();
-        } catch {
-          // Ignore timeout abort
-        }
-      }
-    }, TELEMETRY_SYNC_TIMEOUT_MS);
-
-    const isStillCurrentRequest = () =>
-      Boolean(
-        isMountedRef.current &&
-          benchSessionIdRef.current === targetSessionId &&
-          activeProductIdRef.current === targetProductId &&
-          !isSwitchingSelectedProductRef.current &&
-          activeSyncRequestTokenRef.current === requestToken
-      );
-
-    const postOnce = async (revisionToSend) => {
-      const fullSnapshotObj = {
-        ...sentSnapshotBody,
-        benchSessionId: targetSessionId,
-        benchRevision: revisionToSend,
-        selectionState: "selected",
-        productId: targetProductId,
-        baselineLoadedAt: sentBaselineLoadedAt,
-        clientStateChangedAt: sentClientStateChangedAt
-      };
-
-      const fullText = JSON.stringify(fullSnapshotObj);
-      const fullTextCodeUnits = fullText.length;
-      const fullTextUtf8Bytes = measureUtf8BytesClient(fullText);
-
-      if (
-        fullTextCodeUnits > TELEMETRY_MAX_FULL_TEXT_CODE_UNITS ||
-        fullTextUtf8Bytes > TELEMETRY_MAX_FULL_TEXT_UTF8_BYTES
-      ) {
-        return {
-          localOversize: true,
-          message: `Snapshot payload (${fullTextUtf8Bytes} UTF-8 bytes / ${fullTextCodeUnits} chars) exceeds cache limit (${TELEMETRY_MAX_FULL_TEXT_CODE_UNITS} chars / ${TELEMETRY_MAX_FULL_TEXT_UTF8_BYTES} bytes); refused to clip or truncate.`
-        };
-      }
-
-      const postEnvelope = {
-        packet: {
-          productId: targetProductId,
-          productTitle: sentProductTitle,
-          mode: TELEMETRY_LIVE_BENCH_MODE,
-          sectionKey: TELEMETRY_LIVE_BENCH_MODE,
-          sectionLabel: "LIVE BENCH FIELD STATE",
-          runIdentity: sentRunIdentity,
-          runTimestamp: sentRunTimestamp,
-          capturedAt: sentCapturedAt,
-          clientStateChangedAt: sentClientStateChangedAt,
-          benchSessionId: targetSessionId,
-          benchRevision: revisionToSend,
-          selectionState: "selected",
-          baselineLoadedAt: sentBaselineLoadedAt,
-          fullText
-        },
-        uiAudit: null,
-        liveState: {
-          mode: TELEMETRY_LIVE_BENCH_MODE,
-          benchSessionId: targetSessionId,
-          benchRevision: revisionToSend,
-          selectionState: "selected",
-          productId: targetProductId,
-          clientStateChangedAt: sentClientStateChangedAt,
-          baselineLoadedAt: sentBaselineLoadedAt
-        }
-      };
-
-      const serializedEnvelope = JSON.stringify(postEnvelope);
-      const envelopeBytes = measureUtf8BytesClient(serializedEnvelope);
-      if (envelopeBytes > TELEMETRY_MAX_POST_BODY_BYTES) {
-        return {
-          localOversize: true,
-          message: `POST body (${envelopeBytes} bytes) exceeds ${TELEMETRY_MAX_POST_BODY_BYTES}-byte endpoint limit; refused to clip.`
-        };
-      }
-
-      if (!isStillCurrentRequest()) {
-        return {
-          supersededBeforeDispatch: true
-        };
-      }
-
-      // Mark slot exposure immediately before actual fetch() dispatch so
-      // local pre-dispatch oversize rejections preserve prior server-slot
-      // ownership while any dispatched request can still be cleared on
-      // product switch or unmount even if aborted or timed out.
-      slotExposureStateRef.current = "exposed_unconfirmed";
-      exposedProductIdRef.current = targetProductId;
-
-      const response = await fetch(TELEMETRY_ENDPOINT_PATH, {
-        method: "POST",
-        credentials: "same-origin",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json"
-        },
-        body: serializedEnvelope,
-        ...(controller ? { signal: controller.signal } : {})
-      });
-
-      const contentType = response.headers.get("content-type") || "";
-      let parsedJson = null;
-      if (contentType.toLowerCase().includes("application/json")) {
-        try {
-          parsedJson = await response.json();
-        } catch {
-          parsedJson = null;
-        }
-      }
-
-      return {
-        localOversize: false,
-        httpStatus: response.status,
-        redirected: response.redirected,
-        parsedJson
-      };
-    };
-
-    try {
-      let attemptRes = await postOnce(activeRevision);
-
-      // At most ONE 409 stale_bench_revision reconciliation when this exact
-      // request is still the active un-superseded sync request.
-      if (
-        isStillCurrentRequest() &&
-        !attemptRes.supersededBeforeDispatch &&
-        !attemptRes.localOversize &&
-        attemptRes.httpStatus === 409 &&
-        attemptRes.parsedJson?.code === "stale_bench_revision" &&
-        typeof attemptRes.parsedJson?.highestRevision === "number" &&
-        Number.isSafeInteger(attemptRes.parsedJson.highestRevision) &&
-        attemptRes.parsedJson.highestRevision >= activeRevision
-      ) {
-        activeRevision = attemptRes.parsedJson.highestRevision + 1;
-        benchRevisionRef.current = Math.max(benchRevisionRef.current, activeRevision);
-        attemptRes = await postOnce(activeRevision);
-      }
-
-      if (!isStillCurrentRequest() || attemptRes.supersededBeforeDispatch) {
-        return;
-      }
-
-      if (attemptRes.localOversize) {
-        lastErrorByProductRef.current.set(targetProductId, {
-          code: "payload_too_large_unclipped",
-          message: attemptRes.message
-        });
-        return;
-      }
-
-      const { httpStatus, redirected, parsedJson } = attemptRes;
-      const reportMeta = parsedJson?.report && typeof parsedJson.report === "object"
-        ? parsedJson.report
-        : null;
-      const sessionMeta = parsedJson?.liveSession && typeof parsedJson.liveSession === "object"
-        ? parsedJson.liveSession
-        : null;
-
-      const ackReportId =
-        typeof reportMeta?.reportId === "string" && reportMeta.reportId.trim()
-          ? reportMeta.reportId.trim()
-          : typeof sessionMeta?.activeReportId === "string" && sessionMeta.activeReportId.trim()
-            ? sessionMeta.activeReportId.trim()
-            : null;
-      const ackSessionId =
-        typeof reportMeta?.benchSessionId === "string"
-          ? reportMeta.benchSessionId.trim()
-          : typeof sessionMeta?.benchSessionId === "string"
-            ? sessionMeta.benchSessionId.trim()
-            : null;
-      const ackProductId =
-        reportMeta && Object.prototype.hasOwnProperty.call(reportMeta, "productId")
-          ? reportMeta.productId
+  const handleSyncForSidekick = useCallback(
+    async (rawOptionsOrEvent = undefined) => {
+      const { trigger, signal: callerSignal } = parseSyncCallOptions(rawOptionsOrEvent);
+      const currentProdSnapshot = activeProductIdRef.current || null;
+      const currentSessionSnapshot =
+        typeof benchSessionIdRef.current === "string" && benchSessionIdRef.current.trim() !== ""
+          ? benchSessionIdRef.current.trim()
           : null;
-      const ackRevision =
-        typeof reportMeta?.benchRevision === "number"
-          ? reportMeta.benchRevision
-          : typeof sessionMeta?.benchRevision === "number"
-            ? sessionMeta.benchRevision
-            : null;
 
-      const isValidAckForSentRequest = Boolean(
-        (httpStatus === 200 || httpStatus === 201) &&
-          parsedJson?.ok === true &&
-          parsedJson?.status === "stored" &&
-          ackReportId &&
-          ackSessionId === targetSessionId &&
-          ackProductId === targetProductId &&
-          ackRevision === activeRevision
-      );
-
-      if (isValidAckForSentRequest) {
-        slotExposureStateRef.current = "acknowledged";
-        exposedProductIdRef.current = targetProductId;
-        benchRevisionRef.current = Math.max(benchRevisionRef.current, activeRevision);
-
-        lastAckFingerprintByProductRef.current.set(targetProductId, sentFingerprint);
-        lastAckMetaByProductRef.current.set(targetProductId, {
-          benchSessionId: targetSessionId,
-          benchRevision: activeRevision,
-          reportId: ackReportId,
-          productId: targetProductId,
-          clientStateChangedAt:
-            typeof reportMeta?.clientStateChangedAt === "string" && reportMeta.clientStateChangedAt.trim()
-              ? reportMeta.clientStateChangedAt.trim()
-              : sentClientStateChangedAt,
-          capturedAt:
-            typeof reportMeta?.capturedAt === "string" && reportMeta.capturedAt.trim()
-              ? reportMeta.capturedAt.trim()
-              : sentCapturedAt,
-          serverReceivedAt:
-            typeof reportMeta?.serverReceivedAt === "string" && reportMeta.serverReceivedAt.trim()
-              ? reportMeta.serverReceivedAt.trim()
-              : typeof reportMeta?.storedAt === "string" && reportMeta.storedAt.trim()
-                ? reportMeta.storedAt.trim()
-                : null,
-          expiresAt:
-            typeof reportMeta?.expiresAt === "string" && reportMeta.expiresAt.trim()
-              ? reportMeta.expiresAt.trim()
-              : typeof sessionMeta?.expiresAt === "string" && sessionMeta.expiresAt.trim()
-                ? sessionMeta.expiresAt.trim()
-                : null
+      if (callerSignal?.aborted) {
+        return buildStructuredSyncOutcome({
+          status: "superseded",
+          trigger,
+          productId: currentProdSnapshot,
+          benchSessionId: currentSessionSnapshot,
+          errorCode: "caller_aborted",
+          message: "Sync cancelled before dispatch by caller AbortSignal."
         });
-        lastErrorByProductRef.current.delete(targetProductId);
-      } else {
+      }
+
+      if (isSyncInFlightRef.current) {
+        return buildStructuredSyncOutcome({
+          status: "skipped",
+          trigger,
+          productId: currentProdSnapshot,
+          benchSessionId: currentSessionSnapshot,
+          errorCode: "sync_in_flight",
+          message: "A Sidekick sync request is already in flight."
+        });
+      }
+
+      if (isSwitchingSelectedProductRef.current) {
+        return buildStructuredSyncOutcome({
+          status: "skipped",
+          trigger,
+          productId: currentProdSnapshot,
+          benchSessionId: currentSessionSnapshot,
+          errorCode: "switching_product",
+          message: "Skipped Sidekick sync while switching active product."
+        });
+      }
+
+      if (isWriterBusy) {
+        return buildStructuredSyncOutcome({
+          status: "skipped",
+          trigger,
+          productId: currentProdSnapshot,
+          benchSessionId: currentSessionSnapshot,
+          errorCode: "writer_busy",
+          message: "Skipped Sidekick sync while Save or JSON import is busy."
+        });
+      }
+
+      if (isAiScanBusy) {
+        return buildStructuredSyncOutcome({
+          status: "skipped",
+          trigger,
+          productId: currentProdSnapshot,
+          benchSessionId: currentSessionSnapshot,
+          errorCode: "ai_scan_busy",
+          message: "Skipped Sidekick sync while AI Scan is running."
+        });
+      }
+
+      if (isRefChoicesBusy) {
+        return buildStructuredSyncOutcome({
+          status: "skipped",
+          trigger,
+          productId: currentProdSnapshot,
+          benchSessionId: currentSessionSnapshot,
+          errorCode: "ref_choices_busy",
+          message: "Skipped Sidekick sync while standardized reference choices are loading."
+        });
+      }
+
+      if (isBaselineReloading) {
+        return buildStructuredSyncOutcome({
+          status: "skipped",
+          trigger,
+          productId: currentProdSnapshot,
+          benchSessionId: currentSessionSnapshot,
+          errorCode: "baseline_reloading",
+          message: "Skipped Sidekick sync while product baseline is reloading."
+        });
+      }
+
+      const targetProductId = activeProductIdRef.current;
+      const targetSessionId = currentSessionSnapshot;
+      if (!isExactProductGid(targetProductId) || !targetSessionId) {
+        return buildStructuredSyncOutcome({
+          status: "skipped",
+          trigger,
+          productId: isExactProductGid(targetProductId) ? targetProductId : null,
+          benchSessionId: targetSessionId,
+          errorCode: "invalid_product_or_session",
+          message: "Valid product GID and benchSessionId are required for Sidekick sync."
+        });
+      }
+
+      if (!currentBaseline || currentBaseline.productId !== targetProductId) {
+        return buildStructuredSyncOutcome({
+          status: "skipped",
+          trigger,
+          productId: targetProductId,
+          benchSessionId: targetSessionId,
+          errorCode: "baseline_not_ready",
+          message: "Product baseline is not loaded for the active product."
+        });
+      }
+
+      const candidateSpec = latestSpecByProductRef.current.get(targetProductId);
+      if (!candidateSpec || candidateSpec.productId !== targetProductId) {
+        return buildStructuredSyncOutcome({
+          status: "skipped",
+          trigger,
+          productId: targetProductId,
+          benchSessionId: targetSessionId,
+          errorCode: "snapshot_spec_not_ready",
+          message: "Passive bench snapshot spec has not yet committed for the active product."
+        });
+      }
+
+      // Freeze immutable dispatch snapshot candidate (ackFingerprint always binds
+      // strictly to this exact `sentFingerprint`, never to newer drafts edited while in flight)
+      const sentFingerprint = candidateSpec.contentFingerprint;
+      const sentClientStateChangedAt =
+        lastClientStateChangedAtByProductRef.current.get(targetProductId) ||
+        candidateSpec.clientStateChangedAt;
+      const sentCapturedAt = buildClickCaptureIso(sentClientStateChangedAt);
+      const sentSnapshotBody = candidateSpec.snapshotBodyWithoutRevision;
+      const sentProductTitle = candidateSpec.productTitle;
+      const sentBaselineLoadedAt = candidateSpec.baselineLoadedAt;
+      const sentRunIdentity = candidateSpec.runIdentity;
+      const sentRunTimestamp = candidateSpec.runTimestamp;
+
+      generationTokenRef.current += 1;
+      const requestToken = generationTokenRef.current;
+      activeSyncRequestTokenRef.current = requestToken;
+      activeClearRequestTokenRef.current = null;
+      isSyncInFlightRef.current = true;
+
+      lastErrorByProductRef.current.delete(targetProductId);
+
+      benchRevisionRef.current = Math.max(1, benchRevisionRef.current + 1);
+      let activeRevision = benchRevisionRef.current;
+
+      bumpSyncVersion();
+
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      activeSyncAbortControllerRef.current = controller;
+
+      let timedOut = false;
+      let callerAborted = false;
+
+      const onCallerSignalAbort = () => {
+        callerAborted = true;
+        if (activeSyncRequestTokenRef.current === requestToken) {
+          activeSyncRequestTokenRef.current = null;
+          isSyncInFlightRef.current = false;
+          if (controller) {
+            try {
+              controller.abort();
+            } catch {
+              // Ignore caller relay abort error
+            }
+          }
+          if (activeSyncAbortControllerRef.current === controller) {
+            activeSyncAbortControllerRef.current = null;
+          }
+        }
+      };
+
+      if (callerSignal) {
+        if (callerSignal.aborted) {
+          onCallerSignalAbort();
+        } else {
+          callerSignal.addEventListener("abort", onCallerSignalAbort, { once: true });
+        }
+      }
+
+      const timeoutId = setTimeout(() => {
+        timedOut = true;
+        if (controller) {
+          try {
+            controller.abort();
+          } catch {
+            // Ignore timeout abort
+          }
+        }
+      }, TELEMETRY_SYNC_TIMEOUT_MS);
+
+      const isStillCurrentRequest = () =>
+        Boolean(
+          !callerAborted &&
+            !callerSignal?.aborted &&
+            isMountedRef.current &&
+            benchSessionIdRef.current === targetSessionId &&
+            activeProductIdRef.current === targetProductId &&
+            !isSwitchingSelectedProductRef.current &&
+            activeSyncRequestTokenRef.current === requestToken
+        );
+
+      const postOnce = async (revisionToSend) => {
+        const fullSnapshotObj = {
+          ...sentSnapshotBody,
+          benchSessionId: targetSessionId,
+          benchRevision: revisionToSend,
+          selectionState: "selected",
+          productId: targetProductId,
+          baselineLoadedAt: sentBaselineLoadedAt,
+          clientStateChangedAt: sentClientStateChangedAt
+        };
+
+        const fullText = JSON.stringify(fullSnapshotObj);
+        const fullTextCodeUnits = fullText.length;
+        const fullTextUtf8Bytes = measureUtf8BytesClient(fullText);
+
+        if (
+          fullTextCodeUnits > TELEMETRY_MAX_FULL_TEXT_CODE_UNITS ||
+          fullTextUtf8Bytes > TELEMETRY_MAX_FULL_TEXT_UTF8_BYTES
+        ) {
+          return {
+            localOversize: true,
+            message: `Snapshot payload (${fullTextUtf8Bytes} UTF-8 bytes / ${fullTextCodeUnits} chars) exceeds cache limit (${TELEMETRY_MAX_FULL_TEXT_CODE_UNITS} chars / ${TELEMETRY_MAX_FULL_TEXT_UTF8_BYTES} bytes); refused to clip or truncate.`
+          };
+        }
+
+        const postEnvelope = {
+          packet: {
+            productId: targetProductId,
+            productTitle: sentProductTitle,
+            mode: TELEMETRY_LIVE_BENCH_MODE,
+            sectionKey: TELEMETRY_LIVE_BENCH_MODE,
+            sectionLabel: "LIVE BENCH FIELD STATE",
+            runIdentity: sentRunIdentity,
+            runTimestamp: sentRunTimestamp,
+            capturedAt: sentCapturedAt,
+            clientStateChangedAt: sentClientStateChangedAt,
+            benchSessionId: targetSessionId,
+            benchRevision: revisionToSend,
+            selectionState: "selected",
+            baselineLoadedAt: sentBaselineLoadedAt,
+            fullText
+          },
+          uiAudit: null,
+          liveState: {
+            mode: TELEMETRY_LIVE_BENCH_MODE,
+            benchSessionId: targetSessionId,
+            benchRevision: revisionToSend,
+            selectionState: "selected",
+            productId: targetProductId,
+            clientStateChangedAt: sentClientStateChangedAt,
+            baselineLoadedAt: sentBaselineLoadedAt
+          }
+        };
+
+        const serializedEnvelope = JSON.stringify(postEnvelope);
+        const envelopeBytes = measureUtf8BytesClient(serializedEnvelope);
+        if (envelopeBytes > TELEMETRY_MAX_POST_BODY_BYTES) {
+          return {
+            localOversize: true,
+            message: `POST body (${envelopeBytes} bytes) exceeds ${TELEMETRY_MAX_POST_BODY_BYTES}-byte endpoint limit; refused to clip.`
+          };
+        }
+
+        if (!isStillCurrentRequest()) {
+          return {
+            supersededBeforeDispatch: true
+          };
+        }
+
+        // Mark slot exposure immediately before actual fetch() dispatch so
+        // local pre-dispatch oversize rejections preserve prior server-slot
+        // ownership while any dispatched request can still be cleared on
+        // product switch or unmount even if aborted or timed out.
+        slotExposureStateRef.current = "exposed_unconfirmed";
+        exposedProductIdRef.current = targetProductId;
+
+        const response = await fetch(TELEMETRY_ENDPOINT_PATH, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json"
+          },
+          body: serializedEnvelope,
+          ...(controller ? { signal: controller.signal } : {})
+        });
+
+        const contentType = response.headers.get("content-type") || "";
+        let parsedJson = null;
+        if (contentType.toLowerCase().includes("application/json")) {
+          try {
+            parsedJson = await response.json();
+          } catch {
+            parsedJson = null;
+          }
+        }
+
+        return {
+          localOversize: false,
+          httpStatus: response.status,
+          redirected: response.redirected,
+          parsedJson
+        };
+      };
+
+      try {
+        let attemptRes = await postOnce(activeRevision);
+
+        // At most ONE 409 stale_bench_revision reconciliation when this exact
+        // request is still the active un-superseded sync request.
+        if (
+          isStillCurrentRequest() &&
+          !attemptRes.supersededBeforeDispatch &&
+          !attemptRes.localOversize &&
+          attemptRes.httpStatus === 409 &&
+          attemptRes.parsedJson?.code === "stale_bench_revision" &&
+          typeof attemptRes.parsedJson?.highestRevision === "number" &&
+          Number.isSafeInteger(attemptRes.parsedJson.highestRevision) &&
+          attemptRes.parsedJson.highestRevision >= activeRevision
+        ) {
+          activeRevision = attemptRes.parsedJson.highestRevision + 1;
+          benchRevisionRef.current = Math.max(benchRevisionRef.current, activeRevision);
+          attemptRes = await postOnce(activeRevision);
+        }
+
+        if (!isStillCurrentRequest() || attemptRes.supersededBeforeDispatch) {
+          return buildStructuredSyncOutcome({
+            status: "superseded",
+            trigger,
+            productId: targetProductId,
+            benchSessionId: targetSessionId,
+            sentFingerprint,
+            errorCode:
+              callerAborted || callerSignal?.aborted
+                ? "caller_aborted"
+                : "request_superseded",
+            message:
+              callerAborted || callerSignal?.aborted
+                ? "Sync cancelled by caller AbortSignal."
+                : "Sync request was superseded by a product switch, unmount, or newer sync/clear request."
+          });
+        }
+
+        if (attemptRes.localOversize) {
+          lastErrorByProductRef.current.set(targetProductId, {
+            code: "payload_too_large_unclipped",
+            message: attemptRes.message
+          });
+          return buildStructuredSyncOutcome({
+            status: "failed",
+            trigger,
+            productId: targetProductId,
+            benchSessionId: targetSessionId,
+            sentFingerprint,
+            errorCode: "payload_too_large_unclipped",
+            message: attemptRes.message
+          });
+        }
+
+        const { httpStatus, redirected, parsedJson } = attemptRes;
+        const reportMeta = parsedJson?.report && typeof parsedJson.report === "object"
+          ? parsedJson.report
+          : null;
+        const sessionMeta = parsedJson?.liveSession && typeof parsedJson.liveSession === "object"
+          ? parsedJson.liveSession
+          : null;
+
+        const ackReportId =
+          typeof reportMeta?.reportId === "string" && reportMeta.reportId.trim()
+            ? reportMeta.reportId.trim()
+            : typeof sessionMeta?.activeReportId === "string" && sessionMeta.activeReportId.trim()
+              ? sessionMeta.activeReportId.trim()
+              : null;
+        const ackSessionId =
+          typeof reportMeta?.benchSessionId === "string"
+            ? reportMeta.benchSessionId.trim()
+            : typeof sessionMeta?.benchSessionId === "string"
+              ? sessionMeta.benchSessionId.trim()
+              : null;
+        const ackProductId =
+          reportMeta && Object.prototype.hasOwnProperty.call(reportMeta, "productId")
+            ? reportMeta.productId
+            : null;
+        const ackRevision =
+          typeof reportMeta?.benchRevision === "number"
+            ? reportMeta.benchRevision
+            : typeof sessionMeta?.benchRevision === "number"
+              ? sessionMeta.benchRevision
+              : null;
+
+        const isValidAckForSentRequest = Boolean(
+          (httpStatus === 200 || httpStatus === 201) &&
+            parsedJson?.ok === true &&
+            parsedJson?.status === "stored" &&
+            ackReportId &&
+            ackSessionId === targetSessionId &&
+            ackProductId === targetProductId &&
+            ackRevision === activeRevision
+        );
+
+        if (isValidAckForSentRequest) {
+          slotExposureStateRef.current = "acknowledged";
+          exposedProductIdRef.current = targetProductId;
+          benchRevisionRef.current = Math.max(benchRevisionRef.current, activeRevision);
+
+          lastAckFingerprintByProductRef.current.set(targetProductId, sentFingerprint);
+          lastAckMetaByProductRef.current.set(targetProductId, {
+            benchSessionId: targetSessionId,
+            benchRevision: activeRevision,
+            reportId: ackReportId,
+            productId: targetProductId,
+            clientStateChangedAt:
+              typeof reportMeta?.clientStateChangedAt === "string" && reportMeta.clientStateChangedAt.trim()
+                ? reportMeta.clientStateChangedAt.trim()
+                : sentClientStateChangedAt,
+            capturedAt:
+              typeof reportMeta?.capturedAt === "string" && reportMeta.capturedAt.trim()
+                ? reportMeta.capturedAt.trim()
+                : sentCapturedAt,
+            serverReceivedAt:
+              typeof reportMeta?.serverReceivedAt === "string" && reportMeta.serverReceivedAt.trim()
+                ? reportMeta.serverReceivedAt.trim()
+                : typeof reportMeta?.storedAt === "string" && reportMeta.storedAt.trim()
+                  ? reportMeta.storedAt.trim()
+                  : null,
+            expiresAt:
+              typeof reportMeta?.expiresAt === "string" && reportMeta.expiresAt.trim()
+                ? reportMeta.expiresAt.trim()
+                : typeof sessionMeta?.expiresAt === "string" && sessionMeta.expiresAt.trim()
+                  ? sessionMeta.expiresAt.trim()
+                  : null
+          });
+          lastErrorByProductRef.current.delete(targetProductId);
+
+          return buildStructuredSyncOutcome({
+            status: "acknowledged",
+            trigger,
+            acknowledgedRevision: activeRevision,
+            reportId: ackReportId,
+            productId: targetProductId,
+            benchSessionId: targetSessionId,
+            sentFingerprint,
+            ackFingerprint: sentFingerprint,
+            errorCode: null,
+            message: `Revision ${activeRevision} acknowledged (${ackReportId}).`
+          });
+        }
+
         if (
           typeof parsedJson?.highestRevision === "number" &&
           Number.isSafeInteger(parsedJson.highestRevision) &&
@@ -2056,38 +2296,80 @@ export function useBenchV2LiveTelemetryPublisher({
           code: errCode,
           message: errMsg
         });
+
+        return buildStructuredSyncOutcome({
+          status: "failed",
+          trigger,
+          productId: targetProductId,
+          benchSessionId: targetSessionId,
+          sentFingerprint,
+          errorCode: errCode,
+          message: errMsg
+        });
+      } catch (networkErr) {
+        if (!isStillCurrentRequest()) {
+          return buildStructuredSyncOutcome({
+            status: "superseded",
+            trigger,
+            productId: targetProductId,
+            benchSessionId: targetSessionId,
+            sentFingerprint,
+            errorCode:
+              callerAborted || callerSignal?.aborted
+                ? "caller_aborted"
+                : "request_superseded",
+            message:
+              callerAborted || callerSignal?.aborted
+                ? "Sync cancelled by caller AbortSignal."
+                : "Sync request was superseded before completion."
+          });
+        }
+        const errCode = timedOut ? "request_timeout" : "network_error";
+        const errMsg = timedOut
+          ? `Sidekick sync timed out after ${TELEMETRY_SYNC_TIMEOUT_MS}ms; server cache state is uncertain.`
+          : `Sidekick sync failed (${networkErr?.message || "Network error"}); server cache state is uncertain.`;
+        lastErrorByProductRef.current.set(targetProductId, {
+          code: errCode,
+          message: errMsg
+        });
+
+        return buildStructuredSyncOutcome({
+          status: "failed",
+          trigger,
+          productId: targetProductId,
+          benchSessionId: targetSessionId,
+          sentFingerprint,
+          errorCode: errCode,
+          message: errMsg
+        });
+      } finally {
+        clearTimeout(timeoutId);
+        if (callerSignal) {
+          try {
+            callerSignal.removeEventListener("abort", onCallerSignalAbort);
+          } catch {
+            // Ignore listener cleanup error
+          }
+        }
+        if (activeSyncAbortControllerRef.current === controller) {
+          activeSyncAbortControllerRef.current = null;
+        }
+        if (activeSyncRequestTokenRef.current === requestToken) {
+          activeSyncRequestTokenRef.current = null;
+          isSyncInFlightRef.current = false;
+        }
+        bumpSyncVersion();
       }
-    } catch (networkErr) {
-      if (!isStillCurrentRequest()) {
-        return;
-      }
-      const errCode = timedOut ? "request_timeout" : "network_error";
-      const errMsg = timedOut
-        ? `Sidekick sync timed out after ${TELEMETRY_SYNC_TIMEOUT_MS}ms; server cache state is uncertain.`
-        : `Sidekick sync failed (${networkErr?.message || "Network error"}); server cache state is uncertain.`;
-      lastErrorByProductRef.current.set(targetProductId, {
-        code: errCode,
-        message: errMsg
-      });
-    } finally {
-      clearTimeout(timeoutId);
-      if (activeSyncAbortControllerRef.current === controller) {
-        activeSyncAbortControllerRef.current = null;
-      }
-      if (activeSyncRequestTokenRef.current === requestToken) {
-        activeSyncRequestTokenRef.current = null;
-        isSyncInFlightRef.current = false;
-      }
-      bumpSyncVersion();
-    }
-  }, [
-    currentBaseline,
-    isWriterBusy,
-    isAiScanBusy,
-    isRefChoicesBusy,
-    isBaselineReloading,
-    bumpSyncVersion
-  ]);
+    },
+    [
+      currentBaseline,
+      isWriterBusy,
+      isAiScanBusy,
+      isRefChoicesBusy,
+      isBaselineReloading,
+      bumpSyncVersion
+    ]
+  );
 
   // Expose `syncVersion` in closure usage so `telemetrySyncStatus` recomputes cleanly
   void syncVersion;
@@ -2103,12 +2385,20 @@ export function useBenchV2LiveTelemetryPublisher({
   const currentObservedFingerprint = isExactProductGid(activeProductId)
     ? lastObservedFingerprintByProductRef.current.get(activeProductId) || null
     : null;
-  const currentAckFingerprint = isExactProductGid(activeProductId)
-    ? lastAckFingerprintByProductRef.current.get(activeProductId) || null
-    : null;
   const currentAckMeta = isExactProductGid(activeProductId)
     ? lastAckMetaByProductRef.current.get(activeProductId) || null
     : null;
+  const isAckBoundToCurrentSessionAndProduct = Boolean(
+    currentAckMeta &&
+      currentAckMeta.productId === activeProductId &&
+      currentAckMeta.benchSessionId === benchSessionIdRef.current &&
+      typeof currentAckMeta.benchRevision === "number" &&
+      currentAckMeta.benchRevision > 0
+  );
+  const currentAckFingerprint =
+    isAckBoundToCurrentSessionAndProduct && isExactProductGid(activeProductId)
+      ? lastAckFingerprintByProductRef.current.get(activeProductId) || null
+      : null;
   const currentErrorMeta = isExactProductGid(activeProductId)
     ? lastErrorByProductRef.current.get(activeProductId) || null
     : null;
@@ -2123,14 +2413,9 @@ export function useBenchV2LiveTelemetryPublisher({
 
   // Drawer-facing `benchRevision` reflects ONLY the last acknowledged revision
   // for the current product, or 0 when not currently synced for this product.
-  const currentProductAckRevision =
-    currentAckMeta &&
-    currentAckMeta.productId === activeProductId &&
-    currentAckMeta.benchSessionId === benchSessionIdRef.current &&
-    typeof currentAckMeta.benchRevision === "number" &&
-    currentAckMeta.benchRevision > 0
-      ? currentAckMeta.benchRevision
-      : 0;
+  const currentProductAckRevision = isAckBoundToCurrentSessionAndProduct
+    ? currentAckMeta.benchRevision
+    : 0;
 
   let derivedState = "not_synced";
   let derivedMessage =
@@ -2144,10 +2429,14 @@ export function useBenchV2LiveTelemetryPublisher({
     derivedMessage = currentErrorMeta.message;
   } else if (hasUnsyncedChanges) {
     derivedState = "unsynced";
-    derivedMessage = currentAckMeta
+    derivedMessage = isAckBoundToCurrentSessionAndProduct
       ? `Unsynced local edits since acknowledged rev ${currentAckMeta.benchRevision}. Click Sync for Sidekick to publish newer edits.`
       : "Unsynced local bench state. Click Sync for Sidekick to publish snapshot.";
-  } else if (currentAckMeta && currentObservedFingerprint === currentAckFingerprint) {
+  } else if (
+    isAckBoundToCurrentSessionAndProduct &&
+    currentObservedFingerprint &&
+    currentObservedFingerprint === currentAckFingerprint
+  ) {
     derivedState = "stored";
     derivedMessage = `Revision ${currentAckMeta.benchRevision} stored in process memory cache (expires ${currentAckMeta.expiresAt || "after 30m from capture"}; volatile across server restarts or separate workers).`;
   } else if (!isCurrentProductReadyToSync) {
@@ -2162,6 +2451,8 @@ export function useBenchV2LiveTelemetryPublisher({
     benchSessionId: benchSessionIdRef.current,
     benchRevision: currentProductAckRevision,
     acknowledgedRevision: currentProductAckRevision,
+    observedFingerprint: currentObservedFingerprint,
+    acknowledgedFingerprint: currentAckFingerprint,
     hasUnsyncedChanges,
     isSyncInFlight: Boolean(isSyncInFlightRef.current),
     canSyncCurrentProduct: Boolean(
@@ -2173,12 +2464,18 @@ export function useBenchV2LiveTelemetryPublisher({
         !isBaselineReloading
     ),
     slotExposureState: slotExposureStateRef.current,
-    reportId: currentAckMeta?.reportId || null,
-    productId: currentAckMeta?.productId || activeProductId || null,
-    clientStateChangedAt: currentEditTimestamp || currentAckMeta?.clientStateChangedAt || null,
-    capturedAt: currentAckMeta?.capturedAt || null,
-    serverReceivedAt: currentAckMeta?.serverReceivedAt || null,
-    expiresAt: currentAckMeta?.expiresAt || null,
+    reportId: isAckBoundToCurrentSessionAndProduct ? currentAckMeta.reportId || null : null,
+    productId: isAckBoundToCurrentSessionAndProduct
+      ? currentAckMeta.productId
+      : activeProductId || null,
+    clientStateChangedAt:
+      currentEditTimestamp ||
+      (isAckBoundToCurrentSessionAndProduct ? currentAckMeta.clientStateChangedAt || null : null),
+    capturedAt: isAckBoundToCurrentSessionAndProduct ? currentAckMeta.capturedAt || null : null,
+    serverReceivedAt: isAckBoundToCurrentSessionAndProduct
+      ? currentAckMeta.serverReceivedAt || null
+      : null,
+    expiresAt: isAckBoundToCurrentSessionAndProduct ? currentAckMeta.expiresAt || null : null,
     errorCode: currentErrorMeta?.code || null,
     message: derivedMessage
   };

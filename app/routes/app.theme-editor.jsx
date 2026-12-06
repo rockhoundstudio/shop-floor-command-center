@@ -1,5 +1,5 @@
 // FILE: app/routes/app.theme-editor.jsx
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import {
   useLoaderData,
   useActionData,
@@ -19,6 +19,9 @@ import {
   getThemePreviewObservationStatus,
   revokeThemePreviewObservationSession,
 } from "../utils/meta-injector.sidekick-report-cache.server.js";
+import {
+  useCommandCenterAutoReportScheduler,
+} from "../utils/command-center.auto-report-scheduler.jsx";
 
 const PINNED_FILES = [
   "config/settings_schema.json",
@@ -29,17 +32,23 @@ const PINNED_FILES = [
 ];
 
 const THEME_READBACK_MODE = "theme_editor_readback";
+const THEME_AUTO_READBACK_DEBOUNCE_MS = 1500;
+const THEME_READBACK_CLIENT_TIMEOUT_MS = 25000;
+const MAX_ACK_FINGERPRINT_SCOPES = 24;
 const PRODUCT_GID_REGEX = /^gid:\/\/shopify\/Product\/\d+$/;
+const REQUEST_CORRELATION_ID_REGEX = /^[A-Za-z0-9._:-]{6,120}$/;
+const REPORT_ID_REGEX = /^srep_[a-f0-9]{64}$/;
 const MAX_SECTION_SCHEMA_READS = 14;
 const PRODUCT_SELECTOR_LIMIT = 25;
 const MEDIA_READ_LIMIT = 25;
 const VARIANT_READ_LIMIT = 25;
 const METAFIELD_READ_LIMIT = 100;
 
-const PREVIEW_NON_REVALIDATING_INTENTS = new Set([
+const NON_REVALIDATING_ACTION_INTENTS = new Set([
   "mintPreviewPairing",
   "getPreviewObservationStatus",
   "revokePreviewObservation",
+  "publishThemeReadback",
 ]);
 
 const SHARED_GROUP_ASSET_KEYS = [
@@ -49,15 +58,93 @@ const SHARED_GROUP_ASSET_KEYS = [
   "sections/aside-group.json",
 ];
 
-// Prevent Multi Tools pairing/status/revoke fetcher actions from re-running
-// the route loader and disturbing unsaved editor state, while preserving
-// default revalidation for unrelated theme save/file actions.
+// Prevent Multi Tools pairing/status/revoke and read-only `publishThemeReadback`
+// fetcher actions from re-running the route loader and disturbing unsaved editor
+// state (`currentContent`, `selectedFile`, product choice), while preserving
+// default revalidation for all theme save/create/duplicate/rename/delete/populate
+// and Gemini actions.
 export function shouldRevalidate({ formData, defaultShouldRevalidate }) {
   const intent = formData?.get("intent");
-  if (typeof intent === "string" && PREVIEW_NON_REVALIDATING_INTENTS.has(intent)) {
+  if (typeof intent === "string" && NON_REVALIDATING_ACTION_INTENTS.has(intent)) {
     return false;
   }
   return defaultShouldRevalidate;
+}
+
+function sanitizeReadbackCorrelationId(rawVal) {
+  if (typeof rawVal !== "string") return null;
+  const trimmed = rawVal.trim();
+  if (!trimmed || !REQUEST_CORRELATION_ID_REGEX.test(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
+function sanitizeReadbackTriggerSource(rawVal) {
+  if (rawVal === "auto" || rawVal === "manual") {
+    return rawVal;
+  }
+  return "manual";
+}
+
+function upsertBoundedAckFingerprintByScope(prevState, scopeKey, sentFingerprint) {
+  if (
+    typeof scopeKey !== "string" ||
+    scopeKey.trim() === "" ||
+    typeof sentFingerprint !== "string" ||
+    sentFingerprint === ""
+  ) {
+    return prevState;
+  }
+
+  const safePrev =
+    prevState && typeof prevState === "object" && !Array.isArray(prevState)
+      ? prevState
+      : {};
+  const priorEntries = Object.entries(safePrev);
+
+  if (
+    priorEntries.length > 0 &&
+    priorEntries.length <= MAX_ACK_FINGERPRINT_SCOPES &&
+    priorEntries[priorEntries.length - 1][0] === scopeKey &&
+    priorEntries[priorEntries.length - 1][1] === sentFingerprint
+  ) {
+    return prevState;
+  }
+
+  const reordered = priorEntries.filter(([existingKey]) => existingKey !== scopeKey);
+  reordered.push([scopeKey, sentFingerprint]);
+
+  const boundedEntries =
+    reordered.length > MAX_ACK_FINGERPRINT_SCOPES
+      ? reordered.slice(reordered.length - MAX_ACK_FINGERPRINT_SCOPES)
+      : reordered;
+
+  return Object.freeze(Object.fromEntries(boundedEntries));
+}
+
+function buildStructuredThemeReadbackOutcome({
+  status,
+  trigger = "manual",
+  reportId = null,
+  productId = null,
+  themeId = null,
+  sentFingerprint = null,
+  ackFingerprint = null,
+  errorCode = null,
+  message = null,
+}) {
+  return Object.freeze({
+    status,
+    trigger,
+    reportId: typeof reportId === "string" && reportId.trim() !== "" ? reportId.trim() : null,
+    productId: typeof productId === "string" && productId.trim() !== "" ? productId.trim() : null,
+    themeId: typeof themeId === "string" && themeId.trim() !== "" ? themeId.trim() : null,
+    sentFingerprint: typeof sentFingerprint === "string" ? sentFingerprint : null,
+    ackFingerprint: typeof ackFingerprint === "string" ? ackFingerprint : null,
+    errorCode: typeof errorCode === "string" && errorCode.trim() !== "" ? errorCode.trim() : null,
+    message: typeof message === "string" && message.trim() !== "" ? message.trim() : null,
+  });
 }
 
 // ── SHARED BROWSER-SAFE PURE SCHEMA EXTRACTOR ────────────────────────────────
@@ -1001,6 +1088,14 @@ export const action = async ({ request }) => {
   const intent = formData.get("intent");
   const assetKey = formData.get("assetKey");
   const timestamp = Date.now();
+  const requestCorrelationId =
+    intent === "publishThemeReadback"
+      ? sanitizeReadbackCorrelationId(formData.get("requestCorrelationId"))
+      : null;
+  const triggerSource =
+    intent === "publishThemeReadback"
+      ? sanitizeReadbackTriggerSource(formData.get("triggerSource"))
+      : null;
 
   if (intent === "getPreviewObservationStatus") {
     const statusRes = getThemePreviewObservationStatus({ shop });
@@ -1151,11 +1246,17 @@ export const action = async ({ request }) => {
           {
             intent,
             success: false,
+            code: "invalid_product_gid",
+            requestCorrelationId,
+            triggerSource,
             error:
               "A genuine Shopify Product GID (gid://shopify/Product/<digits>) is required to publish a theme readback report.",
             timestamp,
           },
-          { status: 400 }
+          {
+            status: 400,
+            headers: { "Cache-Control": "private, no-store" },
+          }
         );
       }
 
@@ -1494,45 +1595,60 @@ export const action = async ({ request }) => {
         liveState: null,
       });
 
-      if (!storeResult || storeResult.ok !== true) {
+      if (!storeResult || storeResult.ok !== true || !storeResult.report?.reportId) {
         return Response.json(
           {
             intent,
             success: false,
+            code: storeResult?.code || "store_telemetry_rejected",
+            requestCorrelationId,
+            triggerSource,
             error:
               storeResult?.message ||
               `Failed to store theme readback report (${storeResult?.code || "unknown_error"}).`,
             storeResult,
             timestamp,
           },
-          { status: 400 }
+          {
+            status: 400,
+            headers: { "Cache-Control": "private, no-store" },
+          }
         );
       }
 
-      return Response.json({
-        intent,
-        success: true,
-        message: `Published Theme Readback snapshot (${storeResult.report?.reportId}) for ${productSnapshot.title}.`,
-        readbackMeta: {
-          reportId: storeResult.report?.reportId || null,
-          mode: THEME_READBACK_MODE,
-          capturedAt,
-          expiresAt: storeResult.report?.expiresAt || null,
-          themeId: theme.id,
-          themeName: theme.name,
-          productId: productSnapshot.id,
-          productTitle: productSnapshot.title,
-          productStatus: productSnapshot.status,
-          selectedFile: effectiveSectionKey,
-          hasUnsavedAppDraft,
-          reportChunkCount: storeResult.report?.reportChunkCount ?? null,
-          uiAuditChunkCount: storeResult.report?.uiAuditChunkCount ?? null,
-          isCoverageComplete:
-            productSnapshot.coverageCompleteness.isComplete && sectionSchemaCoverage.isComplete,
-          deduplicated: Boolean(storeResult.deduplicated),
+      return Response.json(
+        {
+          intent,
+          success: true,
+          requestCorrelationId,
+          triggerSource,
+          message: `Published Theme Readback snapshot (${storeResult.report.reportId}) for ${productSnapshot.title}.`,
+          readbackMeta: {
+            reportId: storeResult.report.reportId,
+            mode: THEME_READBACK_MODE,
+            capturedAt,
+            storedAt: storeResult.report.storedAt || capturedAt,
+            expiresAt: storeResult.report.expiresAt || null,
+            themeId: theme.id,
+            themeName: theme.name,
+            productId: productSnapshot.id,
+            productTitle: productSnapshot.title,
+            productStatus: productSnapshot.status,
+            selectedFile: effectiveSectionKey,
+            selectedEditorFileKey: selectedFileKey,
+            hasUnsavedAppDraft,
+            reportChunkCount: storeResult.report.reportChunkCount ?? null,
+            uiAuditChunkCount: storeResult.report.uiAuditChunkCount ?? null,
+            isCoverageComplete:
+              productSnapshot.coverageCompleteness.isComplete && sectionSchemaCoverage.isComplete,
+            deduplicated: Boolean(storeResult.deduplicated),
+          },
+          timestamp,
         },
-        timestamp,
-      });
+        {
+          headers: { "Cache-Control": "private, no-store" },
+        }
+      );
     }
 
     if (intent === "saveAsset" || intent === "createAsset" || intent === "duplicateAsset") {
@@ -1774,11 +1890,31 @@ export const action = async ({ request }) => {
       }
     }
 
-    return Response.json({ error: "Invalid intent", timestamp }, { status: 400 });
+    return Response.json(
+      {
+        intent: intent || "unknown",
+        requestCorrelationId,
+        triggerSource,
+        error: "Invalid intent",
+        timestamp,
+      },
+      { status: 400 }
+    );
 
   } catch (error) {
     console.error("Action error:", error);
-    return Response.json({ error: error.message, timestamp }, { status: 500 });
+    return Response.json(
+      {
+        intent: intent || "unknown",
+        success: false,
+        code: "action_exception",
+        requestCorrelationId,
+        triggerSource,
+        error: error.message,
+        timestamp,
+      },
+      { status: 500 }
+    );
   }
 };
 
@@ -1799,11 +1935,16 @@ export default function ThemeEditorTab() {
   const navigation = useNavigation();
   const navigate = useNavigate();
   const previewFetcher = useFetcher();
+  const readbackFetcher = useFetcher();
+  const readbackFetcherRef = useRef(readbackFetcher);
+  readbackFetcherRef.current = readbackFetcher;
 
   const [localFiles, setLocalFiles] = useState([]);
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedTab, setSelectedTab] = useState(0);
   const [selectedFile, setSelectedFile] = useState(null);
+  const [loadedAssetKey, setLoadedAssetKey] = useState(null);
+  const [savedMutationEpoch, setSavedMutationEpoch] = useState(0);
   
   const [originalContent, setOriginalContent] = useState("");
   const [currentContent, setCurrentContent] = useState("");
@@ -1815,6 +1956,8 @@ export default function ThemeEditorTab() {
   const [selectedProductGid, setSelectedProductGid] = useState("");
   const [customProductGidInput, setCustomProductGidInput] = useState("");
   const [lastReadbackMeta, setLastReadbackMeta] = useState(null);
+  const [readbackErrorBanner, setReadbackErrorBanner] = useState(null);
+  const [ackFingerprintByScope, setAckFingerprintByScope] = useState(() => Object.freeze({}));
 
   // Isolated Multi Tools preview-observation state (never resets editor draft)
   const [previewStatus, setPreviewStatus] = useState(initialPreviewStatus);
@@ -1837,6 +1980,11 @@ export default function ThemeEditorTab() {
 
   const lastProcessedActionRef = useRef(null);
   const lastProcessedPreviewRef = useRef(null);
+  const processedReadbackCorrelationIdsRef = useRef(new Set());
+  const lifecycleGenerationRef = useRef(0);
+  const readbackAttemptSeqRef = useRef(0);
+  const activeReadbackAttemptRef = useRef(null);
+  const observedBusyReadbackCorrelationIdRef = useRef(null);
 
   const isNavigating = navigation.state !== "idle";
   const hasChanges = currentContent !== originalContent;
@@ -1844,14 +1992,69 @@ export default function ThemeEditorTab() {
   const isAssisting = isNavigating && navigation.formData?.get("intent") === "geminiAssist";
   const isResearching = isNavigating && navigation.formData?.get("intent") === "geminiResearch";
   const isPopulating = isNavigating && navigation.formData?.get("intent") === "populateMosaic";
-  const isPublishingReadback =
-    isNavigating && navigation.formData?.get("intent") === "publishThemeReadback";
+
+  // Single-flight readback busy state owned exclusively by `readbackFetcher`
+  const isPublishingReadback = readbackFetcher.state !== "idle";
 
   const previewBusyIntent =
     previewFetcher.state !== "idle" ? previewFetcher.formData?.get("intent") : null;
   const isMintingPreview = previewBusyIntent === "mintPreviewPairing";
   const isRefreshingPreview = previewBusyIntent === "getPreviewObservationStatus";
   const isRevokingPreview = previewBusyIntent === "revokePreviewObservation";
+
+  const activeThemeId =
+    typeof theme?.id === "string" && theme.id.trim() !== ""
+      ? theme.id.trim()
+      : theme?.id !== undefined && theme?.id !== null && String(theme.id).trim() !== ""
+        ? String(theme.id).trim()
+        : null;
+
+  const effectiveProductGid = useMemo(() => {
+    const rawCustom = customProductGidInput.trim();
+    if (rawCustom) {
+      return rawCustom.startsWith("gid://shopify/Product/")
+        ? rawCustom
+        : /^\d+$/.test(rawCustom)
+          ? `gid://shopify/Product/${rawCustom}`
+          : rawCustom;
+    }
+    return selectedProductGid;
+  }, [customProductGidInput, selectedProductGid]);
+
+  const hasValidTargetProductGid = Boolean(
+    effectiveProductGid && PRODUCT_GID_REGEX.test(effectiveProductGid)
+  );
+
+  // StrictMode-safe mount/unmount lifecycle generation & pending-attempt settlement.
+  // Settles any pending readback promise on unmount without touching user editor buffers.
+  useEffect(() => {
+    lifecycleGenerationRef.current += 1;
+    const mountedGen = lifecycleGenerationRef.current;
+
+    return () => {
+      if (lifecycleGenerationRef.current === mountedGen) {
+        lifecycleGenerationRef.current += 1;
+      } else {
+        lifecycleGenerationRef.current += 1;
+      }
+      const pending = activeReadbackAttemptRef.current;
+      if (pending) {
+        activeReadbackAttemptRef.current = null;
+        pending.settle(
+          buildStructuredThemeReadbackOutcome({
+            status: "superseded",
+            trigger: pending.trigger,
+            productId: pending.productId,
+            themeId: pending.themeId,
+            sentFingerprint: pending.sentFingerprint,
+            errorCode: "component_disposed_transport_unabortable",
+            message:
+              "Theme Editor unmounted before readback response settled; client invalidated local acknowledgment (useFetcher transport cannot abort an already-submitted server read).",
+          })
+        );
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (files.length > 0) {
@@ -1925,6 +2128,8 @@ export default function ThemeEditorTab() {
     }
   }, [previewFetcher.data]);
 
+  // Foreground action handler for asset load/save/create/rename/delete/populate/Gemini ONLY.
+  // (`publishThemeReadback` is owned exclusively by `readbackFetcher` below.)
   useEffect(() => {
     if (actionData) {
       if (actionData.timestamp !== lastProcessedActionRef.current) {
@@ -1933,22 +2138,22 @@ export default function ThemeEditorTab() {
         if (actionData.intent === "fetchAsset") {
           setOriginalContent(actionData.content);
           setCurrentContent(actionData.content);
+          setLoadedAssetKey(actionData.assetKey || null);
           setResearchData("");
-        } else if (actionData.intent === "publishThemeReadback") {
-          if (actionData.success && actionData.readbackMeta) {
-            setLastReadbackMeta(actionData.readbackMeta);
-            shopify.toast.show(actionData.message || "Theme Readback published to Sidekick.");
-          }
         } else if (actionData.success) {
           shopify.toast.show(actionData.message);
           
           if (actionData.intent === "saveAsset") {
             setOriginalContent(actionData.content);
+            setLoadedAssetKey(actionData.assetKey || selectedFile || null);
+            setSavedMutationEpoch((v) => v + 1);
             setShowDiff(false);
           } else if (actionData.intent === "createAsset" || actionData.intent === "duplicateAsset") {
             setSelectedFile(actionData.assetKey);
+            setLoadedAssetKey(actionData.assetKey);
             setOriginalContent(actionData.content);
             setCurrentContent(actionData.content);
+            setSavedMutationEpoch((v) => v + 1);
             setIsNewModalOpen(false);
             setIsDuplicateModalOpen(false);
             setNewFileName(""); 
@@ -1956,17 +2161,23 @@ export default function ThemeEditorTab() {
             setLocalFiles((prev) => prev.some((f) => f.key === actionData.assetKey) ? prev : [...prev, { key: actionData.assetKey }]);
           } else if (actionData.intent === "renameAsset") {
             setSelectedFile(actionData.assetKey);
+            setLoadedAssetKey(actionData.assetKey);
             setOriginalContent(actionData.content);
             setCurrentContent(actionData.content);
+            setSavedMutationEpoch((v) => v + 1);
             setIsRenameModalOpen(false);
             setRenameInput(""); 
             setLocalFiles((prev) => prev.map((f) => f.key === actionData.oldKey ? { ...f, key: actionData.assetKey } : f));
           } else if (actionData.intent === "deleteAsset") {
             setSelectedFile(null);
+            setLoadedAssetKey(null);
             setCurrentContent("");
             setOriginalContent("");
+            setSavedMutationEpoch((v) => v + 1);
             setIsDeleteModalOpen(false);
             setLocalFiles((prev) => prev.filter((f) => f.key !== actionData.assetKey));
+          } else if (actionData.intent === "populateMosaic") {
+            setSavedMutationEpoch((v) => v + 1);
           }
         } else if (actionData.intent === "geminiAssist") {
           setCurrentContent(actionData.modifiedContent);
@@ -1978,19 +2189,599 @@ export default function ThemeEditorTab() {
         }
       }
     }
-  }, [actionData]);
+  }, [actionData, selectedFile]);
 
-  const effectiveProductGid = (() => {
-    const rawCustom = customProductGidInput.trim();
-    if (rawCustom) {
-      return rawCustom.startsWith("gid://shopify/Product/")
-        ? rawCustom
-        : /^\d+$/.test(rawCustom)
-          ? `gid://shopify/Product/${rawCustom}`
-          : rawCustom;
+  // ==========================================================================
+  // CONNECTED MULTI TOOLS THEME READBACK SINGLE-FLIGHT TRANSPORT & SCHEDULER
+  // Reports ONLY this app's local editor buffer + verified saved MAIN theme
+  // assets & product snapshot (NEVER claims native Online Store Editor unsaved
+  // settings). Both manual Publish and 1500ms debounced auto-reporting share
+  // this sole `readbackFetcher` owner.
+  // ==========================================================================
+  const themeReadbackEnabled = Boolean(activeThemeId && hasValidTargetProductGid);
+
+  const themeReadbackScopeKey = useMemo(() => {
+    if (!themeReadbackEnabled) return null;
+    return `${activeThemeId}::${effectiveProductGid}::${selectedFile || "__NO_FILE_SELECTED__"}`;
+  }, [themeReadbackEnabled, activeThemeId, effectiveProductGid, selectedFile]);
+
+  // Wait for `fetchAsset` to finish populating `originalContent`/`currentContent`
+  // for a newly clicked `selectedFile` so we never publish the previous file's
+  // text buffer under the newly selected file's assetKey.
+  const isSelectedFileBufferLoadedAndAligned = Boolean(
+    selectedFile === null || loadedAssetKey === selectedFile
+  );
+
+  const themeReadbackCandidateFingerprint = useMemo(() => {
+    if (!themeReadbackEnabled || !isSelectedFileBufferLoadedAndAligned) {
+      return null;
     }
-    return selectedProductGid;
-  })();
+    return JSON.stringify({
+      schema: "theme_readback_candidate_v1",
+      themeId: activeThemeId,
+      productId: effectiveProductGid,
+      selectedFile: selectedFile || null,
+      bufferProvenance: selectedFile
+        ? hasChanges
+          ? "this_app_unsaved_draft"
+          : "matches_loaded_saved_asset"
+        : "no_file_selected",
+      savedMutationEpoch,
+      draftContent: selectedFile ? currentContent : null,
+    });
+  }, [
+    themeReadbackEnabled,
+    isSelectedFileBufferLoadedAndAligned,
+    activeThemeId,
+    effectiveProductGid,
+    selectedFile,
+    hasChanges,
+    savedMutationEpoch,
+    currentContent,
+  ]);
+
+  const currentScopeAckFingerprint =
+    themeReadbackScopeKey &&
+    ackFingerprintByScope &&
+    Object.prototype.hasOwnProperty.call(ackFingerprintByScope, themeReadbackScopeKey)
+      ? ackFingerprintByScope[themeReadbackScopeKey] || null
+      : null;
+
+  const isThemeReadbackBusy = Boolean(
+    isNavigating || isPublishingReadback || activeReadbackAttemptRef.current !== null
+  );
+
+  const isThemeReadbackReady = Boolean(
+    themeReadbackEnabled &&
+      !loaderError &&
+      isSelectedFileBufferLoadedAndAligned &&
+      typeof themeReadbackCandidateFingerprint === "string" &&
+      themeReadbackCandidateFingerprint !== ""
+  );
+
+  // Pure semantic prerequisite identity (excludes `isBusy`, `isPublishingReadback`,
+  // timestamps, reportIds, and attempt counters).
+  const themeReadbackReadinessKey = useMemo(
+    () =>
+      [
+        activeThemeId || "no_theme",
+        effectiveProductGid || "no_product",
+        selectedFile || "no_file",
+        loadedAssetKey || "no_loaded_asset",
+        `saved_epoch:${savedMutationEpoch}`,
+      ].join("::"),
+    [activeThemeId, effectiveProductGid, selectedFile, loadedAssetKey, savedMutationEpoch]
+  );
+
+  const liveReadbackInputsRef = useRef({
+    activeThemeId,
+    effectiveProductGid,
+    hasValidTargetProductGid,
+    selectedFile,
+    loadedAssetKey,
+    currentContent,
+    hasChanges,
+    isNavigating,
+    loaderError,
+    themeReadbackScopeKey,
+    themeReadbackCandidateFingerprint,
+  });
+  liveReadbackInputsRef.current = {
+    activeThemeId,
+    effectiveProductGid,
+    hasValidTargetProductGid,
+    selectedFile,
+    loadedAssetKey,
+    currentContent,
+    hasChanges,
+    isNavigating,
+    loaderError,
+    themeReadbackScopeKey,
+    themeReadbackCandidateFingerprint,
+  };
+
+  // Settle `activeReadbackAttemptRef` when `readbackFetcher` returns to `"idle"`.
+  // Correlates strictly by `requestCorrelationId` so stale `readbackFetcher.data`
+  // from an earlier request NEVER satisfies a new attempt.
+  useEffect(() => {
+    const activeAttempt = activeReadbackAttemptRef.current;
+    if (!activeAttempt) {
+      return;
+    }
+
+    if (readbackFetcher.state !== "idle") {
+      observedBusyReadbackCorrelationIdRef.current = activeAttempt.requestCorrelationId;
+      return;
+    }
+
+    const rawData = readbackFetcher.data;
+    const echoedCorrelationId =
+      rawData && typeof rawData === "object"
+        ? sanitizeReadbackCorrelationId(rawData.requestCorrelationId)
+        : null;
+
+    const hasExactMatchedResponse =
+      echoedCorrelationId === activeAttempt.requestCorrelationId;
+
+    // If `readbackFetcher.data` still holds an older request's response before
+    // `readbackFetcher.submit` transitioned through busy for this attempt, wait.
+    if (
+      !hasExactMatchedResponse &&
+      observedBusyReadbackCorrelationIdRef.current !== activeAttempt.requestCorrelationId
+    ) {
+      return;
+    }
+
+    if (
+      echoedCorrelationId &&
+      echoedCorrelationId !== activeAttempt.requestCorrelationId &&
+      observedBusyReadbackCorrelationIdRef.current !== activeAttempt.requestCorrelationId
+    ) {
+      return;
+    }
+
+    if (processedReadbackCorrelationIdsRef.current.has(activeAttempt.requestCorrelationId)) {
+      return;
+    }
+    processedReadbackCorrelationIdsRef.current.add(activeAttempt.requestCorrelationId);
+    while (processedReadbackCorrelationIdsRef.current.size > 64) {
+      const oldestId = processedReadbackCorrelationIdsRef.current.values().next().value;
+      if (oldestId === undefined) break;
+      processedReadbackCorrelationIdsRef.current.delete(oldestId);
+    }
+
+    if (
+      activeReadbackAttemptRef.current &&
+      activeReadbackAttemptRef.current.attemptId === activeAttempt.attemptId
+    ) {
+      activeReadbackAttemptRef.current = null;
+      observedBusyReadbackCorrelationIdRef.current = null;
+    }
+
+    // Reject stale completions if lifecycle generation advanced or scope changed
+    const currentLiveScopeKey = liveReadbackInputsRef.current.themeReadbackScopeKey;
+    if (
+      activeAttempt.invalidated ||
+      activeAttempt.lifecycleGen !== lifecycleGenerationRef.current ||
+      currentLiveScopeKey !== activeAttempt.scopeKey
+    ) {
+      activeAttempt.settle(
+        buildStructuredThemeReadbackOutcome({
+          status: "superseded",
+          trigger: activeAttempt.trigger,
+          productId: activeAttempt.productId,
+          themeId: activeAttempt.themeId,
+          sentFingerprint: activeAttempt.sentFingerprint,
+          errorCode: "stale_scope_response_ignored",
+          message:
+            "Ignored Theme Readback response from a superseded scope (note: server point-in-time capture, if stored before scope change, remains historical in RAM until expiry).",
+        })
+      );
+      return;
+    }
+
+    // Require BOTH exact `requestCorrelationId` match AND genuine server report
+    // storage receipt (`success === true`, valid `srep_` reportId, matching mode,
+    // themeId, and productId). Echoed correlation ID alone never proves storage.
+    const meta =
+      rawData && typeof rawData === "object" && rawData.readbackMeta && typeof rawData.readbackMeta === "object"
+        ? rawData.readbackMeta
+        : null;
+    const ackReportId =
+      typeof meta?.reportId === "string" && REPORT_ID_REGEX.test(meta.reportId.trim())
+        ? meta.reportId.trim()
+        : null;
+
+    const isGenuineVerifiedReadbackAck = Boolean(
+      hasExactMatchedResponse &&
+        rawData.intent === "publishThemeReadback" &&
+        rawData.success === true &&
+        ackReportId &&
+        meta.mode === THEME_READBACK_MODE &&
+        String(meta.themeId || "") === activeAttempt.themeId &&
+        meta.productId === activeAttempt.productId &&
+        (meta.selectedEditorFileKey ?? null) === activeAttempt.selectedFile
+    );
+
+    if (isGenuineVerifiedReadbackAck) {
+      setAckFingerprintByScope((prev) =>
+        upsertBoundedAckFingerprintByScope(
+          prev,
+          activeAttempt.scopeKey,
+          activeAttempt.sentFingerprint
+        )
+      );
+      setLastReadbackMeta({
+        ...meta,
+        acknowledgedScopeKey: activeAttempt.scopeKey,
+        acknowledgedFingerprint: activeAttempt.sentFingerprint,
+        triggerSource: activeAttempt.trigger,
+      });
+      setReadbackErrorBanner(null);
+
+      if (activeAttempt.trigger === "manual") {
+        shopify.toast.show(
+          rawData.message || "Theme Readback published to Sidekick."
+        );
+      }
+
+      activeAttempt.settle(
+        buildStructuredThemeReadbackOutcome({
+          status: "acknowledged",
+          trigger: activeAttempt.trigger,
+          reportId: ackReportId,
+          productId: activeAttempt.productId,
+          themeId: activeAttempt.themeId,
+          sentFingerprint: activeAttempt.sentFingerprint,
+          ackFingerprint: activeAttempt.sentFingerprint,
+          errorCode: null,
+          message: rawData.message || `Published Theme Readback (${ackReportId}).`,
+        })
+      );
+      return;
+    }
+
+    const errCode =
+      (rawData && typeof rawData === "object" && typeof rawData.code === "string" && rawData.code.trim()) ||
+      (!hasExactMatchedResponse ? "missing_or_mismatched_readback_response" : "readback_publish_failed");
+    const errMsg =
+      (rawData && typeof rawData === "object" && typeof rawData.error === "string" && rawData.error.trim()) ||
+      "Theme Readback publish failed or returned an unverified response.";
+
+    setReadbackErrorBanner({
+      code: errCode,
+      message: errMsg,
+      scopeKey: activeAttempt.scopeKey,
+      failedAt: new Date().toISOString(),
+    });
+
+    activeAttempt.settle(
+      buildStructuredThemeReadbackOutcome({
+        status: "failed",
+        trigger: activeAttempt.trigger,
+        productId: activeAttempt.productId,
+        themeId: activeAttempt.themeId,
+        sentFingerprint: activeAttempt.sentFingerprint,
+        errorCode: errCode,
+        message: errMsg,
+      })
+    );
+  }, [readbackFetcher.state, readbackFetcher.data]);
+
+  const dispatchThemeReadbackPublish = useCallback(
+    ({
+      trigger = "manual",
+      expectedScopeKey = null,
+      expectedCandidateFingerprint = null,
+      signal = null,
+    } = {}) => {
+      const normalizedTrigger = trigger === "auto" ? "auto" : "manual";
+      const live = liveReadbackInputsRef.current;
+
+      if (signal?.aborted) {
+        return Promise.resolve(
+          buildStructuredThemeReadbackOutcome({
+            status: "superseded",
+            trigger: normalizedTrigger,
+            productId: live.effectiveProductGid || null,
+            themeId: live.activeThemeId || null,
+            errorCode: "caller_aborted",
+            message: "Readback publish cancelled before submission.",
+          })
+        );
+      }
+
+      // Strict single-flight guard across both `activeReadbackAttemptRef` and
+      // underlying `readbackFetcher.state` (including any draining request from a
+      // prior scope that `useFetcher` cannot abort at the network layer).
+      if (
+        activeReadbackAttemptRef.current !== null ||
+        readbackFetcherRef.current.state !== "idle"
+      ) {
+        return Promise.resolve(
+          buildStructuredThemeReadbackOutcome({
+            status: "skipped",
+            trigger: normalizedTrigger,
+            productId: live.effectiveProductGid || null,
+            themeId: live.activeThemeId || null,
+            errorCode: "readback_in_flight",
+            message: "A Theme Readback request is already in flight.",
+          })
+        );
+      }
+
+      if (live.isNavigating) {
+        return Promise.resolve(
+          buildStructuredThemeReadbackOutcome({
+            status: "skipped",
+            trigger: normalizedTrigger,
+            productId: live.effectiveProductGid || null,
+            themeId: live.activeThemeId || null,
+            errorCode: "foreground_action_busy",
+            message: "Skipped Theme Readback while a foreground Theme Editor action is running.",
+          })
+        );
+      }
+
+      if (!live.activeThemeId || live.loaderError) {
+        return Promise.resolve(
+          buildStructuredThemeReadbackOutcome({
+            status: "skipped",
+            trigger: normalizedTrigger,
+            productId: live.effectiveProductGid || null,
+            themeId: live.activeThemeId || null,
+            errorCode: "theme_not_ready",
+            message: "Active MAIN theme is not loaded.",
+          })
+        );
+      }
+
+      if (!live.hasValidTargetProductGid) {
+        if (normalizedTrigger === "manual") {
+          shopify.toast.show(
+            "Select a valid product or enter a numeric Product ID / GID first."
+          );
+        }
+        return Promise.resolve(
+          buildStructuredThemeReadbackOutcome({
+            status: "skipped",
+            trigger: normalizedTrigger,
+            productId: live.effectiveProductGid || null,
+            themeId: live.activeThemeId,
+            errorCode: "invalid_product_gid",
+            message: "Select a valid Shopify Product GID before publishing Theme Readback.",
+          })
+        );
+      }
+
+      if (live.selectedFile !== null && live.loadedAssetKey !== live.selectedFile) {
+        return Promise.resolve(
+          buildStructuredThemeReadbackOutcome({
+            status: "skipped",
+            trigger: normalizedTrigger,
+            productId: live.effectiveProductGid,
+            themeId: live.activeThemeId,
+            errorCode: "selected_asset_loading",
+            message: "Selected file content is still loading; waiting before publishing readback.",
+          })
+        );
+      }
+
+      const sentScopeKey = live.themeReadbackScopeKey;
+      const sentFingerprint = live.themeReadbackCandidateFingerprint;
+
+      if (!sentScopeKey || !sentFingerprint) {
+        return Promise.resolve(
+          buildStructuredThemeReadbackOutcome({
+            status: "skipped",
+            trigger: normalizedTrigger,
+            productId: live.effectiveProductGid,
+            themeId: live.activeThemeId,
+            errorCode: "candidate_not_ready",
+            message: "Theme Readback candidate fingerprint is not ready.",
+          })
+        );
+      }
+
+      if (
+        (expectedScopeKey && expectedScopeKey !== sentScopeKey) ||
+        (expectedCandidateFingerprint && expectedCandidateFingerprint !== sentFingerprint)
+      ) {
+        return Promise.resolve(
+          buildStructuredThemeReadbackOutcome({
+            status: "superseded",
+            trigger: normalizedTrigger,
+            productId: live.effectiveProductGid,
+            themeId: live.activeThemeId,
+            sentFingerprint,
+            errorCode: "candidate_or_scope_changed_before_submit",
+            message: "Target scope or editor buffer changed before readback submission.",
+          })
+        );
+      }
+
+      readbackAttemptSeqRef.current += 1;
+      const attemptId = readbackAttemptSeqRef.current;
+      const requestCorrelationId = `trb_${Date.now()}_${attemptId}_${Math.random()
+        .toString(36)
+        .slice(2, 8)}`;
+      const capturedThemeId = live.activeThemeId;
+      const capturedProductId = live.effectiveProductGid;
+      const capturedSelectedFile = live.selectedFile || null;
+      const capturedDraftContent = capturedSelectedFile ? live.currentContent : null;
+      const capturedGen = lifecycleGenerationRef.current;
+
+      setReadbackErrorBanner(null);
+
+      return new Promise((resolvePromise) => {
+        let settled = false;
+        let timeoutId = null;
+
+        const cleanupAndSettle = (outcome) => {
+          if (settled) return;
+          settled = true;
+          if (timeoutId !== null) {
+            clearTimeout(timeoutId);
+            timeoutId = null;
+          }
+          if (signal && typeof signal.removeEventListener === "function") {
+            try {
+              signal.removeEventListener("abort", onCallerAbort);
+            } catch {
+              // Ignore listener removal error
+            }
+          }
+          if (
+            activeReadbackAttemptRef.current &&
+            activeReadbackAttemptRef.current.attemptId === attemptId
+          ) {
+            activeReadbackAttemptRef.current = null;
+            observedBusyReadbackCorrelationIdRef.current = null;
+          }
+          resolvePromise(outcome);
+        };
+
+        const onCallerAbort = () => {
+          if (
+            activeReadbackAttemptRef.current &&
+            activeReadbackAttemptRef.current.attemptId === attemptId
+          ) {
+            activeReadbackAttemptRef.current.invalidated = true;
+          }
+          // Honest cancellation bound: `useFetcher.submit` cannot abort its
+          // underlying HTTP request once submitted, so we immediately invalidate
+          // client acknowledgment ownership and settle the scheduler promise while
+          // `readbackFetcher.state !== "idle"` prevents overlapping submissions
+          // until the server response drains and is ignored.
+          cleanupAndSettle(
+            buildStructuredThemeReadbackOutcome({
+              status: "superseded",
+              trigger: normalizedTrigger,
+              productId: capturedProductId,
+              themeId: capturedThemeId,
+              sentFingerprint,
+              errorCode: "client_scope_invalidated_transport_unabortable",
+              message:
+                "Invalidated pending Theme Readback acknowledgment after scope change/cancel (useFetcher HTTP request drains without client ack).",
+            })
+          );
+        };
+
+        timeoutId = setTimeout(() => {
+          if (
+            activeReadbackAttemptRef.current &&
+            activeReadbackAttemptRef.current.attemptId === attemptId
+          ) {
+            activeReadbackAttemptRef.current.invalidated = true;
+          }
+          const timeoutMsg = `Theme Readback request timed out after ${Math.floor(
+            THEME_READBACK_CLIENT_TIMEOUT_MS / 1000
+          )}s; server cache state is uncertain. Click Publish Theme Readback to Sidekick to retry.`;
+          setReadbackErrorBanner({
+            code: "readback_client_timeout",
+            message: timeoutMsg,
+            scopeKey: sentScopeKey,
+            failedAt: new Date().toISOString(),
+          });
+          cleanupAndSettle(
+            buildStructuredThemeReadbackOutcome({
+              status: "failed",
+              trigger: normalizedTrigger,
+              productId: capturedProductId,
+              themeId: capturedThemeId,
+              sentFingerprint,
+              errorCode: "readback_client_timeout",
+              message: timeoutMsg,
+            })
+          );
+        }, THEME_READBACK_CLIENT_TIMEOUT_MS);
+
+        const attemptObj = {
+          attemptId,
+          requestCorrelationId,
+          lifecycleGen: capturedGen,
+          trigger: normalizedTrigger,
+          scopeKey: sentScopeKey,
+          themeId: capturedThemeId,
+          productId: capturedProductId,
+          selectedFile: capturedSelectedFile,
+          sentFingerprint,
+          invalidated: false,
+          settle: cleanupAndSettle,
+        };
+
+        observedBusyReadbackCorrelationIdRef.current = null;
+        activeReadbackAttemptRef.current = attemptObj;
+
+        if (signal && typeof signal.addEventListener === "function") {
+          if (signal.aborted) {
+            onCallerAbort();
+            return;
+          }
+          signal.addEventListener("abort", onCallerAbort, { once: true });
+        }
+
+        const payload = {
+          intent: "publishThemeReadback",
+          productId: capturedProductId,
+          requestCorrelationId,
+          triggerSource: normalizedTrigger,
+        };
+        if (capturedSelectedFile !== null) {
+          payload.assetKey = capturedSelectedFile;
+          payload.currentContent = capturedDraftContent ?? "";
+        }
+
+        try {
+          readbackFetcherRef.current.submit(payload, { method: "post" });
+        } catch (submitErr) {
+          const errMsg =
+            submitErr?.message || "Failed to submit Theme Readback request.";
+          setReadbackErrorBanner({
+            code: "readback_submit_exception",
+            message: errMsg,
+            scopeKey: sentScopeKey,
+            failedAt: new Date().toISOString(),
+          });
+          cleanupAndSettle(
+            buildStructuredThemeReadbackOutcome({
+              status: "failed",
+              trigger: normalizedTrigger,
+              productId: capturedProductId,
+              themeId: capturedThemeId,
+              sentFingerprint,
+              errorCode: "readback_submit_exception",
+              message: errMsg,
+            })
+          );
+        }
+      });
+    },
+    []
+  );
+
+  const invokeAutoThemeReadbackPublish = useCallback(
+    ({ scopeKey: capturedScopeKey, candidateFingerprint: capturedCandidateFp, signal }) =>
+      dispatchThemeReadbackPublish({
+        trigger: "auto",
+        expectedScopeKey: capturedScopeKey,
+        expectedCandidateFingerprint: capturedCandidateFp,
+        signal,
+      }),
+    [dispatchThemeReadbackPublish]
+  );
+
+  const themeAutoReportStatus = useCommandCenterAutoReportScheduler({
+    enabled: themeReadbackEnabled,
+    scopeKey: themeReadbackScopeKey,
+    candidateFingerprint: themeReadbackCandidateFingerprint,
+    acknowledgedFingerprint: currentScopeAckFingerprint,
+    isReady: isThemeReadbackReady,
+    isBusy: isThemeReadbackBusy,
+    readinessKey: themeReadbackReadinessKey,
+    debounceMs: THEME_AUTO_READBACK_DEBOUNCE_MS,
+    invokePublish: invokeAutoThemeReadbackPublish,
+  });
 
   const handleMintPreviewPairing = useCallback(() => {
     const payload = { intent: "mintPreviewPairing" };
@@ -2063,24 +2854,20 @@ export default function ThemeEditorTab() {
   }, [submit]);
 
   const handlePublishThemeReadback = useCallback(() => {
-    if (!effectiveProductGid || !PRODUCT_GID_REGEX.test(effectiveProductGid)) {
-      shopify.toast.show("Select a valid product or enter a numeric Product ID / GID first.");
-      return;
-    }
-    const payload = {
-      intent: "publishThemeReadback",
-      productId: effectiveProductGid,
-    };
-    if (selectedFile) {
-      payload.assetKey = selectedFile;
-      payload.currentContent = currentContent;
-    }
-    submit(payload, { method: "post" });
-  }, [submit, effectiveProductGid, selectedFile, currentContent]);
+    void dispatchThemeReadbackPublish({ trigger: "manual" });
+  }, [dispatchThemeReadbackPublish]);
 
   const lineCount = currentContent.split("\n").length;
   const charCount = currentContent.length;
   const liveSchema = parseLiquidSchemaBlock(currentContent).schema;
+
+  const isCurrentTargetMatchingLastCapture = Boolean(
+    lastReadbackMeta &&
+      themeReadbackScopeKey &&
+      themeReadbackCandidateFingerprint &&
+      lastReadbackMeta.acknowledgedScopeKey === themeReadbackScopeKey &&
+      lastReadbackMeta.acknowledgedFingerprint === themeReadbackCandidateFingerprint
+  );
 
   const productSelectOptions = [
     ...(products.length === 0 ? [{ label: "No products loaded — enter Product ID on right", value: "" }] : []),
@@ -2404,15 +3191,33 @@ export default function ThemeEditorTab() {
       <Box paddingBlockEnd="400">
         <Card>
           <BlockStack gap="300">
-            <InlineStack align="space-between" blockAlign="center">
+            <InlineStack align="space-between" blockAlign="center" wrap={true} gap="200">
               <BlockStack gap="100">
-                <InlineStack gap="200" blockAlign="center">
+                <InlineStack gap="200" blockAlign="center" wrap={true}>
                   <Text variant="headingMd" as="h2">Sidekick Theme &amp; Product Structured Readback</Text>
                   <Badge tone="info">Read-Only Snapshot (MAIN Theme)</Badge>
-                  {hasChanges && <Badge tone="warning">Includes Unsaved App Draft</Badge>}
+                  {hasChanges ? (
+                    <Badge tone="warning">App Buffer: Unsaved Draft</Badge>
+                  ) : selectedFile ? (
+                    <Badge tone="success">App Buffer: Matches Loaded Saved Asset</Badge>
+                  ) : (
+                    <Badge>App Buffer: No File Selected</Badge>
+                  )}
+                  {themeAutoReportStatus.phase === "publishing" && (
+                    <Badge tone="info">Auto-Publishing Readback…</Badge>
+                  )}
+                  {themeAutoReportStatus.phase === "scheduled" && (
+                    <Badge>Auto-Publish Scheduled (1.5s quiet)</Badge>
+                  )}
+                  {themeAutoReportStatus.phase === "synced" && (
+                    <Badge tone="success">Current App Target Synced</Badge>
+                  )}
+                  {themeAutoReportStatus.phase === "suppressed_failed" && (
+                    <Badge tone="critical">Auto-Publish Paused (Use Manual Retry)</Badge>
+                  )}
                 </InlineStack>
                 <Text as="p" tone="subdued">
-                  Publishes a point-in-time read-only snapshot (mode=&quot;theme_editor_readback&quot;) for the active MAIN theme binding theme identity, shared shell groups, product template section/block source order, section schemas/options/conditions, dynamic expressions, and genuine product values. Keeps saved theme source, this app&apos;s draft buffer, and native Shopify Customizer unsaved state (not captured by this route&apos;s current reads; unknown unless supplied through a supported source) strictly separate.
+                  Automatically (after 1.5s idle) or manually publishes a point-in-time read-only snapshot (mode=&quot;theme_editor_readback&quot;) for the active MAIN theme binding theme identity, shared shell groups, product template section/block source order, section schemas/options/conditions, dynamic expressions, and genuine product values. Reports saved MAIN theme assets plus THIS Command Center editor&apos;s local buffer only — native Shopify Online Store Theme Customizer unsaved settings are NOT read by this route (UNKNOWN unless supplied via paired preview observation). Prior captures remain historical point-in-time snapshots in RAM until expiry.
                 </Text>
               </BlockStack>
               <div style={{ display: "inline-flex", minHeight: "48px", alignItems: "stretch" }}>
@@ -2420,7 +3225,7 @@ export default function ThemeEditorTab() {
                   variant="primary"
                   size="large"
                   loading={isPublishingReadback}
-                  disabled={!effectiveProductGid || !PRODUCT_GID_REGEX.test(effectiveProductGid)}
+                  disabled={!hasValidTargetProductGid || isPublishingReadback || isNavigating}
                   onClick={handlePublishThemeReadback}
                   accessibilityLabel="Publish structured theme and product readback snapshot to Sidekick"
                 >
@@ -2459,11 +3264,21 @@ export default function ThemeEditorTab() {
               </Box>
             </InlineStack>
 
+            {readbackErrorBanner && (
+              <Banner tone="critical" onDismiss={() => setReadbackErrorBanner(null)}>
+                Theme Readback failed ({readbackErrorBanner.code}): {readbackErrorBanner.message} Automatic retry for this exact buffer state is paused; edit the target/buffer or click &quot;Publish Theme Readback to Sidekick&quot; to retry manually.
+              </Banner>
+            )}
+
             {lastReadbackMeta && (
               <Box padding="300" background="bg-surface-secondary" borderRadius="200">
                 <BlockStack gap="100">
                   <InlineStack gap="200" wrap={true} blockAlign="center">
-                    <Badge tone="success">Published</Badge>
+                    <Badge tone={isCurrentTargetMatchingLastCapture ? "success" : "warning"}>
+                      {isCurrentTargetMatchingLastCapture
+                        ? "Current Target Synced"
+                        : "Historical Capture (Buffer/Target Changed Since Capture)"}
+                    </Badge>
                     <Text as="span" fontWeight="bold">Report ID: {lastReadbackMeta.reportId}</Text>
                     <Badge>{lastReadbackMeta.mode}</Badge>
                     <Badge tone="info">MAIN Theme {lastReadbackMeta.themeId}</Badge>
@@ -2475,7 +3290,7 @@ export default function ThemeEditorTab() {
                     </Badge>
                   </InlineStack>
                   <Text as="p" variant="bodySm" tone="subdued">
-                    Product: {lastReadbackMeta.productTitle} ({lastReadbackMeta.productId} • {lastReadbackMeta.productStatus}) | Inspected File: {lastReadbackMeta.selectedFile} | Captured: {lastReadbackMeta.capturedAt} | Chunks: {lastReadbackMeta.reportChunkCount} report / {lastReadbackMeta.uiAuditChunkCount} ui_audit
+                    Product: {lastReadbackMeta.productTitle} ({lastReadbackMeta.productId} • {lastReadbackMeta.productStatus}) | Inspected File: {lastReadbackMeta.selectedFile} | Observed/Captured At: {lastReadbackMeta.capturedAt} | Expires: {lastReadbackMeta.expiresAt || "30m from capture"} | Chunks: {lastReadbackMeta.reportChunkCount} report / {lastReadbackMeta.uiAuditChunkCount} ui_audit
                   </Text>
                 </BlockStack>
               </Box>
@@ -2723,7 +3538,7 @@ export default function ThemeEditorTab() {
                         ) : (
                           <Box padding="800">
                             <Text alignment="center" tone="subdued">
-                              Click "Run Schema Analysis" to have Gemini map all settings and blocks in {selectedFile}.
+                              Click &quot;Run Schema Analysis&quot; to have Gemini map all settings and blocks in {selectedFile}.
                             </Text>
                           </Box>
                         )}
@@ -2754,7 +3569,7 @@ export default function ThemeEditorTab() {
                               <Text tone="subdued">No top-level settings mapped.</Text>
                             )}
 
-                            {liveSchema.blocks && liveSchema.blocks.length > 0 && (
+                            {liveSchema.blocks && liveSchema.blocks.length > 0 ? (
                               <BlockStack gap="300">
                                 <Text variant="headingSm" as="h5">Blocks</Text>
                                 {liveSchema.blocks.map((block, idx) => (
@@ -2776,6 +3591,8 @@ export default function ThemeEditorTab() {
                                   </Box>
                                 ))}
                               </BlockStack>
+                            ) : (
+                              <Text tone="subdued">No blocks mapped.</Text>
                             )}
                           </BlockStack>
                         ) : (
