@@ -15,6 +15,7 @@
 // ==========================================================================
 
 import React, { useState, useEffect, useRef, useCallback } from "react";
+import BenchV2BrowserReviewLauncher from "../utils/bench-v2.browser-review-launcher.jsx";
 import { useLoaderData, useFetcher, useNavigation, useRevalidator, useSearchParams } from "react-router";
 import { authenticate } from "../shopify.server";
 import {
@@ -5340,6 +5341,7 @@ export default function BenchV2Route() {
       }}
     >
       <div style={{ maxWidth: "1140px", margin: "0 auto" }}>
+        <BenchV2BrowserReviewLauncher key={activeProductId} activeProductId={activeProductId} isAnyOperationBusy={isAnyOperationBusy} />
         <BenchV2HeaderAndBannersView
           activeProductId={activeProductId}
           activeProductTitle={activeProductTitle}
