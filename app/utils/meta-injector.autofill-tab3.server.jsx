@@ -3,6 +3,7 @@
 // File: app/utils/meta-injector.autofill-tab3.server.jsx
 // ==========================================================================
 
+import { Buffer } from "node:buffer";
 import {
   EXCLUDED_TITLES,
   REMOVED_PARKED_CANONICAL_IDENTITIES,
@@ -49,6 +50,11 @@ import {
   resolvePostVisionBenchV2GeoFields,
   applyBenchV2DbGeologyDiagnostics
 } from "./meta-injector.geology-db.server.jsx";
+
+export {
+  sniffVerifiedInlineImageBuffer,
+  invokeSingleAttemptGeminiVisionJson
+} from "./meta-injector.vision-transport.server.jsx";
 
 export function stripRetiredParkedProducerEntries(obj, defaultOwner = "PRODUCT") {
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) return obj;
