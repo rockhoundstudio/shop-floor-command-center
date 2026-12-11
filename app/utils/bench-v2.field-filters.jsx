@@ -21,6 +21,12 @@ import {
 import {
   inspectDestinationCategoryEligibility
 } from "./meta-injector.standardized.jsx";
+import {
+  CHANNEL_FLOW_SOURCE_STATES
+} from "./meta-injector.channel-flow-contract.jsx";
+import {
+  evaluateProductChannelAndCategoryFlow
+} from "./meta-injector.channel-flow-evaluator.jsx";
 
 export const BENCH_V2_FILTER_OPTIONS = Object.freeze([
   { label: "All Fields (Default)", value: "All" },
@@ -543,6 +549,225 @@ export function evaluateActionableScanProposalMeta({
   });
 }
 
+/**
+- Evaluates whether a Bench V2 row represents a canonical GENUINELY_MISSING_APPLICABLE
+- input from `evaluateProductChannelAndCategoryFlow` that requires human attention
+- under `Needs review` even when no AI proposal or unresolved scan candidate exists.
+ *
+- Strict boundaries:
+- - Never guesses or turns every blank into an error: requires canonical
+-   `factEvaluation.sourceState === CHANNEL_FLOW_SOURCE_STATES.GENUINELY_MISSING_APPLICABLE`
+-   and `factEvaluation.readComplete === true` (excluding `DOCUMENTED_HOLD_OR_PARKED`,
+-   `ABSENT_NOT_APPLICABLE_CONFIRMED`, `ABSENT_UNKNOWN_APPLICABILITY`, and
+-   `UNREAD_OR_INCOMPLETE`).
+- - Requires a writable contract in the effective policy context, complete live
+-   baseline blank evidence, and `typeAndCompleteness.ready === true` (never flags
+-   parked/protected rows, confirmed category-ineligible fields, or incomplete reads).
+- - Excluded once verified saved in the last save report (`verifiedInLastSave === true`).
+- - Does NOT auto-fill, auto-stage, or auto-approve any value; overlapping inert
+-   verified reference remedy metadata is informational only.
+ */
+export function evaluateMissingApplicableFactMeta({
+  contract,
+  baselineObservation: obs,
+  typeAndCompleteness = null,
+  flowFactEvaluation = null,
+  overlappingRemedyCandidate = null,
+  verifiedInLastSave = false,
+  isConfirmedCategoryIneligible = false,
+  policyContext = null,
+  allowClonePolicyHeldFields = undefined,
+  activeProductId = null,
+  currentBaseline = null
+}) {
+  if (
+    !contract ||
+    !obs ||
+    !flowFactEvaluation ||
+    typeof flowFactEvaluation !== "object"
+  ) {
+    return null;
+  }
+
+  if (
+    flowFactEvaluation.sourceState !==
+      CHANNEL_FLOW_SOURCE_STATES.GENUINELY_MISSING_APPLICABLE ||
+    flowFactEvaluation.readComplete !== true
+  ) {
+    return null;
+  }
+
+  if (verifiedInLastSave || isConfirmedCategoryIneligible === true) {
+    return null;
+  }
+
+  const resolvedProductIdForContext =
+    typeof activeProductId === "string" && activeProductId.trim() !== ""
+      ? activeProductId
+      : typeof currentBaseline?.productId === "string"
+        ? currentBaseline.productId
+        : typeof policyContext?.productId === "string"
+          ? policyContext.productId
+          : null;
+  const effectivePolicyContext = buildContractPolicyContext(
+    resolvedProductIdForContext,
+    policyContext,
+    allowClonePolicyHeldFields
+  );
+
+  if (
+    contract.isWritableInBatch1 !== true ||
+    isContractRowLockedByParkedOrProtectedPolicy(contract, effectivePolicyContext)
+  ) {
+    return null;
+  }
+
+  if (obs.evidenceAvailable !== true) {
+    return null;
+  }
+
+  const isConfirmedBlankInBench =
+    obs.presence === "absent" ||
+    obs.presence === "null" ||
+    obs.presence === "empty_string" ||
+    (contract.destinationKey === "native_image_alt" &&
+      obs.allMediaAltsBlank === true) ||
+    (contract.namespace === "shopify" &&
+      typeof obs.rawValue === "string" &&
+      obs.rawValue.trim() === "[]");
+
+  if (!isConfirmedBlankInBench) {
+    return null;
+  }
+
+  const resolvedTypeCheck =
+    typeAndCompleteness ||
+    evaluateDestinationTypeAndCompleteness({
+      contract,
+      baselineObs: obs
+    });
+
+  if (!resolvedTypeCheck || resolvedTypeCheck.ready !== true) {
+    return null;
+  }
+
+  const rawReason =
+    typeof flowFactEvaluation.sourceStateNote === "string" &&
+    flowFactEvaluation.sourceStateNote.trim() !== ""
+      ? flowFactEvaluation.sourceStateNote.trim()
+      : "Applicable input is currently blank and has no staged proposal.";
+
+  const hasOverlappingRemedy = Boolean(
+    overlappingRemedyCandidate &&
+      typeof overlappingRemedyCandidate === "object" &&
+      overlappingRemedyCandidate.destinationKey === contract.destinationKey &&
+      typeof overlappingRemedyCandidate.matchedCanonicalLabel === "string" &&
+      overlappingRemedyCandidate.matchedCanonicalLabel.trim() !== ""
+  );
+
+  const remedyHint = hasOverlappingRemedy
+    ? ` Verified reference candidate "${overlappingRemedyCandidate.matchedCanonicalLabel.trim()}" (${overlappingRemedyCandidate.matchedMetaobjectGid}) overlaps this missing fact (optional unapproved draft available in Channel Flow Inspector or select from verified choices above).`
+    : contract.namespace === "shopify"
+      ? " No AI proposal is staged; choose a verified Metaobject entry above if one matches, or leave unset until a valid entry exists."
+      : "";
+
+  const summaryText = `Missing applicable input: ${rawReason}${remedyHint}`;
+
+  return Object.freeze({
+    isMissingApplicable: true,
+    destinationKey: contract.destinationKey,
+    owner: contract.owner,
+    sourceState: flowFactEvaluation.sourceState,
+    reason: rawReason,
+    hasOverlappingVerifiedRemedyCandidate: hasOverlappingRemedy,
+    overlappingRemedyLabel: hasOverlappingRemedy
+      ? overlappingRemedyCandidate.matchedCanonicalLabel.trim()
+      : null,
+    overlappingRemedyGid: hasOverlappingRemedy
+      ? overlappingRemedyCandidate.matchedMetaobjectGid || null
+      : null,
+    reviewStatusLabel: "Missing Applicable Input (Needs Human Review)",
+    tone: "warning",
+    summaryText
+  });
+}
+
+function buildCanonicalChannelFlowLookupForBench({
+  activeProductId,
+  currentBaseline,
+  isCurrentRefChoicesBoundAndFresh = undefined
+}) {
+  if (
+    !currentBaseline ||
+    typeof currentBaseline !== "object" ||
+    !isExactProductGid(currentBaseline.productId)
+  ) {
+    return null;
+  }
+
+  if (
+    activeProductId !== null &&
+    activeProductId !== undefined &&
+    (!isExactProductGid(activeProductId) ||
+      currentBaseline.productId !== activeProductId)
+  ) {
+    return null;
+  }
+
+  let snapshotForFlow = currentBaseline;
+  if (isCurrentRefChoicesBoundAndFresh === false) {
+    snapshotForFlow = { ...currentBaseline };
+    delete snapshotForFlow.standardizedReferenceResolutions;
+    delete snapshotForFlow.verifiedReferenceEntriesByDestination;
+  }
+
+  const flowEvaluation = evaluateProductChannelAndCategoryFlow({
+    snapshot: snapshotForFlow,
+    channelMappingSnapshots: null,
+    customSimulationExpressions: null
+  });
+
+  const factEvaluationsByDestination = new Map();
+  if (Array.isArray(flowEvaluation?.factEvaluations)) {
+    for (let i = 0; i < flowEvaluation.factEvaluations.length; i += 1) {
+      const fact = flowEvaluation.factEvaluations[i];
+      if (fact && typeof fact.destinationKey === "string") {
+        factEvaluationsByDestination.set(fact.destinationKey, fact);
+      }
+    }
+  }
+
+  const remedyCandidatesByDestination = new Map();
+  if (Array.isArray(flowEvaluation?.inertRemedyCandidates)) {
+    for (let i = 0; i < flowEvaluation.inertRemedyCandidates.length; i += 1) {
+      const rem = flowEvaluation.inertRemedyCandidates[i];
+      if (rem && typeof rem.destinationKey === "string") {
+        remedyCandidatesByDestination.set(rem.destinationKey, rem);
+      }
+    }
+  }
+
+  const summaryCounts = flowEvaluation?.summaryCounts || null;
+  const otherStatusFactsCount = summaryCounts
+    ? (summaryCounts.documentedHoldCount || 0) +
+      (summaryCounts.absentConfirmedInapplicableCount || 0) +
+      (summaryCounts.absentUnknownApplicabilityCount || 0) +
+      (summaryCounts.unreadOrIncompleteCount || 0)
+    : 0;
+
+  return Object.freeze({
+    flowEvaluation,
+    factEvaluationsByDestination,
+    remedyCandidatesByDestination,
+    summaryCounts: summaryCounts
+      ? Object.freeze({
+          ...summaryCounts,
+          otherStatusFactsCount
+        })
+      : null
+  });
+}
+
 export function formatRawBaselineValueForInspection(baselineObs) {
   if (!baselineObs) return "Unavailable";
   if (!baselineObs.evidenceAvailable) {
@@ -722,6 +947,7 @@ export function getShortPlainNotice(row, isRefChoicesBusy = false) {
     heldAiAlternative,
     scanProposalMeta,
     actionableScanMeta,
+    missingApplicableFactMeta,
     validation,
     fidelityCheck,
     isApproved,
@@ -900,9 +1126,9 @@ export function getShortPlainNotice(row, isRefChoicesBusy = false) {
 
   // When a proposal is staged (`hasProposalKey`), keep the primary short notice
   // strictly faithful to the active proposal's own fidelity, validation, or
-  // unchanged-from-baseline status. Never let `resolvedActionableScanMeta`
-  // overwrite a valid human/staged draft or unchanged selection notice;
-  // `row.actionableScanMeta` is rendered independently when present.
+  // unchanged-from-baseline status. Never let `resolvedActionableScanMeta` or
+  // `missingApplicableFactMeta` overwrite a valid human/staged draft or
+  // unchanged selection notice.
   if (hasProposalKey) {
     if (!fidelityCheck.faithful) {
       return {
@@ -965,6 +1191,15 @@ export function getShortPlainNotice(row, isRefChoicesBusy = false) {
           text: displayScanSummary
         };
       }
+      if (missingApplicableFactMeta && missingApplicableFactMeta.summaryText) {
+        const loadingSuffix = isRefChoicesBusy
+          ? ` (Loading verified Metaobject choices for ${obs.restrictedMetaobjectDefinitionId}...)`
+          : ` (Verified Metaobject choices for ${obs.restrictedMetaobjectDefinitionId} load automatically when baseline is ready.)`;
+        return {
+          tone: missingApplicableFactMeta.tone || "warning",
+          text: `${missingApplicableFactMeta.summaryText}${loadingSuffix}`
+        };
+      }
       return {
         tone: "muted",
         text: isRefChoicesBusy
@@ -999,6 +1234,12 @@ export function getShortPlainNotice(row, isRefChoicesBusy = false) {
           text: displayScanSummary
         };
       }
+      if (missingApplicableFactMeta && missingApplicableFactMeta.summaryText) {
+        return {
+          tone: "warning",
+          text: `${missingApplicableFactMeta.summaryText} (0 Metaobject entries currently exist in Shopify for ${obs.restrictedMetaobjectDefinitionId} — nothing can be approved until entries exist.)`
+        };
+      }
       return {
         tone: "warning",
         text: `0 Metaobject entries exist in Shopify for ${obs.restrictedMetaobjectDefinitionId} — nothing can be approved until entries exist.`
@@ -1020,6 +1261,13 @@ export function getShortPlainNotice(row, isRefChoicesBusy = false) {
     return {
       tone: resolvedActionableScanMeta.tone,
       text: displayScanSummary
+    };
+  }
+
+  if (missingApplicableFactMeta && missingApplicableFactMeta.summaryText) {
+    return {
+      tone: missingApplicableFactMeta.tone || "warning",
+      text: missingApplicableFactMeta.summaryText
     };
   }
 
@@ -1055,6 +1303,7 @@ export function matchesBenchV2Filter(
   const {
     contract,
     baselineObservation: obs,
+    typeAndCompleteness,
     hasProposalKey,
     proposedValue,
     proposalSource,
@@ -1062,6 +1311,8 @@ export function matchesBenchV2Filter(
     heldAiAlternative,
     scanProposalMeta,
     actionableScanMeta,
+    missingApplicableFactMeta,
+    canonicalFlowFactEvaluation,
     validation,
     isApproved,
     isKeepOriginal,
@@ -1094,17 +1345,27 @@ export function matchesBenchV2Filter(
       obs.presence === "null" ||
       obs.presence === "empty_string" ||
       (contract.destinationKey === "native_image_alt" &&
-        obs.allMediaAltsBlank === true));
+        obs.allMediaAltsBlank === true) ||
+      (contract.namespace === "shopify" &&
+        typeof obs.rawValue === "string" &&
+        obs.rawValue.trim() === "[]"));
   const isSavedPresent =
     obs.evidenceAvailable &&
     obs.presence === "present" &&
     !(
       contract.destinationKey === "native_image_alt" &&
       obs.allMediaAltsBlank === true
+    ) &&
+    !(
+      contract.namespace === "shopify" &&
+      typeof obs.rawValue === "string" &&
+      obs.rawValue.trim() === "[]"
     );
   const isRequiredMissing =
     isBlankBaseline &&
-    (contract.destinationKey === "shopify_title" || contract.destinationKey === "native_price");
+    (contract.destinationKey === "shopify_title" ||
+      contract.destinationKey === "native_title" ||
+      contract.destinationKey === "native_price");
 
   const hasChangedProposal =
     hasProposalKey &&
@@ -1143,6 +1404,21 @@ export function matchesBenchV2Filter(
           policyContext: effectivePolicyContext
         });
 
+  const resolvedMissingApplicableFactMeta =
+    missingApplicableFactMeta !== undefined
+      ? missingApplicableFactMeta
+      : canonicalFlowFactEvaluation
+        ? evaluateMissingApplicableFactMeta({
+            contract,
+            baselineObservation: obs,
+            typeAndCompleteness,
+            flowFactEvaluation: canonicalFlowFactEvaluation,
+            verifiedInLastSave: false,
+            isConfirmedCategoryIneligible: Boolean(isConfirmedCategoryIneligible),
+            policyContext: effectivePolicyContext
+          })
+        : null;
+
   if (activeFilter === "Blank") {
     return isBlankBaseline;
   }
@@ -1171,9 +1447,9 @@ export function matchesBenchV2Filter(
     // Exclude locked parked rows (ordinary products) and permanently protected Drawer 15 rows,
     // while allowing clone-unlocked Drawer 14 rows (`custom.origin_story`,
     // `custom.honest_flaws_and_character`) through ONLY when they genuinely have an unapproved
-    // changed proposal, cleared manual edit, held alternative, or unresolved scan candidate.
+    // changed proposal, cleared manual edit, held alternative, unresolved scan candidate, or
+    // canonical missing applicable fact.
     if (isLockedParkedOrProtectedRow) return false;
-    if (isRequiredMissing) return true;
     if (Boolean(heldAiAlternative)) return true;
     if (isKeepOriginal) return false;
     if (isApproved && !isBlockedOrInvalidProposal) return false;
@@ -1181,7 +1457,11 @@ export function matchesBenchV2Filter(
     if (hasChangedProposal && (!isApproved || isBlockedOrInvalidProposal)) {
       return true;
     }
+    if (isRequiredMissing && !hasChangedProposal) return true;
     if (!hasProposalKey && Boolean(resolvedActionableScanMeta)) return true;
+    if (!hasProposalKey && Boolean(resolvedMissingApplicableFactMeta)) {
+      return true;
+    }
     return false;
   }
 
@@ -1474,6 +1754,7 @@ export function evaluateAndFilterBenchV2Drawers({
   lastSaveReport,
   activeFilter,
   isRefChoicesBusy,
+  isCurrentRefChoicesBoundAndFresh = undefined,
   drawerGroups = undefined,
   policyContext = null,
   allowClonePolicyHeldFields = undefined
@@ -1498,6 +1779,14 @@ export function evaluateAndFilterBenchV2Drawers({
   const activeRetainedEditorsMap = retainedFieldEditorsByProduct[activeProductId] || {};
   const activeSaveReportForCurrentProduct =
     lastSaveReport && lastSaveReport.productId === activeProductId ? lastSaveReport : null;
+
+  // Evaluate canonical multi-consumer Channel Flow missing-fact classification once
+  // per render pass for the bound product baseline (zero network calls, zero mutations).
+  const canonicalFlowLookup = buildCanonicalChannelFlowLookupForBench({
+    activeProductId,
+    currentBaseline,
+    isCurrentRefChoicesBoundAndFresh
+  });
 
   const evaluatedDrawerGroups = resolvedDrawerGroups.map((drawer) => {
     const evaluatedRows = drawer.fields.map((rawFieldContract) => {
@@ -1657,6 +1946,32 @@ export function evaluateAndFilterBenchV2Drawers({
       const actionableScanMeta =
         effectiveIsKeepOriginal || hasValidStagedProposal ? null : rawActionableScanMeta;
 
+      const canonicalFlowFactEvaluation =
+        canonicalFlowLookup?.factEvaluationsByDestination.get(destKey) || null;
+      const overlappingRemedyCandidate =
+        canonicalFlowLookup?.remedyCandidatesByDestination.get(destKey) || null;
+
+      const rawMissingApplicableFactMeta = evaluateMissingApplicableFactMeta({
+        contract: fieldContract,
+        baselineObservation: obs,
+        typeAndCompleteness: baseEval.typeAndCompleteness,
+        flowFactEvaluation: canonicalFlowFactEvaluation,
+        overlappingRemedyCandidate,
+        verifiedInLastSave,
+        isConfirmedCategoryIneligible,
+        policyContext: effectivePolicyContext,
+        activeProductId,
+        currentBaseline
+      });
+
+      // Suppress primary missing-applicable prompt once an independently valid
+      // replacement draft is staged or Keep Original is bound, while keeping
+      // `canonicalFlowFactEvaluation` available for baseline fact accounting.
+      const missingApplicableFactMeta =
+        effectiveIsKeepOriginal || hasValidStagedProposal
+          ? null
+          : rawMissingApplicableFactMeta;
+
       let effectiveConnectionStatus = baseEval.connectionStatus;
       let effectiveReviewStatus = baseEval.reviewStatus;
       let effectiveStatusReason = baseEval.statusReason;
@@ -1711,8 +2026,9 @@ export function evaluateAndFilterBenchV2Drawers({
 
       // Keep `effectiveReviewStatus` and `effectiveStatusReason` faithful to the
       // active valid human/staged draft, exact approval, Keep Original decision,
-      // or unchanged baseline. Only promote `actionableScanMeta` when NO draft is
-      // staged (`!baseEval.hasProposalKey`) and Keep Original is not active.
+      // or unchanged baseline. Only promote `actionableScanMeta` or
+      // `missingApplicableFactMeta` when NO draft is staged (`!baseEval.hasProposalKey`)
+      // and Keep Original is not active.
       if (actionableScanMeta && !baseEval.hasProposalKey && !effectiveIsKeepOriginal) {
         if (!isCategoryIneligibleBlocked) {
           effectiveReviewStatus = actionableScanMeta.reviewStatusLabel;
@@ -1724,6 +2040,21 @@ export function evaluateAndFilterBenchV2Drawers({
           effectiveStatusReason = `${effectiveStatusReason} | ${actionableScanMeta.summaryText}`;
         } else if (!effectiveStatusReason) {
           effectiveStatusReason = actionableScanMeta.summaryText;
+        }
+      } else if (
+        missingApplicableFactMeta &&
+        !baseEval.hasProposalKey &&
+        !effectiveIsKeepOriginal &&
+        !isCategoryIneligibleBlocked
+      ) {
+        effectiveReviewStatus = missingApplicableFactMeta.reviewStatusLabel;
+        if (
+          effectiveStatusReason &&
+          !effectiveStatusReason.includes(missingApplicableFactMeta.reason)
+        ) {
+          effectiveStatusReason = `${missingApplicableFactMeta.summaryText} | ${effectiveStatusReason}`;
+        } else if (!effectiveStatusReason) {
+          effectiveStatusReason = missingApplicableFactMeta.summaryText;
         }
       }
 
@@ -1771,6 +2102,8 @@ export function evaluateAndFilterBenchV2Drawers({
         heldAiAlternative,
         scanProposalMeta,
         actionableScanMeta,
+        missingApplicableFactMeta,
+        canonicalFlowFactEvaluation,
         hasSaveErrorOrConflict,
         fidelityCheck,
         effectiveConnectionStatus,
@@ -1826,6 +2159,9 @@ export function evaluateAndFilterBenchV2Drawers({
     (r) => r.isApproved && r.fidelityCheck.faithful
   );
   const keepOriginalRows = allEvaluatedRows.filter((r) => r.isKeepOriginal);
+  const missingApplicableRows = allEvaluatedRows.filter((r) =>
+    Boolean(r.missingApplicableFactMeta)
+  );
   const heldAiAlternativesCount = Object.keys(currentAiAlternativesMap).length;
 
   return {
@@ -1838,6 +2174,8 @@ export function evaluateAndFilterBenchV2Drawers({
     stagedProposalRows,
     validApprovedRows,
     keepOriginalRows,
+    missingApplicableRows,
+    canonicalFlowSummaryCounts: canonicalFlowLookup?.summaryCounts || null,
     heldAiAlternativesCount
   };
 }

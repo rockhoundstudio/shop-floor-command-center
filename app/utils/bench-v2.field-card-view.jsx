@@ -342,6 +342,7 @@ export function BenchV2FieldCard({
     heldAiAlternative,
     scanProposalMeta,
     actionableScanMeta,
+    missingApplicableFactMeta,
     validation,
     isKeepOriginal,
     fidelityCheck,
@@ -491,6 +492,16 @@ export function BenchV2FieldCard({
     hasProposalKey && validation?.isUnchangedFromStored === true
   );
 
+  const isActiveUnaddressedMissingApplicable = Boolean(
+    isContractWritable &&
+      !hasProposalKey &&
+      !isKeepOriginal &&
+      !isApproved &&
+      !isCategoryIneligibleRow &&
+      missingApplicableFactMeta &&
+      missingApplicableFactMeta.isMissingApplicable === true
+  );
+
   let rowHeaderStatusLabel = "Unchanged";
   let rowHeaderStatusColor = "#334155";
   if (isApproved) {
@@ -535,6 +546,10 @@ export function BenchV2FieldCard({
         : actionableScanMeta.tone === "warning"
           ? "#9a3412"
           : "#334155";
+  } else if (isActiveUnaddressedMissingApplicable) {
+    rowHeaderStatusLabel =
+      "Missing applicable input (not set - needs human input)";
+    rowHeaderStatusColor = "#9a3412";
   } else if (
     isNativeImageAltCollection &&
     isClonePolicyExceptionActiveForRow &&
@@ -547,7 +562,12 @@ export function BenchV2FieldCard({
   } else if (
     obs.evidenceAvailable &&
     obs.presence === "present" &&
-    !(isNativeImageAltCollection && obs.allMediaAltsBlank === true)
+    !(isNativeImageAltCollection && obs.allMediaAltsBlank === true) &&
+    !(
+      isShopifyReference &&
+      typeof obs.rawValue === "string" &&
+      obs.rawValue.trim() === "[]"
+    )
   ) {
     rowHeaderStatusLabel = "Already saved on product (no change to approve)";
   }
@@ -722,6 +742,8 @@ export function BenchV2FieldCard({
     cardBg = "#fffbeb";
   } else if (hasProposalKey && !isKeepOriginal) {
     cardBorder = "2px solid #2563eb";
+  } else if (isActiveUnaddressedMissingApplicable) {
+    cardBorder = "2px solid #d97706";
   }
 
   return (
@@ -1067,6 +1089,24 @@ export function BenchV2FieldCard({
             <div>
               <strong>Unresolved AI Candidate Diagnostic:</strong>{" "}
               {actionableScanMeta.summaryText}
+            </div>
+          )}
+          {missingApplicableFactMeta && (
+            <div>
+              <strong>Missing Applicable Input Diagnostic:</strong>{" "}
+              {missingApplicableFactMeta.reason}
+              {missingApplicableFactMeta.hasOverlappingVerifiedRemedyCandidate &&
+                missingApplicableFactMeta.overlappingRemedyLabel && (
+                  <>
+                    {" "}
+                    (Overlapping verified reference candidate:{" "}
+                    &quot;{missingApplicableFactMeta.overlappingRemedyLabel}&quot;
+                    {missingApplicableFactMeta.overlappingRemedyGid
+                      ? ` [${missingApplicableFactMeta.overlappingRemedyGid}]`
+                      : ""}
+                    )
+                  </>
+                )}
             </div>
           )}
           {effectiveStatusReason && (

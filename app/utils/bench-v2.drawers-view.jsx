@@ -229,6 +229,7 @@ function formatDrawerFieldCopyBlock(row, indexNumber) {
     heldAiAlternative,
     scanProposalMeta,
     actionableScanMeta,
+    missingApplicableFactMeta,
     validation,
     isApproved,
     isKeepOriginal,
@@ -251,6 +252,14 @@ function formatDrawerFieldCopyBlock(row, indexNumber) {
     contract.owner === "PRODUCT" &&
     contract.namespace === "custom" &&
     contract.destinationKey === "custom.chain_cord_length_in";
+
+  const isActiveMissingApplicable = Boolean(
+    !hasProposalKey &&
+      !isKeepOriginal &&
+      !isApproved &&
+      missingApplicableFactMeta &&
+      missingApplicableFactMeta.isMissingApplicable === true
+  );
 
   const ownerLineParts = [
     `Owner: ${contract.owner}`,
@@ -320,14 +329,30 @@ function formatDrawerFieldCopyBlock(row, indexNumber) {
       `Last AI Scan Outcome: [${scanProposalMeta.disposition || "Recorded"}] ${scanProposalMeta.value} (Source: ${scanProposalMeta.source || "Not reported"}${scanProposalMeta.reason ? ` | Reason: ${scanProposalMeta.reason}` : ""})`
     );
   }
+  if (isActiveMissingApplicable) {
+    const overlapNote =
+      missingApplicableFactMeta.hasOverlappingVerifiedRemedyCandidate &&
+      missingApplicableFactMeta.overlappingRemedyLabel
+        ? ` | Overlapping Verified Reference Candidate: "${missingApplicableFactMeta.overlappingRemedyLabel}"${
+            missingApplicableFactMeta.overlappingRemedyGid
+              ? ` (${missingApplicableFactMeta.overlappingRemedyGid})`
+              : ""
+          }`
+        : "";
+    extraCandidateLines.push(
+      `Missing Applicable Input: [ACTIVE — Not Set, Needs Human Input] ${missingApplicableFactMeta.reason}${overlapNote}`
+    );
+  }
 
   const decisionState = isApproved
-    ? "APPROVED_EXACT_VALUE"
+    ? "APPROVED_EXACT_VALUE_UNSAVED"
     : isKeepOriginal
       ? "KEEP_ORIGINAL"
       : hasProposalKey
         ? "UNAPPROVED_DRAFT"
-        : "UNCHANGED_NO_DRAFT";
+        : isActiveMissingApplicable
+          ? "MISSING_APPLICABLE_UNADDRESSED"
+          : "UNCHANGED_NO_DRAFT";
 
   const blockingReasons = [];
   if (effectiveStatusReason) {
@@ -352,6 +377,15 @@ function formatDrawerFieldCopyBlock(row, indexNumber) {
     if (!blockingReasons.includes(actionableScanMeta.summaryText)) {
       blockingReasons.push(actionableScanMeta.summaryText);
     }
+  }
+  if (
+    isActiveMissingApplicable &&
+    missingApplicableFactMeta.summaryText &&
+    !blockingReasons.some((entry) =>
+      entry.includes(missingApplicableFactMeta.reason)
+    )
+  ) {
+    blockingReasons.push(missingApplicableFactMeta.summaryText);
   }
 
   const typeSummary = `AllowedType=${(contract.allowedTypes || [contract.expectedType]).join("|")} | LiveDefType=${obs?.liveDefType || "none"} | StoredType=${obs?.storedType || "none"}${typeAndCompleteness?.verifiedActualType ? ` | ResolvedWriteType=${typeAndCompleteness.verifiedActualType} (${typeAndCompleteness.typeEvidenceSource || "verified"})` : ""}`;
@@ -485,6 +519,13 @@ function buildSingleDrawerCopyPacket({
   const drawerStagedCount = evaluatedRows.filter((r) => r.hasProposalKey).length;
   const drawerKeepOriginalCount = evaluatedRows.filter((r) => r.isKeepOriginal).length;
   const drawerHeldAltCount = evaluatedRows.filter((r) => Boolean(r.heldAiAlternative)).length;
+  const drawerMissingApplicableCount = evaluatedRows.filter(
+    (r) =>
+      !r.hasProposalKey &&
+      !r.isKeepOriginal &&
+      !r.isApproved &&
+      r.missingApplicableFactMeta?.isMissingApplicable === true
+  ).length;
 
   const hasProductChainCordLengthInDrawer = evaluatedRows.some(
     (r) =>
@@ -516,7 +557,7 @@ function buildSingleDrawerCopyPacket({
           `Filter Note: ${filteredOutDestKeys.length} row(s) are currently hidden by UI filter "${activeFilter}" (${filteredOutDestKeys.length > 0 ? filteredOutDestKeys.join(", ") : "none"}), NOT absent on product. All ${evaluatedRows.length} drawer rows are included below with their exact filter match flag.`
         ]
       : []),
-    `Drawer Summary Counts: ${evaluatedRows.length} total | ${drawerStagedCount} staged | ${drawerApprovedCount} approved | ${drawerKeepOriginalCount} Keep Original | ${drawerHeldAltCount} held AI alternative`
+    `Drawer Summary Counts: ${evaluatedRows.length} total | ${drawerStagedCount} staged | ${drawerApprovedCount} approved (unsaved) | ${drawerKeepOriginalCount} Keep Original | ${drawerMissingApplicableCount} missing applicable | ${drawerHeldAltCount} held AI alternative`
   ].join("\n");
 
   const fieldBlocks = evaluatedRows.map((row, idx) => {
@@ -660,7 +701,7 @@ export function BenchV2DrawersView({
     // Authoritative fallback path: when a caller supplies raw/unevaluated drawers
     // or drawers evaluated under a different policyContext, re-evaluate through
     // evaluateAndFilterBenchV2Drawers so contract, observation, validation,
-    // approval, and actionable scan metadata remain strictly consistent.
+    // approval, actionable scan, and canonical missing-fact metadata remain consistent.
     if (
       isExactProductGid(activeProductId) &&
       (hasWorkingStateInputs || hasRawUnevaluatedDrawers)
@@ -700,6 +741,7 @@ export function BenchV2DrawersView({
         lastSaveReport: lastSaveReport ?? null,
         activeFilter,
         isRefChoicesBusy: Boolean(isRefChoicesBusy),
+        isCurrentRefChoicesBoundAndFresh,
         drawerGroups: sourceGroups,
         policyContext: effectivePolicyContext
       });
@@ -727,6 +769,7 @@ export function BenchV2DrawersView({
     lastSaveReport,
     activeFilter,
     isRefChoicesBusy,
+    isCurrentRefChoicesBoundAndFresh,
     effectivePolicyContext
   ]);
 
@@ -746,6 +789,15 @@ export function BenchV2DrawersView({
       !canRetryRefChoicesForCurrentProduct ||
       !isCurrentBaselineBoundToActiveProduct
   );
+
+  const safeValidApprovedCount =
+    typeof validApprovedRowsCount === "number" && Number.isFinite(validApprovedRowsCount)
+      ? validApprovedRowsCount
+      : 0;
+  const safeKeepOriginalCount =
+    typeof keepOriginalRowsCount === "number" && Number.isFinite(keepOriginalRowsCount)
+      ? keepOriginalRowsCount
+      : 0;
 
   const setDrawerCopyError = useCallback((drawerId, errMessage) => {
     setCopyFeedbackByDrawerId((prev) => ({
@@ -897,7 +949,10 @@ export function BenchV2DrawersView({
           role="status"
           style={{
             backgroundColor: "#ffffff",
-            border: "2px solid #2563eb",
+            border:
+              activeFilter === "Needs review" && safeValidApprovedCount > 0
+                ? "2px solid #d97706"
+                : "2px solid #2563eb",
             borderRadius: "10px",
             padding: "20px 24px",
             marginBottom: "20px",
@@ -908,15 +963,37 @@ export function BenchV2DrawersView({
             gap: "16px"
           }}
         >
-          <div>
+          <div style={{ flex: "1 1 520px" }}>
             <div style={{ fontSize: "18px", fontWeight: 700, color: "#0f172a" }}>
               No fields currently match the "{activeFilter}" filter on {activeProductTitle}
             </div>
-            <div style={{ fontSize: "15px", color: "#334155", marginTop: "4px" }}>
-              {activeFilter === "Needs review"
-                ? `All review items in this view are resolved (${validApprovedRowsCount} approved to save, ${keepOriginalRowsCount} Keep Original). Review complete does not mean saved to Shopify.`
-                : "All underlying fields, drafts, approvals, and Keep Original decisions remain intact."}
-            </div>
+            {activeFilter === "Needs review" ? (
+              <>
+                <div style={{ fontSize: "15px", color: "#334155", marginTop: "4px" }}>
+                  0 undecided proposals or unaddressed missing applicable inputs remain in this view ({safeValidApprovedCount} approved draft{safeValidApprovedCount === 1 ? "" : "s"} not yet saved, {safeKeepOriginalCount} Keep Original). Resolved review decisions do NOT mean changes are saved or that every product fact is saved on Shopify.
+                </div>
+                {safeValidApprovedCount > 0 && (
+                  <div
+                    style={{
+                      marginTop: "8px",
+                      padding: "8px 12px",
+                      borderRadius: "6px",
+                      backgroundColor: "#fff7ed",
+                      border: "1px solid #fdba74",
+                      color: "#9a3412",
+                      fontSize: "14px",
+                      fontWeight: 700
+                    }}
+                  >
+                    Unsaved Approved Changes Reminder: {safeValidApprovedCount} approved draft change{safeValidApprovedCount === 1 ? " is" : "s are"} staged locally and NOT yet saved to Shopify. Click &quot;Save Approved Changes&quot; above when ready to write them.
+                  </div>
+                )}
+              </>
+            ) : (
+              <div style={{ fontSize: "15px", color: "#334155", marginTop: "4px" }}>
+                All underlying fields, drafts, approvals, and Keep Original decisions remain intact.
+              </div>
+            )}
           </div>
 
           <button
@@ -955,6 +1032,13 @@ export function BenchV2DrawersView({
           ).length;
           const drawerHeldAltCount = evaluatedRows.filter(
             (r) => Boolean(r.heldAiAlternative)
+          ).length;
+          const drawerMissingApplicableCount = evaluatedRows.filter(
+            (r) =>
+              !r.hasProposalKey &&
+              !r.isKeepOriginal &&
+              !r.isApproved &&
+              r.missingApplicableFactMeta?.isMissingApplicable === true
           ).length;
 
           const isProtectedDrawer =
@@ -1032,7 +1116,9 @@ export function BenchV2DrawersView({
                       ? `${evaluatedRows.length} fields`
                       : `${drawer.visibleRows.length} of ${evaluatedRows.length} fields match "${activeFilter}"`}
                     {drawerStagedCount > 0 && ` • ${drawerStagedCount} staged`}
-                    {drawerApprovedCount > 0 && ` • ${drawerApprovedCount} approved`}
+                    {drawerApprovedCount > 0 && ` • ${drawerApprovedCount} approved (unsaved)`}
+                    {drawerMissingApplicableCount > 0 &&
+                      ` • ${drawerMissingApplicableCount} missing applicable`}
                     {drawerHeldAltCount > 0 && ` • ${drawerHeldAltCount} AI alternative`}
                   </div>
 
