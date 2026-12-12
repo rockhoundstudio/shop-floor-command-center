@@ -39,8 +39,22 @@ export const BENCH_V2_DB_GEOLOGY_DESTINATIONS = Object.freeze({
 
 // 🟢 AI Engine — No Prisma Import Here
 
+const STONE_PROFILE_DB_CACHE_AUTHORITY = "stone_profile_db";
 const stoneProfileCache = new Map();
 let dbPool = null;
+
+function isVerifiedStoneProfileCacheEntry(entry) {
+  return Boolean(
+    entry &&
+      typeof entry === "object" &&
+      !Array.isArray(entry) &&
+      entry.authoritySource === STONE_PROFILE_DB_CACHE_AUTHORITY &&
+      entry.geoResult &&
+      typeof entry.geoResult === "object" &&
+      !Array.isArray(entry.geoResult) &&
+      entry.geoResult.geoSource === "database"
+  );
+}
 
 async function queryPostgres(sql, params) {
   if (!dbPool) {
@@ -267,7 +281,11 @@ export async function getGeoData(admin, stoneFamily, options = {}) {
   const loadStoneProfileForName = async (stoneNameLower) => {
     if (!stoneNameLower) return null;
     if (stoneProfileCache.has(stoneNameLower)) {
-      return stoneProfileCache.get(stoneNameLower) || null;
+      const cachedEntry = stoneProfileCache.get(stoneNameLower);
+      if (isVerifiedStoneProfileCacheEntry(cachedEntry)) {
+        return cachedEntry.geoResult;
+      }
+      stoneProfileCache.delete(stoneNameLower);
     }
     const rows = await queryPostgres(
       'SELECT * FROM "StoneProfile" WHERE LOWER("stone_name") = $1 LIMIT 1',
@@ -291,7 +309,13 @@ export async function getGeoData(admin, stoneFamily, options = {}) {
         geological_age: "",
         geoSource: "database"
       };
-      stoneProfileCache.set(stoneNameLower, geoResult);
+      stoneProfileCache.set(
+        stoneNameLower,
+        Object.freeze({
+          authoritySource: STONE_PROFILE_DB_CACHE_AUTHORITY,
+          geoResult
+        })
+      );
       return geoResult;
     }
     return null;
@@ -533,6 +557,8 @@ export async function getGeoData(admin, stoneFamily, options = {}) {
   } catch (err) {}
 
   // 4. Non-Bench Fallback Last: Mindat API
+  // Never insert external Mindat fallback results into stoneProfileCache (which is
+  // reserved exclusively for verified StoneProfile DB reads); preserve StoneCache persistence.
   try {
     if (MINDAT_API_KEY && cleanStoneName && cleanStoneName !== "Unknown") {
       const controller = new AbortController();
@@ -558,7 +584,6 @@ export async function getGeoData(admin, stoneFamily, options = {}) {
           geological_age: "",
           geoSource: "mindat"
         };
-        stoneProfileCache.set(search, geoResult);
         await saveToStoneCache(search, geoResult);
         return geoResult;
       }
@@ -569,32 +594,32 @@ export async function getGeoData(admin, stoneFamily, options = {}) {
 }
 
 /**
- * Bounded Post-Vision Specific Variety DB Verification & Relookup (Bench V2 Opt-In Only):
- * Enforces exact specific/stem identity across BOTH pre-Vision and post-Vision paths
- * (including operator-locked `material` / `primary_medium` and `preVisionAlreadySpecificVariety`)
- * BEFORE `geoFields` reaches `verifiedGeoValues`, `tab3Data`, `buildBenchV2ProducerProposals`,
- * or `applyBenchV2DbGeologyDiagnostics`.
+- Bounded Post-Vision Specific Variety DB Verification & Relookup (Bench V2 Opt-In Only):
+- Enforces exact specific/stem identity across BOTH pre-Vision and post-Vision paths
+- (including operator-locked `material` / `primary_medium` and `preVisionAlreadySpecificVariety`)
+- BEFORE `geoFields` reaches `verifiedGeoValues`, `tab3Data`, `buildBenchV2ProducerProposals`,
+- or `applyBenchV2DbGeologyDiagnostics`.
  *
- * - Determines the governing specific stone variety (operator-locked `material`/`primary_medium`
- *   first; otherwise produced `custom.material` variety or pre-Vision leading specific variety,
- *   unless `stone_family` was explicitly operator-locked to a bare base family without a locked
- *   specific `material`/`primary_medium`).
- * - Builds the exact allowed DB match set via `buildAllowedSpecificVarietyDbMatchNames`
- *   (full cleaned variety + validated inclusion-free variety stem, e.g.
- *   `["leopard rhyolite with mica inclusions", "leopard rhyolite"]` — never generic `"rhyolite"`).
- * - If any allowed specific candidate has not yet been queried in DB, runs ONE bounded
- *   `exactCandidatesOnly: true, requireAuthoritativeDbOnly: true` lookup for the untried
- *   allowed specific names (preserving full candidate history on `_dbLookupMeta.dbCandidatesTried`).
- * - Accepts `geoFields` ONLY when `geoSource` is `"cache"` or `"database"`,
- *   `dbLookupComplete === true`, `!dbReadError`, `dbMatchedStoneName` is in the allowed
- *   specific-variety set, and at least one usable canonical geology field exists.
- *   Note: `geological_era` on a matched specific record counts as a valid DB match for the
- *   record itself even when active Bench V2 destinations hold missing fields blank, so
- *   partial same-identity DB records retain accurate `"has no value for ..."` diagnostics
- *   while `geological_age` and `geological_era` stay strictly separate.
- * - Rejects any mismatched or generic base-family DB result (e.g. `"rhyolite"` for
- *   `"Leopard Rhyolite"`) fail-closed (`geoSource: "none"`, `dbMatchedStoneName: null`),
- *   keeping DB errors distinct from completed no-match lookups.
+- - Determines the governing specific stone variety (operator-locked `material`/`primary_medium`
+-   first; otherwise produced `custom.material` variety or pre-Vision leading specific variety,
+-   unless `stone_family` was explicitly operator-locked to a bare base family without a locked
+-   specific `material`/`primary_medium`).
+- - Builds the exact allowed DB match set via `buildAllowedSpecificVarietyDbMatchNames`
+-   (full cleaned variety + validated inclusion-free variety stem, e.g.
+-   `["leopard rhyolite with mica inclusions", "leopard rhyolite"]` — never generic `"rhyolite"`).
+- - If any allowed specific candidate has not yet been queried in DB, runs ONE bounded
+-   `exactCandidatesOnly: true, requireAuthoritativeDbOnly: true` lookup for the untried
+-   allowed specific names (preserving full candidate history on `_dbLookupMeta.dbCandidatesTried`).
+- - Accepts `geoFields` ONLY when `geoSource` is `"cache"` or `"database"`,
+-   `dbLookupComplete === true`, `!dbReadError`, `dbMatchedStoneName` is in the allowed
+-   specific-variety set, and at least one usable canonical geology field exists.
+-   Note: `geological_era` on a matched specific record counts as a valid DB match for the
+-   record itself even when active Bench V2 destinations hold missing fields blank, so
+-   partial same-identity DB records retain accurate `"has no value for ..."` diagnostics
+-   while `geological_age` and `geological_era` stay strictly separate.
+- - Rejects any mismatched or generic base-family DB result (e.g. `"rhyolite"` for
+-   `"Leopard Rhyolite"`) fail-closed (`geoSource: "none"`, `dbMatchedStoneName: null`),
+-   keeping DB errors distinct from completed no-match lookups.
  */
 export async function resolvePostVisionBenchV2GeoFields({
   isBenchV2OptIn,
@@ -996,6 +1021,95 @@ export async function resolvePostVisionBenchV2GeoFields({
   });
 }
 
+function resolveDestinationExistingInputState(destKey, geoBareKey, currentData) {
+  if (!currentData || typeof currentData !== "object" || Array.isArray(currentData)) {
+    return { supplied: false, value: "", explicitlyEmptyString: false };
+  }
+
+  const candidateKeys = destKey.startsWith("custom.")
+    ? [geoBareKey, destKey]
+    : destKey.startsWith("shopify.")
+      ? [destKey]
+      : [];
+
+  let sawExplicitEmptyString = false;
+
+  for (const key of candidateKeys) {
+    if (!Object.prototype.hasOwnProperty.call(currentData, key)) {
+      continue;
+    }
+    const rawVal = currentData[key];
+    if (rawVal === undefined || rawVal === null) {
+      continue;
+    }
+    const trimmed = String(rawVal).trim();
+    if (trimmed !== "") {
+      return { supplied: true, value: trimmed, explicitlyEmptyString: false };
+    }
+    if (typeof rawVal === "string") {
+      sawExplicitEmptyString = true;
+    }
+  }
+
+  if (sawExplicitEmptyString) {
+    return { supplied: true, value: "", explicitlyEmptyString: true };
+  }
+
+  return { supplied: false, value: "", explicitlyEmptyString: false };
+}
+
+function classifyDestinationExistingValueDisposition({
+  destKey,
+  geoBareKey,
+  provenance,
+  currentData
+}) {
+  const inputState = resolveDestinationExistingInputState(
+    destKey,
+    geoBareKey,
+    currentData
+  );
+
+  const hasValidProvenance = Boolean(
+    provenance &&
+    provenance.hasValidProvenance === true &&
+    provenance.operatorLockedSet instanceof Set &&
+    provenance.passiveStoredSet instanceof Set
+  );
+
+  if (inputState.supplied && inputState.value !== "") {
+    // Bare provenance keys in resolveTab3FieldProvenance map to custom.<geoBareKey> fields.
+    // Standardized shopify.* companion keys are not tracked in ALLOWED_PROVENANCE_FIELD_KEYS,
+    // so any nonblank companion input is conservatively reported as unverified working state
+    // rather than falsely claiming saved-baseline provenance.
+    if (
+      destKey.startsWith("custom.") &&
+      hasValidProvenance &&
+      provenance.passiveStoredSet.has(geoBareKey) &&
+      !provenance.operatorLockedSet.has(geoBareKey)
+    ) {
+      return "verified_passive_saved";
+    }
+    return "unverified_working_value";
+  }
+
+  // Use "confirmed_blank" ONLY when explicit input presence (an own blank string property,
+  // never an omitted/undefined key or stripped form entry) AND reliable baseline provenance
+  // both establish an empty saved baseline for a tracked custom.<geoBareKey> destination.
+  if (
+    destKey.startsWith("custom.") &&
+    inputState.supplied &&
+    inputState.explicitlyEmptyString &&
+    hasValidProvenance &&
+    !provenance.passiveStoredSet.has(geoBareKey) &&
+    !provenance.operatorLockedSet.has(geoBareKey)
+  ) {
+    return "confirmed_blank";
+  }
+
+  return "input_not_supplied_unverified";
+}
+
 export function applyBenchV2DbGeologyDiagnostics({
   geoFields,
   effectiveFamily = "",
@@ -1016,6 +1130,12 @@ export function applyBenchV2DbGeologyDiagnostics({
       ? dbMeta.dbCandidatesTried.join(", ")
       : (effectiveFamily || "unknown stone");
 
+  const hasValidProvenance = Boolean(
+    provenance &&
+    provenance.hasValidProvenance === true &&
+    provenance.operatorLockedSet instanceof Set
+  );
+
   for (const [geoBareKey, destList] of Object.entries(BENCH_V2_DB_GEOLOGY_DESTINATIONS)) {
     const hasDbGeoValue =
       Boolean(dbSourceLabel) &&
@@ -1023,27 +1143,53 @@ export function applyBenchV2DbGeologyDiagnostics({
       geoFields[geoBareKey].trim() !== "";
     if (hasDbGeoValue) continue;
 
+    const customInputState = resolveDestinationExistingInputState(
+      `custom.${geoBareKey}`,
+      geoBareKey,
+      currentData
+    );
     const isCustomGeoLocked =
-      provenance?.hasValidProvenance &&
+      hasValidProvenance &&
       provenance.operatorLockedSet.has(geoBareKey) &&
-      currentData[geoBareKey] !== undefined &&
-      String(currentData[geoBareKey]).trim() !== "";
+      customInputState.supplied &&
+      customInputState.value !== "";
 
-    let missingReason = "";
+    let dbLookupCausePrefix = "";
     if (dbMeta?.dbReadError) {
-      missingReason = `Database geology query failed (${dbMeta.dbReadError}); held pending verified DB geology record (library/model guesses are not substituted).`;
+      dbLookupCausePrefix = `Database geology query failed (${dbMeta.dbReadError})`;
     } else if (!dbSourceLabel) {
-      missingReason = `No authoritative database geology record found in StoneCache or StoneProfile for "${triedStoneLabel}"; held pending verified DB record (library/model guesses are not substituted).`;
+      dbLookupCausePrefix = `No authoritative database geology record found in StoneCache or StoneProfile for "${triedStoneLabel}"`;
     } else {
-      missingReason = `Authoritative ${dbSourceLabel} record for "${dbMeta?.dbMatchedStoneName || triedStoneLabel}" has no value for ${geoBareKey}; held blank pending verified DB evidence.`;
+      dbLookupCausePrefix = `Authoritative ${dbSourceLabel} record for "${dbMeta?.dbMatchedStoneName || triedStoneLabel}" has no value for ${geoBareKey}`;
     }
 
     for (const destKey of destList) {
       if (destKey.startsWith("custom.") && isCustomGeoLocked) {
         continue;
       }
-      if (!Object.prototype.hasOwnProperty.call(producerProposals, destKey)) {
-        producerDiagnostics[destKey] = missingReason;
+      if (Object.prototype.hasOwnProperty.call(producerProposals, destKey)) {
+        continue;
+      }
+
+      const disposition = classifyDestinationExistingValueDisposition({
+        destKey,
+        geoBareKey,
+        provenance,
+        currentData
+      });
+
+      if (disposition === "verified_passive_saved") {
+        producerDiagnostics[destKey] =
+          `${dbLookupCausePrefix}; existing saved product value preserved; not DB-verified on this scan (library/model guesses are not substituted).`;
+      } else if (disposition === "unverified_working_value") {
+        producerDiagnostics[destKey] =
+          `${dbLookupCausePrefix}; existing working value preserved; saved-baseline provenance unverified and not DB-verified on this scan (library/model guesses are not substituted).`;
+      } else if (disposition === "confirmed_blank") {
+        producerDiagnostics[destKey] =
+          `${dbLookupCausePrefix}; held blank pending verified DB evidence (library/model guesses are not substituted).`;
+      } else {
+        producerDiagnostics[destKey] =
+          `${dbLookupCausePrefix}. Existing destination value was not supplied in this scan request; saved value presence is unverified. No authoritative DB replacement is available (library/model guesses are not substituted).`;
       }
     }
   }

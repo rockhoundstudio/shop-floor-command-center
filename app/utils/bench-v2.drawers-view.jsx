@@ -11,13 +11,20 @@ import {
   isDrawerLockedInContext,
   getEffectiveDrawerGroups,
   resolveEffectiveFieldContract,
+  isDestinationWritableForContext,
   buildContractPolicyContext,
   isManualOnlyNoAiDestination
 } from "./bench-v2.contract.jsx";
 import {
+  isContractRowLockedByParkedOrProtectedPolicy,
+  resolveBenchV2ActiveInputReviewState
+} from "./bench-v2.review-visibility.jsx";
+import {
   PLAIN_DRAWER_TITLES,
   getDrawerConnectionSubtitle,
-  evaluateAndFilterBenchV2Drawers
+  evaluateAndFilterBenchV2Drawers,
+  doesBenchV2RowNeedReview,
+  deduplicateRowsByCanonicalIdentity
 } from "./bench-v2.field-filters.jsx";
 import {
   splitReportIntoLosslessParts,
@@ -150,6 +157,179 @@ function areEvaluatedDrawerGroupsAlignedWithPolicyContext(
   return true;
 }
 
+function getRowCanonicalKeyForDedupe(row) {
+  if (!row || typeof row !== "object" || !row.contract) return "";
+  if (typeof row.canonicalIdentity === "string" && row.canonicalIdentity.trim() !== "") {
+    return row.canonicalIdentity.trim();
+  }
+  const owner = typeof row.contract.owner === "string" ? row.contract.owner.trim() : "";
+  const destKey =
+    typeof row.contract.destinationKey === "string"
+      ? row.contract.destinationKey.trim()
+      : "";
+  return owner && destKey ? `${owner}:${destKey}` : destKey;
+}
+
+// Shared active-input classification for drawer summaries and Copy Drawer text:
+// Reuses precomputed `row.isActiveMissingApplicable` / `row.isActiveUnresolvedApplicability`
+// ONLY when both are booleans and the row is aligned with `effectivePolicyContext`.
+// Otherwise invokes the shared pure `resolveBenchV2ActiveInputReviewState` classifier
+// with fail-closed policy/writability checks and zero row mutation.
+function resolveDrawerRowActiveInputReviewState(row, effectivePolicyContext = null) {
+  if (!row || typeof row !== "object" || !row.contract) {
+    return {
+      isActiveMissingApplicable: false,
+      isActiveUnresolvedApplicability: false
+    };
+  }
+
+  const isRowAligned = isEvaluatedRowAlignedWithPolicyContext(
+    row,
+    effectivePolicyContext
+  );
+  if (
+    isRowAligned &&
+    typeof row.isActiveMissingApplicable === "boolean" &&
+    typeof row.isActiveUnresolvedApplicability === "boolean"
+  ) {
+    return {
+      isActiveMissingApplicable: row.isActiveMissingApplicable,
+      isActiveUnresolvedApplicability: row.isActiveUnresolvedApplicability
+    };
+  }
+
+  const destKey = row.contract.destinationKey;
+  const effectiveContract =
+    (typeof destKey === "string"
+      ? resolveEffectiveFieldContract(destKey, effectivePolicyContext)
+      : null) || row.contract;
+
+  const isWritableInContext =
+    isDestinationWritableForContext(effectiveContract, effectivePolicyContext) ===
+    true;
+  const isProtectedAppData = Boolean(
+    effectiveContract.batchStage === "PROTECTED_READ_ONLY" ||
+      effectiveContract.writeCapability === "PROTECTED_NO_WRITE"
+  );
+  const isParkedExcluded = Boolean(
+    !isProtectedAppData &&
+      isContractRowLockedByParkedOrProtectedPolicy(
+        effectiveContract,
+        effectivePolicyContext
+      )
+  );
+  const obs = row.baselineObservation;
+  const isConfirmedCategoryIneligible = Boolean(
+    row.isConfirmedCategoryIneligible === true ||
+      (effectiveContract.namespace === "shopify" &&
+        isWritableInContext &&
+        obs?.evidenceAvailable === true &&
+        row.typeAndCompleteness?.ready !== true &&
+        obs?.categoryEligibility?.status === "category_ineligible")
+  );
+
+  return resolveBenchV2ActiveInputReviewState({
+    missingApplicableFactMeta: row.missingApplicableFactMeta ?? null,
+    unresolvedApplicabilityMeta: row.unresolvedApplicabilityMeta ?? null,
+    isWritableInContext,
+    isParkedExcluded,
+    isProtectedAppData,
+    isConfirmedCategoryIneligible,
+    hasSaveErrorOrConflict: row.hasSaveErrorOrConflict === true,
+    hasProposalKey: Boolean(row.hasProposalKey),
+    isKeepOriginal: Boolean(row.isKeepOriginal),
+    isApproved: Boolean(row.isApproved),
+    hasActionableUnresolvedScanCandidate: Boolean(row.actionableScanMeta)
+  });
+}
+
+function isRowVerifiedApproved(row) {
+  return Boolean(
+    row &&
+      row.isApproved === true &&
+      row.fidelityCheck &&
+      row.fidelityCheck.faithful === true
+  );
+}
+
+function summarizeEvaluatedRowsForScope(
+  rows,
+  effectivePolicyContext = null,
+  allowClonePolicyHeldFields = undefined
+) {
+  const uniqueRows = deduplicateRowsByCanonicalIdentity(
+    Array.isArray(rows) ? rows : []
+  );
+
+  let stagedCount = 0;
+  let approvedCount = 0;
+  let keepOriginalCount = 0;
+  let heldAltCount = 0;
+  let activeMissingApplicableCount = 0;
+  let activeUnresolvedApplicabilityCount = 0;
+  let needsReviewCount = 0;
+  let hardwareRowCount = 0;
+  let hiddenHardwareRowCount = 0;
+  let hardwareNeedsReviewCount = 0;
+  let hiddenHardwareNeedsReviewCount = 0;
+
+  for (let i = 0; i < uniqueRows.length; i += 1) {
+    const r = uniqueRows[i];
+    if (r.hasProposalKey) stagedCount += 1;
+    if (isRowVerifiedApproved(r)) approvedCount += 1;
+    if (r.isKeepOriginal) keepOriginalCount += 1;
+    if (r.heldAiAlternative) heldAltCount += 1;
+
+    const activeInputState = resolveDrawerRowActiveInputReviewState(
+      r,
+      effectivePolicyContext
+    );
+    if (activeInputState.isActiveMissingApplicable) {
+      activeMissingApplicableCount += 1;
+    }
+    if (activeInputState.isActiveUnresolvedApplicability) {
+      activeUnresolvedApplicabilityCount += 1;
+    }
+
+    const rowNeedsReview =
+      typeof r.needsReview === "boolean"
+        ? r.needsReview
+        : doesBenchV2RowNeedReview(
+            r,
+            effectivePolicyContext,
+            allowClonePolicyHeldFields
+          );
+    if (rowNeedsReview) needsReviewCount += 1;
+
+    if (r.isHardwareField) {
+      hardwareRowCount += 1;
+      if (rowNeedsReview) hardwareNeedsReviewCount += 1;
+      if (r.isHiddenByHardwareToggle) {
+        hiddenHardwareRowCount += 1;
+        if (rowNeedsReview) hiddenHardwareNeedsReviewCount += 1;
+      }
+    }
+  }
+
+  return {
+    uniqueRows,
+    totalUniqueCount: uniqueRows.length,
+    stagedCount,
+    approvedCount,
+    keepOriginalCount,
+    heldAltCount,
+    missingApplicableCount: activeMissingApplicableCount,
+    unresolvedApplicabilityCount: activeUnresolvedApplicabilityCount,
+    activeMissingApplicableCount,
+    activeUnresolvedApplicabilityCount,
+    needsReviewCount,
+    hardwareRowCount,
+    hiddenHardwareRowCount,
+    hardwareNeedsReviewCount,
+    hiddenHardwareNeedsReviewCount
+  };
+}
+
 function formatExactLoadedBaselineForDrawerCopy(row) {
   const obs = row?.baselineObservation;
   const contract = row?.contract;
@@ -215,7 +395,7 @@ function formatExactLoadedBaselineForDrawerCopy(row) {
   return `${rawText}${meaningText}`;
 }
 
-function formatDrawerFieldCopyBlock(row, indexNumber) {
+function formatDrawerFieldCopyBlock(row, indexNumber, effectivePolicyContext = null) {
   const {
     contract,
     baselineObservation: obs,
@@ -230,6 +410,7 @@ function formatDrawerFieldCopyBlock(row, indexNumber) {
     scanProposalMeta,
     actionableScanMeta,
     missingApplicableFactMeta,
+    unresolvedApplicabilityMeta,
     validation,
     isApproved,
     isKeepOriginal,
@@ -253,18 +434,25 @@ function formatDrawerFieldCopyBlock(row, indexNumber) {
     contract.namespace === "custom" &&
     contract.destinationKey === "custom.chain_cord_length_in";
 
-  const isActiveMissingApplicable = Boolean(
-    !hasProposalKey &&
-      !isKeepOriginal &&
-      !isApproved &&
-      missingApplicableFactMeta &&
-      missingApplicableFactMeta.isMissingApplicable === true
+  const hasSaveErrorOrConflict = row.hasSaveErrorOrConflict === true;
+  const activeInputState = resolveDrawerRowActiveInputReviewState(
+    row,
+    effectivePolicyContext
   );
+  const isActiveMissingApplicable = activeInputState.isActiveMissingApplicable;
+  const isActiveUnresolvedApplicability =
+    activeInputState.isActiveUnresolvedApplicability;
+  const rowNeedsReview = Boolean(row.needsReview);
 
   const ownerLineParts = [
     `Owner: ${contract.owner}`,
     `Destination: ${contract.destinationKey}`
   ];
+  if (row.isHardwareField === true) {
+    ownerLineParts.push(
+      `HardwareVisibility: ${row.isHiddenByHardwareToggle ? "HIDDEN_BY_PRESENTATION_TOGGLE" : "SHOWN"}`
+    );
+  }
   if (
     contract.owner === "PRODUCTVARIANT" ||
     (contract.owner === "INVENTORYITEM" &&
@@ -343,16 +531,28 @@ function formatDrawerFieldCopyBlock(row, indexNumber) {
       `Missing Applicable Input: [ACTIVE — Not Set, Needs Human Input] ${missingApplicableFactMeta.reason}${overlapNote}`
     );
   }
+  if (isActiveUnresolvedApplicability) {
+    const ruleNote = unresolvedApplicabilityMeta.applicabilityRule
+      ? ` | Rule: ${unresolvedApplicabilityMeta.applicabilityRule}`
+      : "";
+    extraCandidateLines.push(
+      `Applicability Unresolved: [ACTIVE — Needs Human Review] ${unresolvedApplicabilityMeta.reason || unresolvedApplicabilityMeta.summaryText}${ruleNote}`
+    );
+  }
 
-  const decisionState = isApproved
-    ? "APPROVED_EXACT_VALUE_UNSAVED"
-    : isKeepOriginal
-      ? "KEEP_ORIGINAL"
-      : hasProposalKey
-        ? "UNAPPROVED_DRAFT"
-        : isActiveMissingApplicable
-          ? "MISSING_APPLICABLE_UNADDRESSED"
-          : "UNCHANGED_NO_DRAFT";
+  const decisionState = hasSaveErrorOrConflict
+    ? "SAVE_ERROR_OR_CONFLICT_NEEDS_REVIEW"
+    : isApproved
+      ? "APPROVED_EXACT_VALUE_UNSAVED"
+      : isKeepOriginal
+        ? "KEEP_ORIGINAL"
+        : hasProposalKey
+          ? "UNAPPROVED_DRAFT"
+          : isActiveMissingApplicable
+            ? "MISSING_APPLICABLE_UNADDRESSED"
+            : isActiveUnresolvedApplicability
+              ? "APPLICABILITY_UNRESOLVED_NEEDS_REVIEW"
+              : "UNCHANGED_NO_DRAFT";
 
   const blockingReasons = [];
   if (effectiveStatusReason) {
@@ -387,6 +587,18 @@ function formatDrawerFieldCopyBlock(row, indexNumber) {
   ) {
     blockingReasons.push(missingApplicableFactMeta.summaryText);
   }
+  if (
+    isActiveUnresolvedApplicability &&
+    unresolvedApplicabilityMeta.summaryText &&
+    !blockingReasons.some((entry) =>
+      entry.includes(
+        unresolvedApplicabilityMeta.reason ||
+          unresolvedApplicabilityMeta.summaryText
+      )
+    )
+  ) {
+    blockingReasons.push(unresolvedApplicabilityMeta.summaryText);
+  }
 
   const typeSummary = `AllowedType=${(contract.allowedTypes || [contract.expectedType]).join("|")} | LiveDefType=${obs?.liveDefType || "none"} | StoredType=${obs?.storedType || "none"}${typeAndCompleteness?.verifiedActualType ? ` | ResolvedWriteType=${typeAndCompleteness.verifiedActualType} (${typeAndCompleteness.typeEvidenceSource || "verified"})` : ""}`;
 
@@ -395,7 +607,7 @@ function formatDrawerFieldCopyBlock(row, indexNumber) {
     `  ${ownerLineParts.join(" | ")}`,
     `  ${typeSummary}`,
     `  Connection Status: ${effectiveConnectionStatus}`,
-    `  Review Status: ${effectiveReviewStatus} | Decision: ${decisionState}`,
+    `  Review Status: ${effectiveReviewStatus} | Decision: ${decisionState} | NeedsReview: ${rowNeedsReview ? "YES" : "NO"}`,
     `  ${loadedBaselineLine}`,
     `  ${recommendationOrDraftLine}`,
     ...extraCandidateLines.map((l) => `  ${l}`),
@@ -467,7 +679,8 @@ function buildSingleDrawerCopyPacket({
   benchSessionId,
   telemetrySyncStatus,
   currentBaseline,
-  effectivePolicyContext = null
+  effectivePolicyContext = null,
+  allowClonePolicyHeldFields = undefined
 }) {
   const capturedAt = new Date().toISOString();
   const evaluatedRows = Array.isArray(drawer.evaluatedRows) ? drawer.evaluatedRows : [];
@@ -507,25 +720,30 @@ function buildSingleDrawerCopyPacket({
   const visibleDestKeySet = new Set(
     visibleRows.map((r) => r.contract.destinationKey)
   );
-  const filteredOutDestKeys = isFilteredView
-    ? evaluatedRows
-        .filter((r) => !visibleDestKeySet.has(r.contract.destinationKey))
-        .map((r) => r.contract.destinationKey)
-    : [];
+  const suppressedOrFilteredOutRows = evaluatedRows.filter(
+    (r) => !visibleDestKeySet.has(r.contract.destinationKey)
+  );
+  const suppressedOrFilteredOutDestKeys = suppressedOrFilteredOutRows.map(
+    (r) => r.contract.destinationKey
+  );
 
-  const drawerApprovedCount = evaluatedRows.filter(
-    (r) => r.isApproved && r.fidelityCheck.faithful
-  ).length;
-  const drawerStagedCount = evaluatedRows.filter((r) => r.hasProposalKey).length;
-  const drawerKeepOriginalCount = evaluatedRows.filter((r) => r.isKeepOriginal).length;
-  const drawerHeldAltCount = evaluatedRows.filter((r) => Boolean(r.heldAiAlternative)).length;
-  const drawerMissingApplicableCount = evaluatedRows.filter(
-    (r) =>
-      !r.hasProposalKey &&
-      !r.isKeepOriginal &&
-      !r.isApproved &&
-      r.missingApplicableFactMeta?.isMissingApplicable === true
-  ).length;
+  const summary = summarizeEvaluatedRowsForScope(
+    evaluatedRows,
+    effectivePolicyContext,
+    allowClonePolicyHeldFields
+  );
+
+  const drawerApprovedCount = summary.approvedCount;
+  const drawerStagedCount = summary.stagedCount;
+  const drawerKeepOriginalCount = summary.keepOriginalCount;
+  const drawerHeldAltCount = summary.heldAltCount;
+  const drawerMissingApplicableCount = summary.activeMissingApplicableCount;
+  const drawerUnresolvedApplicabilityCount =
+    summary.activeUnresolvedApplicabilityCount;
+  const drawerPreVisibilityNeedsReviewCount = summary.needsReviewCount;
+  const drawerHiddenHardwareCount = summary.hiddenHardwareRowCount;
+  const drawerHiddenHardwareNeedsReviewCount =
+    summary.hiddenHardwareNeedsReviewCount;
 
   const hasProductChainCordLengthInDrawer = evaluatedRows.some(
     (r) =>
@@ -545,27 +763,43 @@ function buildSingleDrawerCopyPacket({
         )
       : rawDrawerSubtitle;
 
+  const presentationSuppressedNotes = [];
+  if (drawerHiddenHardwareCount > 0) {
+    presentationSuppressedNotes.push(
+      `${drawerHiddenHardwareCount} hardware row(s) in this drawer are currently hidden in UI presentation (${drawerHiddenHardwareNeedsReviewCount} of those hidden hardware row(s) have pre-visibility review work), and all ${evaluatedRows.length} evaluated rows remain included in this copy snapshot.`
+    );
+  }
+  if (isFilteredView) {
+    presentationSuppressedNotes.push(
+      `${suppressedOrFilteredOutDestKeys.length} row(s) are not currently displayed in the UI view due to presentation filtering/filter "${activeFilter}" (${suppressedOrFilteredOutDestKeys.length > 0 ? suppressedOrFilteredOutDestKeys.join(", ") : "none"}), NOT absent on product. All ${evaluatedRows.length} evaluated drawer rows are included below with their exact display status.`
+    );
+  }
+
   const drawerIdentityBlock = [
     `--- DRAWER & SESSION IDENTITY ---`,
     `Drawer ID: ${drawer.drawerId} | Drawer Number: ${drawer.drawerNumber ?? "Not recorded"} | Title: ${plainDrawerTitle}`,
     `Drawer Subtitle: ${effectiveDrawerSubtitleForCopy}`,
     `Product Title: ${resolvedProductTitle} | Product GID: ${resolvedProductId}`,
     `Bench Session ID: ${resolvedSessionId} | Bench Revision: ${resolvedRevision} | Baseline Loaded At: ${baselineLoadedAt}`,
-    `Row Scope: Complete drawer dataset (${evaluatedRows.length} evaluated contract row${evaluatedRows.length === 1 ? "" : "s"} included below; active UI filter="${activeFilter || "All"}", visible in UI=${visibleRows.length}/${evaluatedRows.length})`,
-    ...(isFilteredView
-      ? [
-          `Filter Note: ${filteredOutDestKeys.length} row(s) are currently hidden by UI filter "${activeFilter}" (${filteredOutDestKeys.length > 0 ? filteredOutDestKeys.join(", ") : "none"}), NOT absent on product. All ${evaluatedRows.length} drawer rows are included below with their exact filter match flag.`
-        ]
-      : []),
-    `Drawer Summary Counts: ${evaluatedRows.length} total | ${drawerStagedCount} staged | ${drawerApprovedCount} approved (unsaved) | ${drawerKeepOriginalCount} Keep Original | ${drawerMissingApplicableCount} missing applicable | ${drawerHeldAltCount} held AI alternative`
+    `Row Scope: Complete evaluated drawer dataset (${evaluatedRows.length} evaluated contract row${evaluatedRows.length === 1 ? "" : "s"} included below; active UI filter="${activeFilter || "All"}", displayed in UI=${visibleRows.length}/${evaluatedRows.length})`,
+    ...presentationSuppressedNotes.map((note) => `Presentation / Filter Scope Note: ${note}`),
+    `Drawer Summary Counts (Pre-Visibility Evaluated): ${summary.totalUniqueCount} total | ${drawerPreVisibilityNeedsReviewCount} needs review | ${drawerMissingApplicableCount} missing applicable | ${drawerUnresolvedApplicabilityCount} applicability unresolved | ${drawerStagedCount} staged | ${drawerApprovedCount} approved (unsaved) | ${drawerKeepOriginalCount} Keep Original | ${drawerHeldAltCount} held AI alternative`
   ].join("\n");
 
   const fieldBlocks = evaluatedRows.map((row, idx) => {
-    const baseBlock = formatDrawerFieldCopyBlock(row, idx + 1);
-    if (!isFilteredView) return baseBlock;
-    const filterNote = visibleDestKeySet.has(row.contract.destinationKey)
-      ? `Matches UI Filter "${activeFilter}": YES (Displayed)`
-      : `Matches UI Filter "${activeFilter}": NO (Hidden by UI filter only; not absent)`;
+    const baseBlock = formatDrawerFieldCopyBlock(row, idx + 1, effectivePolicyContext);
+    if (!isFilteredView && !row.isHiddenByHardwareToggle) return baseBlock;
+    const displayedNow = visibleDestKeySet.has(row.contract.destinationKey);
+    const reasonParts = [];
+    if (row.isHiddenByHardwareToggle) {
+      reasonParts.push("hardware presentation hidden");
+    }
+    if (isFilteredView) {
+      reasonParts.push(`filter "${activeFilter}"`);
+    }
+    const filterNote = displayedNow
+      ? `Displayed in UI (${isFilteredView ? `matches filter "${activeFilter}"` : "shown"}): YES`
+      : `Displayed in UI: NO (Hidden in presentation only [${reasonParts.join(", ")}]; not absent)`;
     return `${baseBlock}\n  ${filterNote}`;
   });
 
@@ -646,7 +880,7 @@ export function BenchV2DrawersView({
   handleDismissAiAlternative,
   handleToggleApproval,
   handleToggleKeepOriginal,
-  // Optional clone-policy context & working-state inputs (safe backward-compatible defaults)
+  // Optional policy context, working-state & pre-visibility count inputs (safe backward-compatible defaults)
   policyContext = null,
   allowClonePolicyHeldFields = undefined,
   currentProposedMap = undefined,
@@ -655,7 +889,12 @@ export function BenchV2DrawersView({
   currentKeepOriginalMap = undefined,
   currentScanProposalsMetaMap = undefined,
   retainedFieldEditorsByProduct = undefined,
-  lastSaveReport = undefined
+  lastSaveReport = undefined,
+  overallNeedsReviewCount: propOverallNeedsReviewCount = undefined,
+  hardwareNeedsReviewCount: propHardwareNeedsReviewCount = undefined,
+  hiddenHardwareRowCount: propHiddenHardwareRowCount = undefined,
+  unresolvedApplicabilityRowsCount: propUnresolvedApplicabilityRowsCount = undefined,
+  showHardwareFields: propShowHardwareFields = undefined
 }) {
   const [capturedPacketsByDrawerId, setCapturedPacketsByDrawerId] = useState({});
   const [copyFeedbackByDrawerId, setCopyFeedbackByDrawerId] = useState({});
@@ -701,7 +940,8 @@ export function BenchV2DrawersView({
     // Authoritative fallback path: when a caller supplies raw/unevaluated drawers
     // or drawers evaluated under a different policyContext, re-evaluate through
     // evaluateAndFilterBenchV2Drawers so contract, observation, validation,
-    // approval, actionable scan, and canonical missing-fact metadata remain consistent.
+    // approval, actionable scan, missing/unresolved applicability, and hardware
+    // visibility presentation remain consistent.
     if (
       isExactProductGid(activeProductId) &&
       (hasWorkingStateInputs || hasRawUnevaluatedDrawers)
@@ -743,7 +983,10 @@ export function BenchV2DrawersView({
         isRefChoicesBusy: Boolean(isRefChoicesBusy),
         isCurrentRefChoicesBoundAndFresh,
         drawerGroups: sourceGroups,
-        policyContext: effectivePolicyContext
+        policyContext: effectivePolicyContext,
+        ...(typeof propShowHardwareFields === "boolean"
+          ? { showHardwareFields: propShowHardwareFields }
+          : {})
       });
 
       return evaluated.visibleDrawerGroups;
@@ -770,8 +1013,54 @@ export function BenchV2DrawersView({
     activeFilter,
     isRefChoicesBusy,
     isCurrentRefChoicesBoundAndFresh,
-    effectivePolicyContext
+    effectivePolicyContext,
+    propShowHardwareFields
   ]);
+
+  // Aggregate unique owner-qualified rows across all supplied evaluated drawers
+  // (pre-visibility state; never derived from `visibleRows`).
+  const viewPreVisibilitySummary = React.useMemo(() => {
+    const combinedEvaluated = [];
+    for (let i = 0; i < resolvedDrawerGroupsForView.length; i += 1) {
+      const grp = resolvedDrawerGroupsForView[i];
+      if (Array.isArray(grp?.evaluatedRows)) {
+        combinedEvaluated.push(...grp.evaluatedRows);
+      }
+    }
+    return summarizeEvaluatedRowsForScope(
+      combinedEvaluated,
+      effectivePolicyContext,
+      allowClonePolicyHeldFields
+    );
+  }, [
+    resolvedDrawerGroupsForView,
+    effectivePolicyContext,
+    allowClonePolicyHeldFields
+  ]);
+
+  const effectiveOverallNeedsReviewCount =
+    typeof propOverallNeedsReviewCount === "number" &&
+    Number.isFinite(propOverallNeedsReviewCount)
+      ? propOverallNeedsReviewCount
+      : viewPreVisibilitySummary.needsReviewCount;
+
+  const effectiveHardwareNeedsReviewCount =
+    typeof propHardwareNeedsReviewCount === "number" &&
+    Number.isFinite(propHardwareNeedsReviewCount)
+      ? propHardwareNeedsReviewCount
+      : viewPreVisibilitySummary.hardwareNeedsReviewCount;
+
+  const effectiveHiddenHardwareRowCount =
+    typeof propHiddenHardwareRowCount === "number" &&
+    Number.isFinite(propHiddenHardwareRowCount)
+      ? propHiddenHardwareRowCount
+      : viewPreVisibilitySummary.hiddenHardwareRowCount;
+
+  const effectiveUnresolvedApplicabilityCount =
+    typeof propUnresolvedApplicabilityRowsCount === "number" &&
+    Number.isFinite(propUnresolvedApplicabilityRowsCount)
+      ? propUnresolvedApplicabilityRowsCount
+      : viewPreVisibilitySummary.activeUnresolvedApplicabilityCount;
 
   const isExclusiveOperationBusy =
     typeof isMutatingOrSwitchingBusy === "boolean"
@@ -798,6 +1087,21 @@ export function BenchV2DrawersView({
     typeof keepOriginalRowsCount === "number" && Number.isFinite(keepOriginalRowsCount)
       ? keepOriginalRowsCount
       : 0;
+
+  const activeRetainedEditorsCount = React.useMemo(() => {
+    if (
+      !retainedFieldEditorsByProduct ||
+      typeof retainedFieldEditorsByProduct !== "object" ||
+      !activeProductId
+    ) {
+      return 0;
+    }
+    const perProduct = retainedFieldEditorsByProduct[activeProductId];
+    if (!perProduct || typeof perProduct !== "object") {
+      return 0;
+    }
+    return Object.values(perProduct).filter((v) => v === true).length;
+  }, [retainedFieldEditorsByProduct, activeProductId]);
 
   const setDrawerCopyError = useCallback((drawerId, errMessage) => {
     setCopyFeedbackByDrawerId((prev) => ({
@@ -836,7 +1140,8 @@ export function BenchV2DrawersView({
         benchSessionId,
         telemetrySyncStatus,
         currentBaseline,
-        effectivePolicyContext
+        effectivePolicyContext,
+        allowClonePolicyHeldFields
       });
 
       const oversizePart = packet.parts.find(
@@ -882,6 +1187,7 @@ export function BenchV2DrawersView({
       telemetrySyncStatus,
       currentBaseline,
       effectivePolicyContext,
+      allowClonePolicyHeldFields,
       setDrawerCopyError,
       setDrawerCopySuccess
     ]
@@ -941,6 +1247,9 @@ export function BenchV2DrawersView({
     [capturedPacketsByDrawerId, setDrawerCopyError, setDrawerCopySuccess]
   );
 
+  const hasHiddenUnfinishedReviewWork =
+    effectiveHiddenHardwareRowCount > 0 && effectiveHardwareNeedsReviewCount > 0;
+
   return (
     <>
       {/* HONEST EMPTY-FILTER NOTICE WITH ONE-CLICK RETURN TO ALL */}
@@ -950,7 +1259,8 @@ export function BenchV2DrawersView({
           style={{
             backgroundColor: "#ffffff",
             border:
-              activeFilter === "Needs review" && safeValidApprovedCount > 0
+              (activeFilter === "Needs review" && safeValidApprovedCount > 0) ||
+              hasHiddenUnfinishedReviewWork
                 ? "2px solid #d97706"
                 : "2px solid #2563eb",
             borderRadius: "10px",
@@ -965,13 +1275,33 @@ export function BenchV2DrawersView({
         >
           <div style={{ flex: "1 1 520px" }}>
             <div style={{ fontSize: "18px", fontWeight: 700, color: "#0f172a" }}>
-              No fields currently match the "{activeFilter}" filter on {activeProductTitle}
+              No displayed fields match the &quot;{activeFilter}&quot; filter on {activeProductTitle}
             </div>
             {activeFilter === "Needs review" ? (
               <>
                 <div style={{ fontSize: "15px", color: "#334155", marginTop: "4px" }}>
-                  0 undecided proposals or unaddressed missing applicable inputs remain in this view ({safeValidApprovedCount} approved draft{safeValidApprovedCount === 1 ? "" : "s"} not yet saved, {safeKeepOriginalCount} Keep Original). Resolved review decisions do NOT mean changes are saved or that every product fact is saved on Shopify.
+                  0 displayed rows match &quot;Needs review&quot; in the current view ({safeValidApprovedCount} approved draft{safeValidApprovedCount === 1 ? "" : "s"} not yet saved, {safeKeepOriginalCount} Keep Original
+                  {activeRetainedEditorsCount > 0
+                    ? `, ${activeRetainedEditorsCount} editor${activeRetainedEditorsCount === 1 ? "" : "s"} kept open`
+                    : ""}
+                  ). Resolved review decisions do NOT mean changes are saved or that every product fact is saved on Shopify.
                 </div>
+                {hasHiddenUnfinishedReviewWork && (
+                  <div
+                    style={{
+                      marginTop: "8px",
+                      padding: "8px 12px",
+                      borderRadius: "6px",
+                      backgroundColor: "#fff7ed",
+                      border: "1px solid #fdba74",
+                      color: "#9a3412",
+                      fontSize: "14px",
+                      fontWeight: 700
+                    }}
+                  >
+                    Hidden Hardware Review Work Exists: {effectiveHiddenHardwareRowCount} hardware row{effectiveHiddenHardwareRowCount === 1 ? "" : "s"} hidden in presentation, including {effectiveHardwareNeedsReviewCount} hardware review item{effectiveHardwareNeedsReviewCount === 1 ? "" : "s"} ({effectiveOverallNeedsReviewCount} total pre-visibility review item{effectiveOverallNeedsReviewCount === 1 ? "" : "s"}). This view is not free of unfinished review work while hardware presentation is hidden.
+                  </div>
+                )}
                 {safeValidApprovedCount > 0 && (
                   <div
                     style={{
@@ -990,9 +1320,34 @@ export function BenchV2DrawersView({
                 )}
               </>
             ) : (
-              <div style={{ fontSize: "15px", color: "#334155", marginTop: "4px" }}>
-                All underlying fields, drafts, approvals, and Keep Original decisions remain intact.
-              </div>
+              <>
+                <div style={{ fontSize: "15px", color: "#334155", marginTop: "4px" }}>
+                  0 displayed rows match &quot;{activeFilter}&quot; in the current view
+                  {effectiveHiddenHardwareRowCount > 0
+                    ? ` (${effectiveHiddenHardwareRowCount} hardware row${effectiveHiddenHardwareRowCount === 1 ? "" : "s"} hidden in presentation)`
+                    : ""}
+                  {activeRetainedEditorsCount > 0
+                    ? ` (${activeRetainedEditorsCount} editor${activeRetainedEditorsCount === 1 ? "" : "s"} kept open)`
+                    : ""}
+                  . All underlying fields, drafts, approvals, and Keep Original decisions remain intact.
+                </div>
+                {hasHiddenUnfinishedReviewWork && (
+                  <div
+                    style={{
+                      marginTop: "8px",
+                      padding: "8px 12px",
+                      borderRadius: "6px",
+                      backgroundColor: "#fff7ed",
+                      border: "1px solid #fdba74",
+                      color: "#9a3412",
+                      fontSize: "14px",
+                      fontWeight: 700
+                    }}
+                  >
+                    Hidden Hardware Review Work Exists: {effectiveHardwareNeedsReviewCount} hardware review item{effectiveHardwareNeedsReviewCount === 1 ? "" : "s"} remain across {effectiveHiddenHardwareRowCount} hidden hardware row{effectiveHiddenHardwareRowCount === 1 ? "" : "s"} ({effectiveOverallNeedsReviewCount} total pre-visibility review item{effectiveOverallNeedsReviewCount === 1 ? "" : "s"}).
+                  </div>
+                )}
+              </>
             )}
           </div>
 
@@ -1024,22 +1379,42 @@ export function BenchV2DrawersView({
           const evaluatedRows = Array.isArray(drawer.evaluatedRows)
             ? drawer.evaluatedRows
             : [];
-          const drawerApprovedCount = evaluatedRows.filter(
-            (r) => r.isApproved && r.fidelityCheck.faithful
-          ).length;
-          const drawerStagedCount = evaluatedRows.filter(
-            (r) => r.hasProposalKey
-          ).length;
-          const drawerHeldAltCount = evaluatedRows.filter(
-            (r) => Boolean(r.heldAiAlternative)
-          ).length;
-          const drawerMissingApplicableCount = evaluatedRows.filter(
-            (r) =>
-              !r.hasProposalKey &&
-              !r.isKeepOriginal &&
-              !r.isApproved &&
-              r.missingApplicableFactMeta?.isMissingApplicable === true
-          ).length;
+          const visibleRows = Array.isArray(drawer.visibleRows)
+            ? drawer.visibleRows
+            : [];
+
+          const drawerSummary = summarizeEvaluatedRowsForScope(
+            evaluatedRows,
+            effectivePolicyContext,
+            allowClonePolicyHeldFields
+          );
+
+          const drawerApprovedCount = drawerSummary.approvedCount;
+          const drawerStagedCount = drawerSummary.stagedCount;
+          const drawerHeldAltCount = drawerSummary.heldAltCount;
+          const drawerMissingApplicableCount =
+            drawerSummary.activeMissingApplicableCount;
+          const drawerUnresolvedApplicabilityCount =
+            drawerSummary.activeUnresolvedApplicabilityCount;
+          const drawerNeedsReviewCount = drawerSummary.needsReviewCount;
+
+          // Pre-visibility hardware metrics on the drawer: prefer supplied numeric
+          // drawer values when valid, else evaluated pre-visibility drawer rows.
+          const preVisHardwareRowCount =
+            typeof drawer.hardwareRowCount === "number" &&
+            Number.isFinite(drawer.hardwareRowCount)
+              ? drawer.hardwareRowCount
+              : drawerSummary.hardwareRowCount;
+          const preVisHiddenHardwareRowCount =
+            typeof drawer.hiddenHardwareRowCount === "number" &&
+            Number.isFinite(drawer.hiddenHardwareRowCount)
+              ? drawer.hiddenHardwareRowCount
+              : drawerSummary.hiddenHardwareRowCount;
+          const preVisHardwareNeedsReviewCount =
+            typeof drawer.hardwareNeedsReviewCount === "number" &&
+            Number.isFinite(drawer.hardwareNeedsReviewCount)
+              ? drawer.hardwareNeedsReviewCount
+              : drawerSummary.hardwareNeedsReviewCount;
 
           const isProtectedDrawer =
             isProtectedOnlyDrawerId(drawer.drawerId) ||
@@ -1078,6 +1453,10 @@ export function BenchV2DrawersView({
               : null;
           const copyFeedback = copyFeedbackByDrawerId[drawer.drawerId] || null;
 
+          const hasPresentationSuppressionInDrawer =
+            preVisHiddenHardwareRowCount > 0 ||
+            (activeFilter && activeFilter !== "All" && visibleRows.length !== evaluatedRows.length);
+
           return (
             <section
               key={drawer.drawerId}
@@ -1112,14 +1491,27 @@ export function BenchV2DrawersView({
                   </h2>
                   <div style={{ fontSize: "14px", color: "#334155", marginTop: "2px" }}>
                     {drawerSubtitleLabel} &bull;{" "}
-                    {activeFilter === "All"
-                      ? `${evaluatedRows.length} fields`
-                      : `${drawer.visibleRows.length} of ${evaluatedRows.length} fields match "${activeFilter}"`}
-                    {drawerStagedCount > 0 && ` • ${drawerStagedCount} staged`}
-                    {drawerApprovedCount > 0 && ` • ${drawerApprovedCount} approved (unsaved)`}
+                    {!hasPresentationSuppressionInDrawer
+                      ? `${drawerSummary.totalUniqueCount} fields`
+                      : `${visibleRows.length} displayed of ${drawerSummary.totalUniqueCount} evaluated fields`}
+                    {drawerNeedsReviewCount > 0 &&
+                      ` • ${drawerNeedsReviewCount} needs review`}
                     {drawerMissingApplicableCount > 0 &&
                       ` • ${drawerMissingApplicableCount} missing applicable`}
+                    {drawerUnresolvedApplicabilityCount > 0 &&
+                      ` • ${drawerUnresolvedApplicabilityCount} applicability unresolved`}
+                    {drawerStagedCount > 0 && ` • ${drawerStagedCount} staged`}
+                    {drawerApprovedCount > 0 && ` • ${drawerApprovedCount} approved (unsaved)`}
                     {drawerHeldAltCount > 0 && ` • ${drawerHeldAltCount} AI alternative`}
+                    {preVisHiddenHardwareRowCount > 0 &&
+                      ` • ${preVisHiddenHardwareRowCount} hardware hidden in view`}
+                    {preVisHiddenHardwareRowCount > 0 &&
+                      preVisHardwareNeedsReviewCount > 0 &&
+                      ` (hidden hardware: ${preVisHardwareNeedsReviewCount} needs review)`}
+                    {preVisHardwareRowCount > 0 &&
+                      preVisHiddenHardwareRowCount === 0 &&
+                      preVisHardwareNeedsReviewCount > 0 &&
+                      ` (hardware: ${preVisHardwareNeedsReviewCount} needs review)`}
                   </div>
 
                   {copyFeedback && (
@@ -1362,7 +1754,7 @@ export function BenchV2DrawersView({
                     )}
 
                   {/* EMPTY DRAWER FILTER STATE */}
-                  {drawer.visibleRows.length === 0 ? (
+                  {visibleRows.length === 0 ? (
                     <div
                       style={{
                         padding: "14px 16px",
@@ -1379,7 +1771,11 @@ export function BenchV2DrawersView({
                       }}
                     >
                       <span>
-                        0 fields in {plainDrawerTitle} match the "{activeFilter}" filter.
+                        0 displayed fields in {plainDrawerTitle} match the &quot;{activeFilter}&quot; filter
+                        {preVisHiddenHardwareRowCount > 0
+                          ? ` (${preVisHiddenHardwareRowCount} hardware row${preVisHiddenHardwareRowCount === 1 ? "" : "s"} hidden in presentation; ${preVisHardwareNeedsReviewCount} hidden hardware need${preVisHardwareNeedsReviewCount === 1 ? "s" : ""} review)`
+                          : ""}
+                        .
                       </span>
                       <button
                         type="button"
@@ -1401,9 +1797,9 @@ export function BenchV2DrawersView({
                   ) : (
                     /* FIELD CARDS */
                     <div style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
-                      {drawer.visibleRows.map((row) => (
+                      {visibleRows.map((row) => (
                         <BenchV2FieldCard
-                          key={row.contract.destinationKey}
+                          key={getRowCanonicalKeyForDedupe(row) || row.contract.destinationKey}
                           row={row}
                           isAnyOperationBusy={isAnyOperationBusy}
                           isRefChoicesBusy={isRefChoicesBusy}
@@ -1423,6 +1819,8 @@ export function BenchV2DrawersView({
                           allowClonePolicyHeldFields={
                             effectivePolicyContext ? true : undefined
                           }
+                          missingApplicableFactMeta={row.missingApplicableFactMeta}
+                          unresolvedApplicabilityMeta={row.unresolvedApplicabilityMeta}
                         />
                       ))}
                     </div>

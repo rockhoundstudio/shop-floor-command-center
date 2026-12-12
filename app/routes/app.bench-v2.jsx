@@ -75,7 +75,8 @@ import {
   PLAIN_DRAWER_TITLES,
   matchesBenchV2Filter,
   evaluateActionableScanProposalMeta,
-  evaluateAndFilterBenchV2Drawers
+  evaluateBenchV2Drawers,
+  projectBenchV2DrawerVisibility
 } from "../utils/bench-v2.field-filters.jsx";
 import {
   BenchV2WorkspaceView
@@ -88,6 +89,10 @@ export {
 };
 
 export const CANYON_RED_PRODUCT_GID = "gid://shopify/Product/9226849616123";
+
+// Shared read-only empty fallback for per-product field maps so empty product
+// states keep a stable object identity for semantic evaluation memoization.
+const EMPTY_PRODUCT_FIELD_MAP = Object.freeze({});
 
 export const loader = async (args) => loadBenchV2RouteData(args);
 
@@ -308,7 +313,7 @@ export default function BenchV2Route() {
   // 8. Client Prevalidation Notice Banner State
   const [clientPrevalidationBanner, setClientPrevalidationBanner] = useState(null);
 
-  // 10. Presentation-Only State: All drawers initially collapsed + View-Only Drawer Filter
+  // 10. Presentation-Only State: All drawers initially collapsed + View-Only Drawer Filter + Hardware Visibility
   const [openDrawersById, setOpenDrawersById] = useState(() =>
     BENCH_V2_DRAWER_GROUPS.reduce((acc, drawer) => {
       acc[drawer.drawerId] = false;
@@ -316,6 +321,11 @@ export default function BenchV2Route() {
     }, {})
   );
   const [activeFilter, setActiveFilter] = useState("All");
+  const [showHardwareFields, setShowHardwareFields] = useState(true);
+
+  const handleToggleShowHardwareFields = useCallback((nextShown) => {
+    setShowHardwareFields(Boolean(nextShown));
+  }, []);
 
   // 11. Focus Retention State for Filtered Views
   const [retainedFieldEditorsByProduct, setRetainedFieldEditorsByProduct] = useState({});
@@ -1315,9 +1325,9 @@ export default function BenchV2Route() {
     deferredResolverContext
   });
 
-  const currentProposedMap = proposedByProduct[activeProductId] || {};
-  const currentApprovalsMap = approvalsByProduct[activeProductId] || {};
-  const currentKeepOriginalMap = keepOriginalByProduct[activeProductId] || {};
+  const currentProposedMap = proposedByProduct[activeProductId] || EMPTY_PRODUCT_FIELD_MAP;
+  const currentApprovalsMap = approvalsByProduct[activeProductId] || EMPTY_PRODUCT_FIELD_MAP;
+  const currentKeepOriginalMap = keepOriginalByProduct[activeProductId] || EMPTY_PRODUCT_FIELD_MAP;
 
   const syncAiHardwareLengthApprovalForNextHardwareState = useCallback(
     (productId, nextProposedForProduct, nextKeepOriginalForProduct) => {
@@ -2158,6 +2168,58 @@ export default function BenchV2Route() {
     }
   };
 
+  const stableAiAlternativesMapForEval =
+    currentAiAlternativesMap &&
+    typeof currentAiAlternativesMap === "object" &&
+    !Array.isArray(currentAiAlternativesMap) &&
+    (Object.getPrototypeOf(currentAiAlternativesMap) === Object.prototype ||
+      Object.getPrototypeOf(currentAiAlternativesMap) === null) &&
+    Object.keys(currentAiAlternativesMap).length === 0
+      ? EMPTY_PRODUCT_FIELD_MAP
+      : currentAiAlternativesMap;
+  const stableScanProposalsMetaMapForEval =
+    currentScanProposalsMetaMap &&
+    typeof currentScanProposalsMetaMap === "object" &&
+    !Array.isArray(currentScanProposalsMetaMap) &&
+    (Object.getPrototypeOf(currentScanProposalsMetaMap) === Object.prototype ||
+      Object.getPrototypeOf(currentScanProposalsMetaMap) === null) &&
+    Object.keys(currentScanProposalsMetaMap).length === 0
+      ? EMPTY_PRODUCT_FIELD_MAP
+      : currentScanProposalsMetaMap;
+
+  // Semantic Bench V2 evaluation memoized on meaningful data/policy inputs only
+  // (independent of activeFilter, showHardwareFields, retained editors, and drawer-open state).
+  const benchEvaluation = React.useMemo(
+    () =>
+      evaluateBenchV2Drawers({
+        activeProductId,
+        currentBaseline,
+        currentProposedMap,
+        currentAiAlternativesMap: stableAiAlternativesMapForEval,
+        currentApprovalsMap,
+        currentKeepOriginalMap,
+        currentScanProposalsMetaMap: stableScanProposalsMetaMapForEval,
+        lastSaveReport,
+        isRefChoicesBusy,
+        isCurrentRefChoicesBoundAndFresh,
+        policyContext: effectiveClonePolicyContext
+      }),
+    [
+      activeProductId,
+      currentBaseline,
+      currentProposedMap,
+      stableAiAlternativesMapForEval,
+      currentApprovalsMap,
+      currentKeepOriginalMap,
+      stableScanProposalsMetaMapForEval,
+      lastSaveReport,
+      isRefChoicesBusy,
+      isCurrentRefChoicesBoundAndFresh,
+      effectiveClonePolicyContext
+    ]
+  );
+
+  // Presentation-only projection over the shared `benchEvaluation` for render.
   const {
     activeSaveReportForCurrentProduct,
     evaluatedDrawerGroups,
@@ -2167,22 +2229,85 @@ export default function BenchV2Route() {
     stagedProposalRows,
     validApprovedRows,
     keepOriginalRows,
-    heldAiAlternativesCount
-  } = evaluateAndFilterBenchV2Drawers({
-    activeProductId,
-    currentBaseline,
-    currentProposedMap,
-    currentAiAlternativesMap,
-    currentApprovalsMap,
-    currentKeepOriginalMap,
-    currentScanProposalsMetaMap,
-    retainedFieldEditorsByProduct,
-    lastSaveReport,
-    activeFilter,
-    isRefChoicesBusy,
-    isCurrentRefChoicesBoundAndFresh,
-    policyContext: effectiveClonePolicyContext
-  });
+    heldAiAlternativesCount,
+    overallNeedsReviewCount,
+    hardwareNeedsReviewCount,
+    missingApplicableCount,
+    unresolvedApplicabilityCount,
+    activeMissingApplicableCount,
+    activeUnresolvedApplicabilityCount,
+    hiddenHardwareRowCount
+  } = React.useMemo(
+    () =>
+      projectBenchV2DrawerVisibility({
+        evaluation: benchEvaluation,
+        activeFilter,
+        showHardwareFields,
+        retainedFieldEditorsByProduct
+      }),
+    [
+      benchEvaluation,
+      activeFilter,
+      showHardwareFields,
+      retainedFieldEditorsByProduct
+    ]
+  );
+
+  // Event-driven auxiliary callback for Filter Fields select:
+  // `setActiveFilter` retains sole filter state ownership; this callback ONLY projects
+  // the existing `benchEvaluation` for `nextFilter` and opens matching nonempty drawers
+  // when the user actually changes to a non-"All" filter, preserving manual drawer state.
+  const handleSelectFilterAndOpenNextDrawer = useCallback(
+    (nextFilter) => {
+      if (
+        typeof nextFilter !== "string" ||
+        nextFilter === "" ||
+        nextFilter === "All" ||
+        nextFilter === activeFilter
+      ) {
+        return;
+      }
+
+      const nextProjection = projectBenchV2DrawerVisibility({
+        evaluation: benchEvaluation,
+        activeFilter: nextFilter,
+        showHardwareFields,
+        retainedFieldEditorsByProduct
+      });
+
+      const matchingDrawerGroups = Array.isArray(nextProjection?.visibleDrawerGroups)
+        ? nextProjection.visibleDrawerGroups
+        : [];
+      if (matchingDrawerGroups.length === 0) {
+        return;
+      }
+
+      setOpenDrawersById((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (let i = 0; i < matchingDrawerGroups.length; i += 1) {
+          const grp = matchingDrawerGroups[i];
+          if (
+            grp &&
+            typeof grp.drawerId === "string" &&
+            Array.isArray(grp.visibleRows) &&
+            grp.visibleRows.length > 0 &&
+            !next[grp.drawerId]
+          ) {
+            next[grp.drawerId] = true;
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    },
+    [
+      activeFilter,
+      benchEvaluation,
+      showHardwareFields,
+      retainedFieldEditorsByProduct
+    ]
+  );
 
   const hasBaselineErrors = Boolean(
     loaderData?.selectionError ||
@@ -2232,7 +2357,15 @@ export default function BenchV2Route() {
     clientPrevalidationBanner,
     plainDrawerTitles: PLAIN_DRAWER_TITLES,
     policyContext: effectiveClonePolicyContext,
-    allowClonePolicyHeldFields: effectiveAllowClonePolicyHeldFields
+    allowClonePolicyHeldFields: effectiveAllowClonePolicyHeldFields,
+    showHardwareFields,
+    overallNeedsReviewCount,
+    hardwareNeedsReviewCount,
+    missingApplicableCount,
+    unresolvedApplicabilityCount,
+    activeMissingApplicableCount,
+    activeUnresolvedApplicabilityCount,
+    hiddenHardwareRowCount
   });
 
   // ==========================================================================
@@ -2434,6 +2567,14 @@ export default function BenchV2Route() {
       handleDismissAiAlternative={handleDismissAiAlternative}
       handleToggleApproval={handleToggleApproval}
       handleToggleKeepOriginal={handleToggleKeepOriginal}
+      showHardwareFields={showHardwareFields}
+      onToggleShowHardwareFields={handleToggleShowHardwareFields}
+      overallNeedsReviewCount={overallNeedsReviewCount}
+      hardwareNeedsReviewCount={hardwareNeedsReviewCount}
+      missingApplicableCount={activeMissingApplicableCount}
+      unresolvedApplicabilityCount={activeUnresolvedApplicabilityCount}
+      hiddenHardwareRowCount={hiddenHardwareRowCount}
+      onSelectFilterAndOpenNextDrawer={handleSelectFilterAndOpenNextDrawer}
     />
   );
 }

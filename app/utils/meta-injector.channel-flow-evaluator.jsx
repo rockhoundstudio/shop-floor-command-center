@@ -350,6 +350,19 @@ export function simulateChannelMappingSourceOutput({
   });
 }
 
+const POSITIVE_WIRE_WRAP_PHRASE_REGEX =
+  /\bwire[-\s]?wrap(?:ped|ping)?\b/i;
+const NEGATED_WIRE_PHRASE_REGEX =
+  /\b(?:no|not|without|non|unwrapped)\s+wire\b|\bnot\s+wire[-\s]?wrap(?:ped)?\b/i;
+const POSITIVE_MOUNTED_SETTING_READY_REGEX =
+  /^(?:yes|true|1)\b|\b(?:mounted|ready\s+to\s+wear|set\s+in|fitted\s+with)\b/i;
+const UNMOUNTED_READY_TO_SET_ONLY_REGEX =
+  /\b(?:unmounted|loose|for\s+setting|ready\s+(?:for|to)\s+(?:be\s+)?set|cabochon\s+blank|blank\s+for)\b/i;
+const POSITIVE_OPENING_OR_PASSAGE_PHRASE_REGEX =
+  /\b(?:drilled(?:\s+hole|\s+through|\s+stone|\s+pendant)?|through[-\s]?hole|cord\s+passage|chain\s+passage|bail\s+opening|top\s+loop|chain\s+loop|pinch\s+bail|stand\s+grip|clasp\s+opening)\b/i;
+const NEGATED_DRILLED_OR_OPENING_PHRASE_REGEX =
+  /\b(?:undrilled|not\s+drilled|no\s+drill(?:ed)?\s+hole|no\s+hole|unmounted\s+and\s+undrilled)\b/i;
+
 function inspectPhysicalWearableEvidence(normSnap) {
   const cm = normSnap.currentMetafields || {};
   const mfComplete = normSnap.metafieldsReadComplete;
@@ -367,6 +380,8 @@ function inspectPhysicalWearableEvidence(normSnap) {
   const chainLinkType = readClean("custom.chain_link_type");
   const secondaryMedium = readClean("custom.secondary_medium");
   const jewelryType = readClean("custom.jewelry_type");
+  const productFormat = readClean("custom.product_format");
+  const fittingOpeningMm = readClean("custom.fitting_opening_mm");
 
   const isPositiveToken = (v) =>
     Boolean(v) && !/^(no|false|0|none|n\/a|unknown|not\s+applicable)$/i.test(v);
@@ -385,8 +400,31 @@ function inspectPhysicalWearableEvidence(normSnap) {
   const hasExplicitNoBail =
     /^(no|false|0|none)$/i.test(bailIncluded) && !isPositiveToken(findingType);
 
-  const hasConfirmedWireWrap = isPositiveToken(wireMaterial);
-  const hasExplicitNoWire = isExplicitNegativeOrNone(wireMaterial);
+  const hasPositiveWireMaterialValue = isPositiveToken(wireMaterial);
+  const hasExplicitNegativeWireMaterialValue = isExplicitNegativeOrNone(wireMaterial);
+
+  const wireComponentFields = [productFormat, findingType, bailIncluded, settingReady];
+  const hasPositiveWirePhraseInComponentFields = wireComponentFields.some(
+    (v) => Boolean(v) && POSITIVE_WIRE_WRAP_PHRASE_REGEX.test(v) && !NEGATED_WIRE_PHRASE_REGEX.test(v)
+  );
+  const hasExplicitNegatedWirePhraseInComponentFields = wireComponentFields.some(
+    (v) => Boolean(v) && NEGATED_WIRE_PHRASE_REGEX.test(v)
+  );
+
+  const hasRawPositiveWireSignal =
+    hasPositiveWireMaterialValue || hasPositiveWirePhraseInComponentFields;
+  const hasRawNegativeWireSignal =
+    hasExplicitNegativeWireMaterialValue || hasExplicitNegatedWirePhraseInComponentFields;
+  const hasContradictoryWireEvidence =
+    hasRawPositiveWireSignal && hasRawNegativeWireSignal;
+
+  const hasConfirmedWireWrap =
+    hasPositiveWireMaterialValue ||
+    (hasPositiveWirePhraseInComponentFields && !hasContradictoryWireEvidence);
+  // Pinch bail, glue-on mount, or loose-stone metadata alone NEVER proves no supplemental wire;
+  // require an actual explicit negative wire fact without conflicting positive wire-wrap evidence.
+  const hasExplicitNoWire =
+    hasRawNegativeWireSignal && !hasContradictoryWireEvidence;
 
   const hasConfirmedMountedHardware =
     hasConfirmedBailOrFinding ||
@@ -400,6 +438,62 @@ function inspectPhysicalWearableEvidence(normSnap) {
     (hasExplicitNoChain || (!chainMaterial && mfComplete)) &&
     !hasConfirmedMountedHardware;
 
+  // Positive physical setting/finding/accessory exterior evidence requiring custom.accessory_dimensions_mm:
+  // Confirmed physical bail/finding, wire-wrap frame, hardware/setting secondary_medium, or explicit
+  // mounted/wear-ready setting_ready (excluding unmounted "ready for setting" cabochon notes).
+  // Note: A flexible 18-inch chain/cord alone uses custom.chain_cord_length_in, whereas physical
+  // mounted setting/finding/hardware components or standalone accessory products establish exterior
+  // accessory/setting dimensions; loose-stone or negative jewelry metadata NEVER proves no stand/pouch/base.
+  const hasPositiveMountedSettingReadyFact =
+    isPositiveToken(settingReady) &&
+    POSITIVE_MOUNTED_SETTING_READY_REGEX.test(settingReady) &&
+    !UNMOUNTED_READY_TO_SET_ONLY_REGEX.test(settingReady);
+
+  const hasPositiveAccessoryOrSettingExteriorEvidence = Boolean(
+    hasConfirmedBailOrFinding ||
+      hasConfirmedWireWrap ||
+      isPositiveToken(secondaryMedium) ||
+      hasPositiveMountedSettingReadyFact
+  );
+
+  // Positive opening / passage / fitting / grip evidence for custom.fitting_opening_mm:
+  // Confirmed bail/finding, confirmed wire wrap/loop, or explicit non-negated drilled hole /
+  // cord passage / loop / stand-grip evidence in existing component fields.
+  // Explicit NoBail alone NEVER excludes a drilled hole, cord passage, or stand grip.
+  const openingContextFields = [bailIncluded, findingType, settingReady, productFormat];
+  const hasExplicitPositivePassageOrGripFact = openingContextFields.some(
+    (v) =>
+      Boolean(v) &&
+      POSITIVE_OPENING_OR_PASSAGE_PHRASE_REGEX.test(v) &&
+      !NEGATED_DRILLED_OR_OPENING_PHRASE_REGEX.test(v)
+  );
+  const hasExplicitUndrilledFact = [settingReady, productFormat].some(
+    (v) => Boolean(v) && NEGATED_DRILLED_OR_OPENING_PHRASE_REGEX.test(v)
+  );
+  const hasContradictoryOpeningEvidence = Boolean(
+    hasExplicitUndrilledFact &&
+      (hasConfirmedBailOrFinding ||
+        hasConfirmedWireWrap ||
+        hasExplicitPositivePassageOrGripFact ||
+        isPositiveToken(fittingOpeningMm))
+  );
+
+  const hasPositiveOpeningOrFittingEvidence = Boolean(
+    !hasContradictoryOpeningEvidence &&
+      (hasConfirmedBailOrFinding ||
+        hasConfirmedWireWrap ||
+        hasExplicitPositivePassageOrGripFact)
+  );
+  const hasExplicitNoOpeningOrFittingEvidence = Boolean(
+    !hasContradictoryOpeningEvidence &&
+      hasExplicitUndrilledFact &&
+      !hasConfirmedBailOrFinding &&
+      !hasConfirmedWireWrap &&
+      !hasConfirmedChainOrCord &&
+      !isPositiveToken(secondaryMedium) &&
+      (hasExplicitNoBail || (!bailIncluded && mfComplete))
+  );
+
   return Object.freeze({
     hasConfirmedChainOrCord,
     hasExplicitNoChain,
@@ -407,8 +501,13 @@ function inspectPhysicalWearableEvidence(normSnap) {
     hasExplicitNoBail,
     hasConfirmedWireWrap,
     hasExplicitNoWire,
+    hasContradictoryWireEvidence,
     hasConfirmedMountedHardware,
     hasExplicitLooseNonWearableEvidence,
+    hasPositiveAccessoryOrSettingExteriorEvidence,
+    hasPositiveOpeningOrFittingEvidence,
+    hasExplicitNoOpeningOrFittingEvidence,
+    hasContradictoryOpeningEvidence,
     jewelryTypeValue: jewelryType,
     settingReadyValue: settingReady
   });
@@ -897,6 +996,13 @@ export function evaluateProductChannelAndCategoryFlow({
       if (rule === "core_required") {
         sourceState = CHANNEL_FLOW_SOURCE_STATES.GENUINELY_MISSING_APPLICABLE;
         sourceStateNote = "Core product/offer field is blank.";
+      } else if (rule === "all_products") {
+        sourceState = CHANNEL_FLOW_SOURCE_STATES.GENUINELY_MISSING_APPLICABLE;
+        sourceStateNote = "All-product field is confirmed blank at source.";
+      } else if (rule === "all_products_manual_measurement") {
+        sourceState = CHANNEL_FLOW_SOURCE_STATES.GENUINELY_MISSING_APPLICABLE;
+        sourceStateNote =
+          "All-product manual assembled weight measurement is blank (requires operator scale measurement; shipping weight and loose stone weight are never substituted).";
       } else if (rule === "live_category_constraint") {
         if (defEval.isCategoryEligible === false) {
           sourceState = CHANNEL_FLOW_SOURCE_STATES.ABSENT_NOT_APPLICABLE_CONFIRMED;
@@ -942,18 +1048,12 @@ export function evaluateProductChannelAndCategoryFlow({
         }
       } else if (
         rule === "conditional_bail_or_pendant" ||
-        rule === "conditional_bail_or_finding" ||
-        rule === "conditional_bail_opening_manual_measurement"
+        rule === "conditional_bail_or_finding"
       ) {
         if (wearableContext.hasConfirmedBailOrFinding) {
-          sourceState =
-            rule === "conditional_bail_opening_manual_measurement"
-              ? CHANNEL_FLOW_SOURCE_STATES.DOCUMENTED_HOLD_OR_PARKED
-              : CHANNEL_FLOW_SOURCE_STATES.GENUINELY_MISSING_APPLICABLE;
+          sourceState = CHANNEL_FLOW_SOURCE_STATES.GENUINELY_MISSING_APPLICABLE;
           sourceStateNote =
-            rule === "conditional_bail_opening_manual_measurement"
-              ? "Bail/finding hardware present; manual caliper measurement held blank until measured by operator."
-              : "Bail/finding hardware is evidenced on this product, but this companion hardware field is blank.";
+            "Bail/finding hardware is evidenced on this product, but this companion hardware field is blank.";
         } else if (wearableContext.hasExplicitNoBail || wearableContext.hasExplicitLooseNonWearableEvidence) {
           sourceState = CHANNEL_FLOW_SOURCE_STATES.ABSENT_NOT_APPLICABLE_CONFIRMED;
           sourceStateNote = "Explicitly no bail/finding on this product.";
@@ -961,13 +1061,53 @@ export function evaluateProductChannelAndCategoryFlow({
           sourceState = CHANNEL_FLOW_SOURCE_STATES.ABSENT_UNKNOWN_APPLICABILITY;
           sourceStateNote = "Blank; wearable bail/finding applicability is unconfirmed (not assumed intentional blank).";
         }
-      } else if (rule === "conditional_wire_wrap") {
-        if (wearableContext.hasExplicitNoWire || wearableContext.hasExplicitLooseNonWearableEvidence) {
+      } else if (rule === "conditional_bail_opening_manual_measurement") {
+        if (wearableContext.hasContradictoryOpeningEvidence) {
+          sourceState = CHANNEL_FLOW_SOURCE_STATES.ABSENT_UNKNOWN_APPLICABILITY;
+          sourceStateNote =
+            "Blank; conflicting component/drilling facts leave fitting/opening measurement applicability unresolved.";
+        } else if (wearableContext.hasPositiveOpeningOrFittingEvidence) {
+          sourceState = CHANNEL_FLOW_SOURCE_STATES.GENUINELY_MISSING_APPLICABLE;
+          sourceStateNote =
+            "Bail, loop, passage, fitting, or grip evidence is confirmed on this product while manual fitting_opening_mm measurement is blank.";
+        } else if (wearableContext.hasExplicitNoOpeningOrFittingEvidence) {
           sourceState = CHANNEL_FLOW_SOURCE_STATES.ABSENT_NOT_APPLICABLE_CONFIRMED;
-          sourceStateNote = "Not wire-wrapped.";
+          sourceStateNote =
+            "Confirmed undrilled/unmounted with no applicable bail, loop, passage, fitting, or grip.";
         } else {
           sourceState = CHANNEL_FLOW_SOURCE_STATES.ABSENT_UNKNOWN_APPLICABILITY;
-          sourceStateNote = "Blank; wire-wrap applicability not positively asserted.";
+          sourceStateNote =
+            "Blank; whether a bail loop, drilled hole, cord passage, or stand grip measurement applies is unconfirmed (absence of a bail alone does not exclude other openings/fittings).";
+        }
+      } else if (rule === "conditional_accessory_manual_measurement") {
+        if (
+          wearableContext.hasPositiveAccessoryOrSettingExteriorEvidence ||
+          cohort.cohortId === "purchased_hardware_accessory_exception"
+        ) {
+          sourceState = CHANNEL_FLOW_SOURCE_STATES.GENUINELY_MISSING_APPLICABLE;
+          sourceStateNote =
+            "Included setting/finding/accessory exterior is positively evidenced on this product while manual accessory_dimensions_mm measurement is blank.";
+        } else {
+          sourceState = CHANNEL_FLOW_SOURCE_STATES.ABSENT_UNKNOWN_APPLICABILITY;
+          sourceStateNote =
+            "Blank; included accessory or setting-exterior applicability is unconfirmed (loose-stone or negative-jewelry metadata does not exclude a stand, pouch, base, or companion accessory).";
+        }
+      } else if (rule === "conditional_wire_wrap") {
+        if (wearableContext.hasContradictoryWireEvidence) {
+          sourceState = CHANNEL_FLOW_SOURCE_STATES.ABSENT_UNKNOWN_APPLICABILITY;
+          sourceStateNote =
+            "Blank; contradictory component wire signals leave wire_material applicability unresolved.";
+        } else if (wearableContext.hasPositiveWireWrapEvidence || wearableContext.hasConfirmedWireWrap) {
+          sourceState = CHANNEL_FLOW_SOURCE_STATES.GENUINELY_MISSING_APPLICABLE;
+          sourceStateNote =
+            "Wire-wrapped construction is positively evidenced on this product while wire_material is blank.";
+        } else if (wearableContext.hasExplicitNoWire) {
+          sourceState = CHANNEL_FLOW_SOURCE_STATES.ABSENT_NOT_APPLICABLE_CONFIRMED;
+          sourceStateNote = "Explicit negative wire fact confirms wire_material is not applicable.";
+        } else {
+          sourceState = CHANNEL_FLOW_SOURCE_STATES.ABSENT_UNKNOWN_APPLICABILITY;
+          sourceStateNote =
+            "Blank; wire-wrap applicability is unconfirmed (a pinch bail, glue-on mount, or loose-stone classification alone does not exclude supplemental wire).";
         }
       } else if (rule === "conditional_chain_or_cord") {
         if (wearableContext.hasConfirmedChainOrCord) {
@@ -987,6 +1127,27 @@ export function evaluateProductChannelAndCategoryFlow({
         } else {
           sourceState = CHANNEL_FLOW_SOURCE_STATES.ABSENT_UNKNOWN_APPLICABILITY;
           sourceStateNote = "Manual measurement blank.";
+        }
+      } else if (rule === "variant_channel_demographic") {
+        const hasCompleteSingleVariantRead = Boolean(
+          factContract.owner === "PRODUCTVARIANT" &&
+            normSnap.variantsReadComplete === true &&
+            normSnap.singleVariantVerified === true &&
+            normSnap.currentVariantMetafields &&
+            normSnap.variantMetafieldsReadComplete === true
+        );
+        if (!hasCompleteSingleVariantRead) {
+          sourceState = CHANNEL_FLOW_SOURCE_STATES.UNREAD_OR_INCOMPLETE;
+          sourceStateNote =
+            "Complete single-variant identity and variant metafield baseline read are required before classifying variant channel demographic presence.";
+        } else if (defEval.defsReadComplete === true && defEval.isCategoryEligible === false) {
+          sourceState = CHANNEL_FLOW_SOURCE_STATES.ABSENT_NOT_APPLICABLE_CONFIRMED;
+          sourceStateNote =
+            defEval.reason || "Live PRODUCTVARIANT definition constraint marks this variant demographic field ineligible.";
+        } else {
+          sourceState = CHANNEL_FLOW_SOURCE_STATES.GENUINELY_MISSING_APPLICABLE;
+          sourceStateNote =
+            "Single-variant channel demographic field is confirmed blank on verified primary variant.";
         }
       } else {
         sourceState = CHANNEL_FLOW_SOURCE_STATES.ABSENT_UNKNOWN_APPLICABILITY;
@@ -1084,10 +1245,25 @@ export function evaluateProductChannelAndCategoryFlow({
 
       if (matchedCustomRuleEntry) {
         const [mappedField, mappedExpr] = matchedCustomRuleEntry;
-        const sim = simulateChannelMappingSourceOutput({
-          expression: mappedExpr,
-          normalizedSnapshot: normSnap
-        });
+        // Reuse this invocation's exact rule simulation, including valid UNKNOWN results.
+        const ruleSimulations = simulatedMappingOutputsByConsumer[cid]?.ruleSimulations;
+        const precomputedSim =
+          ruleSimulations && Object.prototype.hasOwnProperty.call(ruleSimulations, mappedField)
+            ? ruleSimulations[mappedField]
+            : null;
+        const canReusePrecomputedSim = Boolean(
+          precomputedSim &&
+            typeof precomputedSim === "object" &&
+            typeof precomputedSim.status === "string" &&
+            (precomputedSim.epistemicStage === CHANNEL_FLOW_EPISTEMIC_STAGES.SIMULATED_SOURCE_OUTPUT ||
+              precomputedSim.epistemicStage === CHANNEL_FLOW_EPISTEMIC_STAGES.UNKNOWN)
+        );
+        const sim = canReusePrecomputedSim
+          ? precomputedSim
+          : simulateChannelMappingSourceOutput({
+              expression: mappedExpr,
+              normalizedSnapshot: normSnap
+            });
         byConsumer[cid] = Object.freeze({
           epistemicStage:
             sim.epistemicStage === CHANNEL_FLOW_EPISTEMIC_STAGES.SIMULATED_SOURCE_OUTPUT && isNonEmpty

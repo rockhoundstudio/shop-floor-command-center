@@ -32,6 +32,7 @@ import {
   buildGeoLookupCandidates,
   resolveVerifiedStoneIdentityContext,
   resolveTab3FieldProvenance,
+  sanitizeCandidateString,
   parseVerifiedColorPatternChoiceLabels,
   validateStandardizedCandidates,
   sanitizeObject,
@@ -82,6 +83,168 @@ export function isShopifyTaxonomyPathOrGidString(rawVal) {
     /\b(?:TaxonomyCategory|ProductTaxonomyNode)\b/i.test(trimmed) ||
     /^ae-\d+(?:-\d+)*$/i.test(trimmed)
   );
+}
+
+const CABOCHON_TOKEN_REGEX = /^cabochons?$/i;
+const EXPLICIT_CABOCHON_WORD_REGEX = /\bcabochons?\b/i;
+
+function tokenizeNormalizedLapidaryShape(rawVal) {
+  if (typeof rawVal !== "string") return [];
+  const cleaned = sanitizeCandidateString(rawVal);
+  if (!cleaned) return [];
+  return cleaned
+    .toLowerCase()
+    .split(/[\s,;/|()–—-]+/)
+    .map((tok) => tok.trim())
+    .filter(Boolean);
+}
+
+function hasExplicitKnownCabochonContext({
+  provenance,
+  currentData,
+  idOrigin,
+  rawVisionSnapshot
+}) {
+  const hasValidProv = Boolean(provenance && provenance.hasValidProvenance);
+  const lockedSet =
+    hasValidProv && provenance.operatorLockedSet instanceof Set
+      ? provenance.operatorLockedSet
+      : new Set();
+  const passiveSet =
+    hasValidProv && provenance.passiveStoredSet instanceof Set
+      ? provenance.passiveStoredSet
+      : new Set();
+
+  // 1. Explicit operator-locked shape or format fact confirming cabochon
+  for (const lockedKey of ["cut_and_shape", "stone_shape", "product_format"]) {
+    if (
+      hasValidProv &&
+      lockedSet.has(lockedKey) &&
+      typeof currentData?.[lockedKey] === "string" &&
+      EXPLICIT_CABOCHON_WORD_REGEX.test(currentData[lockedKey])
+    ) {
+      return true;
+    }
+  }
+
+  // 2. Segmented product title stone/shape segment explicitly confirming cabochon
+  if (idOrigin && idOrigin.hasSegmentedTitle && typeof idOrigin.rawTitleInput === "string") {
+    const firstTitleSegment = idOrigin.rawTitleInput.split(/\s+[—–-]\s+/)[0] || "";
+    if (EXPLICIT_CABOCHON_WORD_REGEX.test(firstTitleSegment)) {
+      return true;
+    }
+  }
+
+  // 3. Valid passive-stored stone_shape or product_format explicitly confirming cabochon
+  //    (provided Vision did not itself propose a non-cabochon replacement for that field;
+  //    Vision candidates themselves never count as independent cabochon confirmation).
+  for (const passiveKey of ["stone_shape", "product_format"]) {
+    if (
+      hasValidProv &&
+      passiveSet.has(passiveKey) &&
+      !lockedSet.has(passiveKey) &&
+      typeof currentData?.[passiveKey] === "string" &&
+      EXPLICIT_CABOCHON_WORD_REGEX.test(currentData[passiveKey])
+    ) {
+      const rawVisForKey =
+        typeof rawVisionSnapshot?.[passiveKey] === "string"
+          ? sanitizeCandidateString(rawVisionSnapshot[passiveKey])
+          : "";
+      const visionContradictsSavedCabochon =
+        rawVisForKey !== "" &&
+        !INVALID_CANDIDATE_FILLERS.has(rawVisForKey.toLowerCase()) &&
+        !EXPLICIT_CABOCHON_WORD_REGEX.test(rawVisForKey);
+      if (!visionContradictsSavedCabochon) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+function evaluateBenchV2PassiveCutAndShapeGuard({
+  provenance,
+  currentData,
+  idOrigin,
+  rawVisionSnapshot
+}) {
+  const hasValidProv = Boolean(provenance && provenance.hasValidProvenance);
+  if (!hasValidProv) {
+    return { suppressCandidate: false, diagnostic: null };
+  }
+
+  const lockedSet =
+    provenance.operatorLockedSet instanceof Set ? provenance.operatorLockedSet : new Set();
+  const passiveSet =
+    provenance.passiveStoredSet instanceof Set ? provenance.passiveStoredSet : new Set();
+
+  // Operator-locked cut_and_shape is already strictly enforced by buildBenchV2ProducerProposals.
+  if (lockedSet.has("cut_and_shape") || !passiveSet.has("cut_and_shape")) {
+    return { suppressCandidate: false, diagnostic: null };
+  }
+
+  const rawSavedVal =
+    typeof currentData?.cut_and_shape === "string"
+      ? sanitizeCandidateString(currentData.cut_and_shape)
+      : "";
+  const rawCandidateVal =
+    typeof rawVisionSnapshot?.cut_and_shape === "string"
+      ? sanitizeCandidateString(rawVisionSnapshot.cut_and_shape)
+      : "";
+
+  if (
+    !rawSavedVal ||
+    !rawCandidateVal ||
+    INVALID_CANDIDATE_FILLERS.has(rawSavedVal.toLowerCase()) ||
+    INVALID_CANDIDATE_FILLERS.has(rawCandidateVal.toLowerCase())
+  ) {
+    return { suppressCandidate: false, diagnostic: null };
+  }
+
+  const savedTokens = tokenizeNormalizedLapidaryShape(rawSavedVal);
+  const candidateTokens = tokenizeNormalizedLapidaryShape(rawCandidateVal);
+  if (savedTokens.length === 0 || candidateTokens.length === 0) {
+    return { suppressCandidate: false, diagnostic: null };
+  }
+
+  // If saved cut_and_shape already includes cabochon, or cabochon is explicitly established
+  // by verified product facts, cabochon is a known fact rather than an unsupported elaboration.
+  const savedHasCabochon = savedTokens.some((tok) => CABOCHON_TOKEN_REGEX.test(tok));
+  if (
+    savedHasCabochon ||
+    hasExplicitKnownCabochonContext({
+      provenance,
+      currentData,
+      idOrigin,
+      rawVisionSnapshot
+    })
+  ) {
+    return { suppressCandidate: false, diagnostic: null };
+  }
+
+  const candidateHasCabochon = candidateTokens.some((tok) => CABOCHON_TOKEN_REGEX.test(tok));
+  if (!candidateHasCabochon) {
+    return { suppressCandidate: false, diagnostic: null };
+  }
+
+  const candidateTokensWithoutCabochon = candidateTokens.filter(
+    (tok) => !CABOCHON_TOKEN_REGEX.test(tok)
+  );
+  if (candidateTokensWithoutCabochon.length !== savedTokens.length) {
+    return { suppressCandidate: false, diagnostic: null };
+  }
+
+  for (let i = 0; i < savedTokens.length; i += 1) {
+    if (candidateTokensWithoutCabochon[i] !== savedTokens[i]) {
+      return { suppressCandidate: false, diagnostic: null };
+    }
+  }
+
+  return {
+    suppressCandidate: true,
+    diagnostic: `Held Vision cut_and_shape candidate "${rawCandidateVal}": suppresses unsupported "cabochon" qualifier elaboration of passive stored custom.cut_and_shape ("${rawSavedVal}") without explicit cabochon confirmation (no Shopify value was modified).`
+  };
 }
 
 export async function fetchWithRetry(url, options, retries = 3, delay = 1500) {
@@ -842,11 +1005,23 @@ export async function executeTab3FullRescanIntent({ intent, body, admin }) {
     let producerDiagnostics = undefined;
 
     if (isBenchV2OptIn) {
+      const cutAndShapeGuard = evaluateBenchV2PassiveCutAndShapeGuard({
+        provenance,
+        currentData,
+        idOrigin,
+        rawVisionSnapshot
+      });
+      let producerVisionSnapshot = rawVisionSnapshot;
+      if (cutAndShapeGuard.suppressCandidate) {
+        producerVisionSnapshot = { ...rawVisionSnapshot };
+        delete producerVisionSnapshot.cut_and_shape;
+      }
+
       const builtBenchV2 = buildBenchV2ProducerProposals({
         body,
         idOrigin,
         currentData,
-        rawVisionSnapshot,
+        rawVisionSnapshot: producerVisionSnapshot,
         geoFields,
         pagesList,
         collectionsList
@@ -857,6 +1032,14 @@ export async function executeTab3FullRescanIntent({ intent, body, admin }) {
       producerDiagnostics = producerDiagnostics && typeof producerDiagnostics === "object"
         ? producerDiagnostics
         : {};
+
+      if (
+        cutAndShapeGuard.suppressCandidate &&
+        cutAndShapeGuard.diagnostic &&
+        !producerDiagnostics["custom.cut_and_shape"]
+      ) {
+        producerDiagnostics["custom.cut_and_shape"] = cutAndShapeGuard.diagnostic;
+      }
 
       if (
         heldUnverifiedVisionSterlingSilver &&

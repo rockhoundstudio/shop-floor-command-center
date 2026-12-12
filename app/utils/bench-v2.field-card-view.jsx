@@ -15,6 +15,10 @@ import {
   isExactValueApprovalValid
 } from "./bench-v2.contract.jsx";
 import {
+  isContractRowLockedByParkedOrProtectedPolicy,
+  resolveBenchV2ActiveInputReviewState
+} from "./bench-v2.review-visibility.jsx";
+import {
   formatRawBaselineValueForInspection,
   getShortPlainNotice,
   hasCategoryIneligibleDisplayContext,
@@ -284,9 +288,11 @@ export function BenchV2FieldCard({
   handleDismissAiAlternative,
   handleToggleApproval,
   handleToggleKeepOriginal,
-  // Optional policy context props passed by drawers-view (safe backward-compatible defaults)
+  // Optional policy context & canonical review metadata props (safe backward-compatible defaults)
   policyContext = null,
-  allowClonePolicyHeldFields = undefined
+  allowClonePolicyHeldFields = undefined,
+  missingApplicableFactMeta: propMissingApplicableFactMeta = undefined,
+  unresolvedApplicabilityMeta: propUnresolvedApplicabilityMeta = undefined
 }) {
   const effectivePolicyContext = resolveValidatedCardPolicyContext({
     row,
@@ -342,7 +348,6 @@ export function BenchV2FieldCard({
     heldAiAlternative,
     scanProposalMeta,
     actionableScanMeta,
-    missingApplicableFactMeta,
     validation,
     isKeepOriginal,
     fidelityCheck,
@@ -353,6 +358,18 @@ export function BenchV2FieldCard({
     readableSaved,
     canSelectKeepOriginal
   } = row;
+
+  const hasSaveErrorOrConflict = row.hasSaveErrorOrConflict === true;
+
+  const missingApplicableFactMeta =
+    propMissingApplicableFactMeta !== undefined
+      ? propMissingApplicableFactMeta
+      : row.missingApplicableFactMeta ?? null;
+
+  const unresolvedApplicabilityMeta =
+    propUnresolvedApplicabilityMeta !== undefined
+      ? propUnresolvedApplicabilityMeta
+      : row.unresolvedApplicabilityMeta ?? null;
 
   // Fail closed on stale/mismatched approvals: if a clone policy exception was
   // required or the baseline observation no longer matches `effectivePolicyContext`,
@@ -492,19 +509,83 @@ export function BenchV2FieldCard({
     hasProposalKey && validation?.isUnchangedFromStored === true
   );
 
-  const isActiveUnaddressedMissingApplicable = Boolean(
-    isContractWritable &&
-      !hasProposalKey &&
-      !isKeepOriginal &&
-      !isApproved &&
-      !isCategoryIneligibleRow &&
-      missingApplicableFactMeta &&
-      missingApplicableFactMeta.isMissingApplicable === true
+  const displayActionableScanMeta = React.useMemo(() => {
+    if (!actionableScanMeta || !isShopifyReference) {
+      return actionableScanMeta;
+    }
+    const rawSummary = actionableScanMeta.summaryText;
+    const formattedSummary = formatCardCategoryIneligibleDisplayText(
+      row,
+      rawSummary
+    );
+    if (formattedSummary === rawSummary) {
+      return actionableScanMeta;
+    }
+    return Object.freeze({
+      ...actionableScanMeta,
+      summaryText: formattedSummary
+    });
+  }, [actionableScanMeta, isShopifyReference, row]);
+
+  const isProtectedAppDataForCard = Boolean(
+    contract.batchStage === "PROTECTED_READ_ONLY" ||
+      contract.writeCapability === "PROTECTED_NO_WRITE"
   );
+  const isParkedExcludedForCard = Boolean(
+    !isProtectedAppDataForCard &&
+      isContractRowLockedByParkedOrProtectedPolicy(
+        contract,
+        effectivePolicyContext
+      )
+  );
+
+  // Reuse precomputed row active-input booleans ONLY when present and compatible
+  // with this card's validated contract/policy, approval check, category state,
+  // and effective metadata (including optional prop overrides). Otherwise invoke
+  // the shared pure classifier directly.
+  const canReusePrecomputedActiveInputFlags = Boolean(
+    typeof row.isActiveMissingApplicable === "boolean" &&
+      typeof row.isActiveUnresolvedApplicability === "boolean" &&
+      contract.isWritableInBatch1 === baseContract.isWritableInBatch1 &&
+      Boolean(contract.isClonePolicyExceptionActive) ===
+        Boolean(baseContract.isClonePolicyExceptionActive) &&
+      isContractWritable === (baseContract.isWritableInBatch1 === true) &&
+      isApproved === (row.isApproved === true) &&
+      missingApplicableFactMeta === (row.missingApplicableFactMeta ?? null) &&
+      unresolvedApplicabilityMeta === (row.unresolvedApplicabilityMeta ?? null) &&
+      isCategoryIneligibleRow === (row.isConfirmedCategoryIneligible === true)
+  );
+
+  const activeInputReviewState = canReusePrecomputedActiveInputFlags
+    ? {
+        isActiveMissingApplicable: row.isActiveMissingApplicable,
+        isActiveUnresolvedApplicability: row.isActiveUnresolvedApplicability
+      }
+    : resolveBenchV2ActiveInputReviewState({
+        missingApplicableFactMeta,
+        unresolvedApplicabilityMeta,
+        isWritableInContext: isContractWritable === true,
+        isParkedExcluded: isParkedExcludedForCard,
+        isProtectedAppData: isProtectedAppDataForCard,
+        isConfirmedCategoryIneligible: isCategoryIneligibleRow,
+        hasSaveErrorOrConflict,
+        hasProposalKey: Boolean(hasProposalKey),
+        isKeepOriginal: Boolean(isKeepOriginal),
+        isApproved: Boolean(isApproved),
+        hasActionableUnresolvedScanCandidate: Boolean(displayActionableScanMeta)
+      });
+
+  const isActiveUnaddressedMissingApplicable =
+    activeInputReviewState.isActiveMissingApplicable;
+  const isActiveUnresolvedApplicability =
+    activeInputReviewState.isActiveUnresolvedApplicability;
 
   let rowHeaderStatusLabel = "Unchanged";
   let rowHeaderStatusColor = "#334155";
-  if (isApproved) {
+  if (hasSaveErrorOrConflict) {
+    rowHeaderStatusLabel = "Save error / conflict (needs review)";
+    rowHeaderStatusColor = "#991b1b";
+  } else if (isApproved) {
     if (isNativeImageAltCollection && isClonePolicyExceptionActiveForRow) {
       rowHeaderStatusLabel =
         "Approved for preflight only (media write held pending server isolation)";
@@ -538,18 +619,22 @@ export function BenchV2FieldCard({
   } else if (isCategoryIneligibleRow) {
     rowHeaderStatusLabel = "Ineligible for product category (write blocked)";
     rowHeaderStatusColor = "#991b1b";
-  } else if (actionableScanMeta) {
+  } else if (displayActionableScanMeta) {
     rowHeaderStatusLabel = "Unresolved AI candidate (no valid draft staged)";
     rowHeaderStatusColor =
-      actionableScanMeta.tone === "error"
+      displayActionableScanMeta.tone === "error"
         ? "#991b1b"
-        : actionableScanMeta.tone === "warning"
+        : displayActionableScanMeta.tone === "warning"
           ? "#9a3412"
           : "#334155";
   } else if (isActiveUnaddressedMissingApplicable) {
     rowHeaderStatusLabel =
-      "Missing applicable input (not set - needs human input)";
+      "Missing applicable input (needs human input or measurement)";
     rowHeaderStatusColor = "#9a3412";
+  } else if (isActiveUnresolvedApplicability) {
+    rowHeaderStatusLabel =
+      "Applicability unresolved (needs human review)";
+    rowHeaderStatusColor = "#334155";
   } else if (
     isNativeImageAltCollection &&
     isClonePolicyExceptionActiveForRow &&
@@ -575,29 +660,23 @@ export function BenchV2FieldCard({
   const rowForNotice = React.useMemo(
     () => ({
       ...row,
-      contract
+      contract,
+      missingApplicableFactMeta,
+      unresolvedApplicabilityMeta,
+      isActiveMissingApplicable: isActiveUnaddressedMissingApplicable,
+      isActiveUnresolvedApplicability
     }),
-    [row, contract]
+    [
+      row,
+      contract,
+      missingApplicableFactMeta,
+      unresolvedApplicabilityMeta,
+      isActiveUnaddressedMissingApplicable,
+      isActiveUnresolvedApplicability
+    ]
   );
 
   const shortNotice = getShortPlainNotice(rowForNotice, isRefChoicesBusy);
-  const displayActionableScanMeta = React.useMemo(() => {
-    if (!actionableScanMeta || !isShopifyReference) {
-      return actionableScanMeta;
-    }
-    const rawSummary = actionableScanMeta.summaryText;
-    const formattedSummary = formatCardCategoryIneligibleDisplayText(
-      row,
-      rawSummary
-    );
-    if (formattedSummary === rawSummary) {
-      return actionableScanMeta;
-    }
-    return Object.freeze({
-      ...actionableScanMeta,
-      summaryText: formattedSummary
-    });
-  }, [actionableScanMeta, isShopifyReference, row]);
 
   const showSeparateActionableScanNotice = Boolean(
     isContractWritable &&
@@ -726,7 +805,10 @@ export function BenchV2FieldCard({
 
   let cardBorder = "1px solid #cbd5e1";
   let cardBg = "#ffffff";
-  if (isApproved) {
+  if (hasSaveErrorOrConflict) {
+    cardBorder = "2px solid #b91c1c";
+    cardBg = "#fef2f2";
+  } else if (isApproved) {
     if (isNativeImageAltCollection && isClonePolicyExceptionActiveForRow) {
       cardBorder = "2px solid #d97706";
       cardBg = "#fffbeb";
@@ -1107,6 +1189,19 @@ export function BenchV2FieldCard({
                     )
                   </>
                 )}
+            </div>
+          )}
+          {unresolvedApplicabilityMeta && (
+            <div>
+              <strong>Unresolved Applicability Diagnostic:</strong>{" "}
+              {unresolvedApplicabilityMeta.reason || unresolvedApplicabilityMeta.summaryText}
+              {unresolvedApplicabilityMeta.applicabilityRule && (
+                <>
+                  {" "}
+                  | <strong>Applicability Rule:</strong>{" "}
+                  <code>{unresolvedApplicabilityMeta.applicabilityRule}</code>
+                </>
+              )}
             </div>
           )}
           {effectiveStatusReason && (

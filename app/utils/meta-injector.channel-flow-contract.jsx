@@ -750,24 +750,29 @@ export const CHANNEL_FLOW_FACT_CONTRACTS = Object.freeze([
     isManualMeasurementProtected: true,
     checkInDescriptionHtml: true
   }),
+  // Whole-product assembled weight applies to every product as an operator manual scale
+  // measurement; never substitute shipping weight or loose stone weight.
   Object.freeze({
     destinationKey: "custom.whole_product_weight_grams",
     owner: "PRODUCT",
     namespace: "custom",
     groupId: "wearable_setting_and_measurements",
-    label: "Actual Whole-Product Weight in Grams (custom.whole_product_weight_grams — Manual Hold)",
-    applicabilityRule: "manual_optional_measurement",
+    label: "Actual Whole-Product Assembled Weight in Grams (custom.whole_product_weight_grams — All-Product Manual Measurement; Never Shipping or Stone Weight)",
+    applicabilityRule: "all_products_manual_measurement",
     unitKind: "grams",
     isManualMeasurementProtected: true,
     checkInDescriptionHtml: false
   }),
+  // Accessory exterior dimensions require positive included-accessory/setting evidence to
+  // confirm applicability; otherwise applicability remains unresolved rather than inferred
+  // absent from loose-stone or negative-jewelry metadata.
   Object.freeze({
     destinationKey: "custom.accessory_dimensions_mm",
     owner: "PRODUCT",
     namespace: "custom",
     groupId: "wearable_setting_and_measurements",
-    label: "Accessory Exterior Dimensions in mm (custom.accessory_dimensions_mm — Manual Hold)",
-    applicabilityRule: "manual_optional_measurement",
+    label: "Accessory Exterior Dimensions in mm (custom.accessory_dimensions_mm — Manual Measurement When Included Accessory/Setting Evidenced; Unresolved Otherwise)",
+    applicabilityRule: "conditional_accessory_manual_measurement",
     unitKind: "mm",
     isManualMeasurementProtected: true,
     checkInDescriptionHtml: true

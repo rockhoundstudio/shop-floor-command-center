@@ -4,7 +4,6 @@
 // ==========================================================================
 
 import {
-  BENCH_V2_CONNECTED_STANDARDIZED_DESTINATIONS,
   BENCH_V2_DRAWER_GROUPS,
   isExactProductGid,
   isParkedOrProtectedDrawerId,
@@ -19,14 +18,39 @@ import {
   isKeepOriginalRecordValid
 } from "./bench-v2.contract.jsx";
 import {
-  inspectDestinationCategoryEligibility
-} from "./meta-injector.standardized.jsx";
-import {
   CHANNEL_FLOW_SOURCE_STATES
 } from "./meta-injector.channel-flow-contract.jsx";
 import {
   evaluateProductChannelAndCategoryFlow
 } from "./meta-injector.channel-flow-evaluator.jsx";
+import {
+  BENCH_V2_HARDWARE_VISIBILITY_CANONICAL_IDENTITIES,
+  isHardwareVisibilityFieldContract,
+  UNRESOLVED_APPLICABILITY_MANUAL_OR_CONDITIONAL_RULES,
+  CATEGORY_OR_INCOMPLETE_REF_HELD_DISPOSITION,
+  isContractRowLockedByParkedOrProtectedPolicy,
+  isRowConfirmedCategoryIneligible,
+  shouldSuppressConfirmedCategoryIneligibleNoOpScanHold,
+  evaluateActionableScanProposalMeta,
+  evaluateUnresolvedApplicabilityFactMeta,
+  resolveBenchV2ActiveInputReviewState,
+  doesBenchV2RowNeedReview,
+  deduplicateRowsByCanonicalIdentity
+} from "./bench-v2.review-visibility.jsx";
+
+export {
+  BENCH_V2_HARDWARE_VISIBILITY_CANONICAL_IDENTITIES,
+  isHardwareVisibilityFieldContract,
+  UNRESOLVED_APPLICABILITY_MANUAL_OR_CONDITIONAL_RULES,
+  CATEGORY_OR_INCOMPLETE_REF_HELD_DISPOSITION,
+  isRowConfirmedCategoryIneligible,
+  shouldSuppressConfirmedCategoryIneligibleNoOpScanHold,
+  evaluateActionableScanProposalMeta,
+  evaluateUnresolvedApplicabilityFactMeta,
+  resolveBenchV2ActiveInputReviewState,
+  doesBenchV2RowNeedReview,
+  deduplicateRowsByCanonicalIdentity
+};
 
 export const BENCH_V2_FILTER_OPTIONS = Object.freeze([
   { label: "All Fields (Default)", value: "All" },
@@ -43,511 +67,10 @@ export const BENCH_V2_FILTER_OPTIONS = Object.freeze([
   { label: "Source: Manual", value: "Manual" }
 ]);
 
-export const CATEGORY_OR_INCOMPLETE_REF_HELD_DISPOSITION =
-  "Held (category-ineligible or incomplete reference evidence)";
-
-const ACTIONABLE_UNRESOLVED_SCAN_DISPOSITIONS = Object.freeze(
-  new Set([
-    "Rejected (invalid)",
-    "Held (no unique/equivalent verified reference entry match)",
-    CATEGORY_OR_INCOMPLETE_REF_HELD_DISPOSITION,
-    "Pending verified reference choices (will resolve automatically when ready)"
-  ])
-);
-
-const MULTILINE_SCOPED_DESTINATION_ERROR_REGEX = /^\[([^\]]+)\]\s*([\s\S]+)$/;
 const PERMITTED_CATEGORY_CONSTRAINTS_SUFFIX_REGEX =
   /\s*\(permitted category constraints:[^)]*\)/gi;
 const DEFINITION_CONSTRAINTS_BRACKET_LIST_REGEX =
   /(\bCategory constraint mismatch on\s+[^\s:]+\s*:\s*product category\s+(?:"[^"]*"|\S+)\s+is not permitted)\s+by definition constraints\s*\[[^\]]*\]/gi;
-
-function isContractRowLockedByParkedOrProtectedPolicy(
-  contract,
-  effectivePolicyContext = null
-) {
-  if (!contract || typeof contract !== "object") return false;
-  if (
-    isProtectedOnlyDrawerId(contract.drawerId) ||
-    contract.batchStage === "PROTECTED_READ_ONLY" ||
-    contract.writeCapability === "PROTECTED_NO_WRITE"
-  ) {
-    return true;
-  }
-  if (!isParkedOrProtectedDrawerId(contract.drawerId)) {
-    return false;
-  }
-  if (
-    contract.isClonePolicyExceptionActive === true &&
-    contract.isWritableInBatch1 === true
-  ) {
-    return false;
-  }
-  return isDrawerLockedInContext(contract.drawerId, effectivePolicyContext);
-}
-
-function normalizeCategoryIdOrNull(catObj) {
-  if (!catObj || typeof catObj !== "object" || Array.isArray(catObj)) {
-    return null;
-  }
-  return typeof catObj.id === "string" && catObj.id.trim() !== ""
-    ? catObj.id.trim()
-    : null;
-}
-
-function isDirectCategoryEligibilityConfirmedIneligible(rawElig) {
-  if (!rawElig || typeof rawElig !== "object" || Array.isArray(rawElig)) {
-    return false;
-  }
-  return (
-    rawElig.isComplete === true &&
-    rawElig.isEligible === false &&
-    rawElig.status === "category_ineligible"
-  );
-}
-
-function inspectBoundResolutionCategoryIneligibility(
-  currentBaseline,
-  activeProductId,
-  destinationKey
-) {
-  if (!currentBaseline || typeof currentBaseline !== "object") {
-    return { hasValidResolutionSource: false, confirmedIneligible: false };
-  }
-
-  const productGid = currentBaseline.productId;
-  if (!isExactProductGid(productGid)) {
-    return { hasValidResolutionSource: false, confirmedIneligible: false };
-  }
-  if (
-    activeProductId !== null &&
-    activeProductId !== undefined &&
-    (!isExactProductGid(activeProductId) || productGid !== activeProductId)
-  ) {
-    return { hasValidResolutionSource: false, confirmedIneligible: false };
-  }
-
-  const baselineCatId = normalizeCategoryIdOrNull(currentBaseline.productCategory);
-
-  const topResEnvelope =
-    currentBaseline.standardizedReferenceResolutions &&
-    typeof currentBaseline.standardizedReferenceResolutions === "object" &&
-    !Array.isArray(currentBaseline.standardizedReferenceResolutions)
-      ? currentBaseline.standardizedReferenceResolutions
-      : null;
-
-  if (topResEnvelope) {
-    const topRawErrors = Array.isArray(topResEnvelope.errors)
-      ? topResEnvelope.errors.filter((e) => typeof e === "string" && e.trim() !== "")
-      : [];
-    if (
-      typeof topResEnvelope.error === "string" &&
-      topResEnvelope.error.trim() !== "" &&
-      !topRawErrors.includes(topResEnvelope.error.trim())
-    ) {
-      topRawErrors.unshift(topResEnvelope.error.trim());
-    }
-
-    const hasResolutionsMap = Boolean(
-      topResEnvelope.resolutions &&
-        typeof topResEnvelope.resolutions === "object" &&
-        !Array.isArray(topResEnvelope.resolutions)
-    );
-    const hasCategoryEligibilityMap = Boolean(
-      topResEnvelope.categoryEligibility &&
-        typeof topResEnvelope.categoryEligibility === "object" &&
-        !Array.isArray(topResEnvelope.categoryEligibility)
-    );
-
-    const hasUnscopedOrGlobalError = topRawErrors.some((errText) => {
-      const bracketMatch = MULTILINE_SCOPED_DESTINATION_ERROR_REGEX.exec(
-        errText.trim()
-      );
-      if (!bracketMatch) return true;
-      const scopedDest = bracketMatch[1].trim();
-      return !scopedDest.includes(".");
-    });
-
-    const responseCatId = normalizeCategoryIdOrNull(topResEnvelope.productCategory);
-    const categoryMatchesBaseline =
-      topResEnvelope.productCategory !== undefined &&
-      baselineCatId === responseCatId;
-
-    if (
-      topResEnvelope.intent === "resolveStandardizedCandidates" &&
-      topResEnvelope.pieceId === productGid &&
-      topResEnvelope.readOnly === true &&
-      topResEnvelope.defsReadComplete === true &&
-      hasResolutionsMap &&
-      hasCategoryEligibilityMap &&
-      categoryMatchesBaseline &&
-      !hasUnscopedOrGlobalError
-    ) {
-      const fieldResolution = topResEnvelope.resolutions[destinationKey] || null;
-      const metaKey = destinationKey.startsWith("shopify.")
-        ? destinationKey.slice(8)
-        : destinationKey;
-      const hasResolutionEvidenceForDest = Boolean(
-        (fieldResolution && typeof fieldResolution === "object") ||
-          Object.prototype.hasOwnProperty.call(
-            topResEnvelope.categoryEligibility,
-            destinationKey
-          ) ||
-          Object.prototype.hasOwnProperty.call(
-            topResEnvelope.categoryEligibility,
-            metaKey
-          )
-      );
-
-      if (hasResolutionEvidenceForDest) {
-        const catCheck = inspectDestinationCategoryEligibility(
-          destinationKey,
-          fieldResolution,
-          topResEnvelope,
-          currentBaseline
-        );
-        const eligCatObj = catCheck.categoryEligibility?.productCategory;
-        const eligCatMatchesBaseline =
-          eligCatObj === undefined ||
-          normalizeCategoryIdOrNull(eligCatObj) === baselineCatId;
-
-        if (
-          catCheck.isComplete === true &&
-          catCheck.isEligible === false &&
-          eligCatMatchesBaseline &&
-          (catCheck.status === "category_ineligible" ||
-            (fieldResolution?.status === "category_ineligible" &&
-              catCheck.status !== "missing_product_category" &&
-              catCheck.status !== "missing_eligibility" &&
-              catCheck.status !== "incomplete" &&
-              catCheck.status !== "incomplete_constraints"))
-        ) {
-          return {
-            hasValidResolutionSource: true,
-            confirmedIneligible: true
-          };
-        }
-
-        if (catCheck.isComplete === true && eligCatMatchesBaseline) {
-          return {
-            hasValidResolutionSource: true,
-            confirmedIneligible: false
-          };
-        }
-      }
-    }
-  }
-
-  const directEntry =
-    currentBaseline.verifiedReferenceEntriesByDestination &&
-    typeof currentBaseline.verifiedReferenceEntriesByDestination === "object" &&
-    !Array.isArray(currentBaseline.verifiedReferenceEntriesByDestination)
-      ? currentBaseline.verifiedReferenceEntriesByDestination[destinationKey]
-      : null;
-
-  if (
-    directEntry &&
-    typeof directEntry === "object" &&
-    !Array.isArray(directEntry) &&
-    (directEntry.pieceId === undefined || directEntry.pieceId === productGid) &&
-    directEntry.categoryEligibility &&
-    typeof directEntry.categoryEligibility === "object" &&
-    !Array.isArray(directEntry.categoryEligibility)
-  ) {
-    const entryCatId = normalizeCategoryIdOrNull(
-      directEntry.categoryEligibility.productCategory
-    );
-    const directCatMatches =
-      directEntry.categoryEligibility.productCategory !== undefined &&
-      entryCatId === baselineCatId;
-
-    if (directCatMatches) {
-      const catCheck = inspectDestinationCategoryEligibility(
-        destinationKey,
-        directEntry,
-        null,
-        currentBaseline
-      );
-      if (
-        catCheck.isComplete === true &&
-        catCheck.isEligible === false &&
-        (catCheck.status === "category_ineligible" ||
-          (directEntry.status === "category_ineligible" &&
-            catCheck.status !== "missing_product_category" &&
-            catCheck.status !== "missing_eligibility" &&
-            catCheck.status !== "incomplete" &&
-            catCheck.status !== "incomplete_constraints"))
-      ) {
-        return {
-          hasValidResolutionSource: true,
-          confirmedIneligible: true
-        };
-      }
-
-      if (catCheck.isComplete === true) {
-        return {
-          hasValidResolutionSource: true,
-          confirmedIneligible: false
-        };
-      }
-    }
-  }
-
-  return { hasValidResolutionSource: false, confirmedIneligible: false };
-}
-
-export function isRowConfirmedCategoryIneligible({
-  contract,
-  baselineObservation: obs,
-  currentBaseline = null,
-  activeProductId = null
-}) {
-  if (!contract || !obs) return false;
-  if (contract.owner !== "PRODUCT" || contract.namespace === "native") {
-    return false;
-  }
-  if (
-    obs.evidenceAvailable !== true ||
-    obs.presence === "baseline_not_loaded" ||
-    obs.presence === "invalid_product_gid" ||
-    obs.presence === "unknown_contract"
-  ) {
-    return false;
-  }
-
-  if (
-    obs.defsCompleteState !== "complete" ||
-    obs.productCategoryCompleteState !== "complete"
-  ) {
-    return false;
-  }
-
-  if (
-    activeProductId !== null &&
-    activeProductId !== undefined &&
-    !isExactProductGid(activeProductId)
-  ) {
-    return false;
-  }
-
-  if (currentBaseline && typeof currentBaseline === "object") {
-    if (!isExactProductGid(currentBaseline.productId)) {
-      return false;
-    }
-    if (
-      activeProductId &&
-      currentBaseline.productId !== activeProductId
-    ) {
-      return false;
-    }
-
-    const boundResolutionCheck = inspectBoundResolutionCategoryIneligibility(
-      currentBaseline,
-      activeProductId,
-      contract.destinationKey
-    );
-    if (boundResolutionCheck.hasValidResolutionSource) {
-      return boundResolutionCheck.confirmedIneligible;
-    }
-  }
-
-  if (!isDirectCategoryEligibilityConfirmedIneligible(obs.categoryEligibility)) {
-    return false;
-  }
-
-  const eligCatObj = obs.categoryEligibility?.productCategory;
-  if (eligCatObj && typeof eligCatObj === "object") {
-    const eligCatId = normalizeCategoryIdOrNull(eligCatObj);
-    if (eligCatId !== (obs.productCategoryId || null)) {
-      return false;
-    }
-  }
-
-  return true;
-}
-
-export function shouldSuppressConfirmedCategoryIneligibleNoOpScanHold({
-  disposition,
-  contract,
-  baselineObservation,
-  currentBaseline = null,
-  activeProductId = null,
-  isConfirmedCategoryIneligible = null,
-  hasProposalKey = false,
-  heldAiAlternative = null,
-  isApproved = false,
-  isKeepOriginal = false,
-  hasSaveErrorOrConflict = false
-}) {
-  const normalizedDisposition =
-    typeof disposition === "string" ? disposition.trim() : "";
-  if (normalizedDisposition !== CATEGORY_OR_INCOMPLETE_REF_HELD_DISPOSITION) {
-    return false;
-  }
-
-  if (
-    Boolean(hasProposalKey) ||
-    Boolean(heldAiAlternative) ||
-    Boolean(isApproved) ||
-    Boolean(isKeepOriginal) ||
-    Boolean(hasSaveErrorOrConflict)
-  ) {
-    return false;
-  }
-
-  const confirmedIneligible =
-    typeof isConfirmedCategoryIneligible === "boolean"
-      ? isConfirmedCategoryIneligible
-      : isRowConfirmedCategoryIneligible({
-          contract,
-          baselineObservation,
-          currentBaseline,
-          activeProductId
-        });
-
-  return confirmedIneligible === true;
-}
-
-export function evaluateActionableScanProposalMeta({
-  contract,
-  baselineObservation,
-  hasProposalKey = false,
-  proposedValue = "",
-  scanProposalMeta,
-  verifiedInLastSave = false,
-  currentBaseline = null,
-  activeProductId = null,
-  isConfirmedCategoryIneligible = null,
-  heldAiAlternative = null,
-  isApproved = false,
-  isKeepOriginal = false,
-  hasSaveErrorOrConflict = false,
-  policyContext = null,
-  allowClonePolicyHeldFields = undefined
-}) {
-  const resolvedProductIdForContext =
-    typeof activeProductId === "string" && activeProductId.trim() !== ""
-      ? activeProductId
-      : typeof currentBaseline?.productId === "string"
-        ? currentBaseline.productId
-        : typeof policyContext?.productId === "string"
-          ? policyContext.productId
-          : null;
-  const effectivePolicyContext = buildContractPolicyContext(
-    resolvedProductIdForContext,
-    policyContext,
-    allowClonePolicyHeldFields
-  );
-
-  if (
-    !contract ||
-    isContractRowLockedByParkedOrProtectedPolicy(contract, effectivePolicyContext)
-  ) {
-    return null;
-  }
-  if (isManualOnlyNoAiDestination(contract.destinationKey, contract)) {
-    return null;
-  }
-  if (!scanProposalMeta || typeof scanProposalMeta !== "object" || Array.isArray(scanProposalMeta)) {
-    return null;
-  }
-
-  const disposition =
-    typeof scanProposalMeta.disposition === "string"
-      ? scanProposalMeta.disposition.trim()
-      : "";
-  if (!ACTIONABLE_UNRESOLVED_SCAN_DISPOSITIONS.has(disposition)) {
-    return null;
-  }
-
-  if (verifiedInLastSave) {
-    return null;
-  }
-
-  if (
-    shouldSuppressConfirmedCategoryIneligibleNoOpScanHold({
-      disposition,
-      contract,
-      baselineObservation,
-      currentBaseline,
-      activeProductId,
-      isConfirmedCategoryIneligible,
-      hasProposalKey,
-      heldAiAlternative,
-      isApproved,
-      isKeepOriginal,
-      hasSaveErrorOrConflict
-    })
-  ) {
-    return null;
-  }
-
-  const candidateValue =
-    typeof scanProposalMeta.value === "string" ? scanProposalMeta.value.trim() : "";
-  const source =
-    typeof scanProposalMeta.source === "string" && scanProposalMeta.source.trim() !== ""
-      ? scanProposalMeta.source.trim()
-      : "Source not reported";
-  const reason =
-    typeof scanProposalMeta.reason === "string" && scanProposalMeta.reason.trim() !== ""
-      ? scanProposalMeta.reason.trim()
-      : disposition;
-
-  // Exclude if the candidate value already matches the saved baseline value
-  if (
-    baselineObservation?.evidenceAvailable &&
-    baselineObservation.presence === "present" &&
-    typeof baselineObservation.rawValue === "string" &&
-    candidateValue !== "" &&
-    baselineObservation.rawValue.trim() === candidateValue
-  ) {
-    return null;
-  }
-
-  // Exclude if the current staged draft is the exact same value (already represented as a staged proposal)
-  if (
-    hasProposalKey &&
-    typeof proposedValue === "string" &&
-    candidateValue !== "" &&
-    proposedValue.trim() === candidateValue
-  ) {
-    return null;
-  }
-
-  const isPendingRefChoices =
-    disposition ===
-    "Pending verified reference choices (will resolve automatically when ready)";
-  const isRejectedInvalid = disposition === "Rejected (invalid)";
-
-  const reviewStatusLabel = isPendingRefChoices
-    ? "AI Candidate Pending Reference Choices"
-    : isRejectedInvalid
-      ? "Rejected AI Suggestion (Not Staged)"
-      : "Held AI Reference Candidate (Not Staged)";
-
-  const tone = isPendingRefChoices
-    ? "muted"
-    : isRejectedInvalid
-      ? "error"
-      : "warning";
-
-  const candidateQuote = candidateValue ? ` "${candidateValue}"` : "";
-  const summaryText = isPendingRefChoices
-    ? `AI candidate${candidateQuote} (${source}) pending verified reference choices: ${reason}`
-    : isRejectedInvalid
-      ? `AI suggestion${candidateQuote} (${source}) rejected and not staged: ${reason}`
-      : `AI reference candidate${candidateQuote} (${source}) held and not staged: ${reason}`;
-
-  return Object.freeze({
-    isActionable: true,
-    disposition,
-    candidateValue,
-    source,
-    reason,
-    reviewStatusLabel,
-    tone,
-    summaryText
-  });
-}
 
 /**
 - Evaluates whether a Bench V2 row represents a canonical GENUINELY_MISSING_APPLICABLE
@@ -728,11 +251,15 @@ function buildCanonicalChannelFlowLookupForBench({
   });
 
   const factEvaluationsByDestination = new Map();
+  const factEvaluationsByCanonicalId = new Map();
   if (Array.isArray(flowEvaluation?.factEvaluations)) {
     for (let i = 0; i < flowEvaluation.factEvaluations.length; i += 1) {
       const fact = flowEvaluation.factEvaluations[i];
       if (fact && typeof fact.destinationKey === "string") {
         factEvaluationsByDestination.set(fact.destinationKey, fact);
+        if (typeof fact.owner === "string" && fact.owner.trim() !== "") {
+          factEvaluationsByCanonicalId.set(`${fact.owner}:${fact.destinationKey}`, fact);
+        }
       }
     }
   }
@@ -758,6 +285,7 @@ function buildCanonicalChannelFlowLookupForBench({
   return Object.freeze({
     flowEvaluation,
     factEvaluationsByDestination,
+    factEvaluationsByCanonicalId,
     remedyCandidatesByDestination,
     summaryCounts: summaryCounts
       ? Object.freeze({
@@ -780,13 +308,15 @@ export function formatRawBaselineValueForInspection(baselineObs) {
     if (baselineObs.presence === "zero_variants_hold") {
       return "[HELD — ZERO VARIANTS]";
     }
-    if (baselineObs.presence === "unsupported_shipping_weight_unit") {
-      return `[UNAVAILABLE — UNSUPPORTED SHIPPING WEIGHT UNIT${
-        baselineObs.destinationDefError ? ` (${baselineObs.destinationDefError})` : ""
-      }]`;
-    }
-    if (baselineObs.presence === "invalid_shipping_weight_baseline") {
-      return `[UNAVAILABLE — INVALID SHIPPING WEIGHT BASELINE${
+    if (
+      baselineObs.presence === "unsupported_shipping_weight_unit" ||
+      baselineObs.presence === "invalid_shipping_weight_baseline"
+    ) {
+      return `[UNAVAILABLE — ${
+        baselineObs.presence === "unsupported_shipping_weight_unit"
+          ? "UNSUPPORTED SHIPPING WEIGHT UNIT"
+          : "INVALID SHIPPING WEIGHT BASELINE"
+      }${
         baselineObs.destinationDefError ? ` (${baselineObs.destinationDefError})` : ""
       }]`;
     }
@@ -881,12 +411,12 @@ export const PLAIN_DRAWER_TITLES = Object.freeze({
   setting_and_hardware: "8. Setting, Chain & Hardware",
   seo_and_media_alts: "9. SEO Titles, Meta Description & Photo Alts",
   descriptions_and_narrative: "10. Product Descriptions (Substantive Text)",
+  virtualDescriptionReview: "Product Descriptions (Substantive Text)",
   geology_physical_properties: "11. Geology: Physical & Optical Properties",
   geology_composition_and_time: "12. Geology: Class, Composition, Formation & Deep Time",
   channel_and_demographic: "13. Google Channel & Demographic Attributes",
   parked_story_and_bench_notes: "14. Parked Story, Character & Studio Notes (Read-Only)",
-  parked_legacy_product_exclusions: "15. Parked Legacy Product & Taxonomy Exclusions (Read-Only)",
-  parked_variant_and_protected_apps: "16. Parked Variant Customs/MPN & Protected App Fields (Read-Only)"
+  parked_variant_and_protected_apps: "15. Protected Third-Party App Fields (Read-Only)"
 });
 
 export function cleanFieldHeading(rawLabel) {
@@ -948,6 +478,7 @@ export function getShortPlainNotice(row, isRefChoicesBusy = false) {
     scanProposalMeta,
     actionableScanMeta,
     missingApplicableFactMeta,
+    unresolvedApplicabilityMeta,
     validation,
     fidelityCheck,
     isApproved,
@@ -1126,9 +657,9 @@ export function getShortPlainNotice(row, isRefChoicesBusy = false) {
 
   // When a proposal is staged (`hasProposalKey`), keep the primary short notice
   // strictly faithful to the active proposal's own fidelity, validation, or
-  // unchanged-from-baseline status. Never let `resolvedActionableScanMeta` or
-  // `missingApplicableFactMeta` overwrite a valid human/staged draft or
-  // unchanged selection notice.
+  // unchanged-from-baseline status. Never let `resolvedActionableScanMeta`,
+  // `missingApplicableFactMeta`, or `unresolvedApplicabilityMeta` overwrite a valid
+  // human/staged draft or unchanged selection notice.
   if (hasProposalKey) {
     if (!fidelityCheck.faithful) {
       return {
@@ -1271,6 +802,13 @@ export function getShortPlainNotice(row, isRefChoicesBusy = false) {
     };
   }
 
+  if (unresolvedApplicabilityMeta && unresolvedApplicabilityMeta.summaryText) {
+    return {
+      tone: unresolvedApplicabilityMeta.tone || "muted",
+      text: unresolvedApplicabilityMeta.summaryText
+    };
+  }
+
   if (isNativeImageAltCollection && contract.isClonePolicyExceptionActive === true) {
     return {
       tone: "warning",
@@ -1281,63 +819,21 @@ export function getShortPlainNotice(row, isRefChoicesBusy = false) {
   return null;
 }
 
-export function matchesBenchV2Filter(
-  row,
-  activeFilter,
-  policyContext = null,
-  allowClonePolicyHeldFields = undefined
-) {
-  if (!row || typeof row !== "object") return false;
-  if (!activeFilter || activeFilter === "All") return true;
-
-  if (activeFilter === "Ineligible only") {
-    if (typeof row.isConfirmedCategoryIneligible === "boolean") {
-      return row.isConfirmedCategoryIneligible;
-    }
-    return isRowConfirmedCategoryIneligible({
-      contract: row.contract,
-      baselineObservation: row.baselineObservation
-    });
-  }
-
+function matchesNonEvaluatorFilterBranch(row, activeFilter) {
   const {
     contract,
     baselineObservation: obs,
-    typeAndCompleteness,
     hasProposalKey,
     proposedValue,
     proposalSource,
     proposalOrigin,
     heldAiAlternative,
     scanProposalMeta,
-    actionableScanMeta,
-    missingApplicableFactMeta,
-    canonicalFlowFactEvaluation,
     validation,
     isApproved,
     isKeepOriginal,
-    fidelityCheck,
-    hasSaveErrorOrConflict,
-    isConfirmedCategoryIneligible
+    hasSaveErrorOrConflict
   } = row;
-
-  const candidateProductId =
-    typeof policyContext?.productId === "string" && policyContext.productId.trim() !== ""
-      ? policyContext.productId
-      : typeof contract?.clonePolicyExceptionProductId === "string" &&
-          contract.isClonePolicyExceptionActive === true
-        ? contract.clonePolicyExceptionProductId
-        : null;
-  const effectivePolicyContext = buildContractPolicyContext(
-    candidateProductId,
-    policyContext,
-    allowClonePolicyHeldFields
-  );
-
-  const isLockedParkedOrProtectedRow = isContractRowLockedByParkedOrProtectedPolicy(
-    contract,
-    effectivePolicyContext
-  );
 
   const isBlankBaseline =
     obs.evidenceAvailable &&
@@ -1361,63 +857,15 @@ export function matchesBenchV2Filter(
       typeof obs.rawValue === "string" &&
       obs.rawValue.trim() === "[]"
     );
-  const isRequiredMissing =
-    isBlankBaseline &&
-    (contract.destinationKey === "shopify_title" ||
-      contract.destinationKey === "native_title" ||
-      contract.destinationKey === "native_price");
 
+  const safeProposedStr = typeof proposedValue === "string" ? proposedValue : "";
   const hasChangedProposal =
     hasProposalKey &&
-    proposedValue.trim() !== "" &&
+    safeProposedStr.trim() !== "" &&
     !validation?.isUnchangedFromStored;
 
   const isTemporarilyClearedManualEdit =
-    hasProposalKey && proposalOrigin === "Manual" && proposedValue.trim() === "";
-
-  const isBlockedOrInvalidProposal =
-    hasProposalKey &&
-    (!validation?.valid ||
-      !fidelityCheck.faithful ||
-      obs.metafieldsCompleteState !== "complete" ||
-      obs.defsCompleteState !== "complete" ||
-      Boolean(obs.destinationDefError));
-
-  const resolvedActionableScanMeta =
-    actionableScanMeta !== undefined
-      ? actionableScanMeta
-      : evaluateActionableScanProposalMeta({
-          contract,
-          baselineObservation: obs,
-          hasProposalKey,
-          proposedValue,
-          scanProposalMeta,
-          verifiedInLastSave: false,
-          isConfirmedCategoryIneligible:
-            typeof isConfirmedCategoryIneligible === "boolean"
-              ? isConfirmedCategoryIneligible
-              : null,
-          heldAiAlternative,
-          isApproved,
-          isKeepOriginal,
-          hasSaveErrorOrConflict,
-          policyContext: effectivePolicyContext
-        });
-
-  const resolvedMissingApplicableFactMeta =
-    missingApplicableFactMeta !== undefined
-      ? missingApplicableFactMeta
-      : canonicalFlowFactEvaluation
-        ? evaluateMissingApplicableFactMeta({
-            contract,
-            baselineObservation: obs,
-            typeAndCompleteness,
-            flowFactEvaluation: canonicalFlowFactEvaluation,
-            verifiedInLastSave: false,
-            isConfirmedCategoryIneligible: Boolean(isConfirmedCategoryIneligible),
-            policyContext: effectivePolicyContext
-          })
-        : null;
+    hasProposalKey && proposalOrigin === "Manual" && safeProposedStr.trim() === "";
 
   if (activeFilter === "Blank") {
     return isBlankBaseline;
@@ -1440,29 +888,6 @@ export function matchesBenchV2Filter(
       Boolean(heldAiAlternative) ||
       Boolean(hasSaveErrorOrConflict)
     );
-  }
-
-  if (activeFilter === "Needs review") {
-    if (hasSaveErrorOrConflict) return true;
-    // Exclude locked parked rows (ordinary products) and permanently protected Drawer 15 rows,
-    // while allowing clone-unlocked Drawer 14 rows (`custom.origin_story`,
-    // `custom.honest_flaws_and_character`) through ONLY when they genuinely have an unapproved
-    // changed proposal, cleared manual edit, held alternative, unresolved scan candidate, or
-    // canonical missing applicable fact.
-    if (isLockedParkedOrProtectedRow) return false;
-    if (Boolean(heldAiAlternative)) return true;
-    if (isKeepOriginal) return false;
-    if (isApproved && !isBlockedOrInvalidProposal) return false;
-    if (isTemporarilyClearedManualEdit) return true;
-    if (hasChangedProposal && (!isApproved || isBlockedOrInvalidProposal)) {
-      return true;
-    }
-    if (isRequiredMissing && !hasChangedProposal) return true;
-    if (!hasProposalKey && Boolean(resolvedActionableScanMeta)) return true;
-    if (!hasProposalKey && Boolean(resolvedMissingApplicableFactMeta)) {
-      return true;
-    }
-    return false;
   }
 
   const activeSourceStr =
@@ -1508,6 +933,54 @@ export function matchesBenchV2Filter(
   }
 
   return activeSourceStr === activeFilter;
+}
+
+// Pure projection-only filter matcher: reuses precomputed `row.needsReview` and
+// `row.isConfirmedCategoryIneligible` directly without invoking any row, category,
+// or Channel Flow evaluator.
+function matchesPreEvaluatedBenchV2Filter(row, activeFilter) {
+  if (!row || typeof row !== "object") return false;
+  if (!activeFilter || activeFilter === "All") return true;
+
+  if (activeFilter === "Ineligible only") {
+    return row.isConfirmedCategoryIneligible === true;
+  }
+
+  if (activeFilter === "Needs review") {
+    return row.needsReview === true;
+  }
+
+  return matchesNonEvaluatorFilterBranch(row, activeFilter);
+}
+
+export function matchesBenchV2Filter(
+  row,
+  activeFilter,
+  policyContext = null,
+  allowClonePolicyHeldFields = undefined
+) {
+  if (!row || typeof row !== "object") return false;
+  if (!activeFilter || activeFilter === "All") return true;
+
+  if (activeFilter === "Ineligible only") {
+    if (typeof row.isConfirmedCategoryIneligible === "boolean") {
+      return row.isConfirmedCategoryIneligible;
+    }
+    return isRowConfirmedCategoryIneligible({
+      contract: row.contract,
+      baselineObservation: row.baselineObservation
+    });
+  }
+
+  if (activeFilter === "Needs review") {
+    return doesBenchV2RowNeedReview(
+      row,
+      policyContext,
+      allowClonePolicyHeldFields
+    );
+  }
+
+  return matchesNonEvaluatorFilterBranch(row, activeFilter);
 }
 
 export function getDrawerConnectionSubtitle(
@@ -1619,7 +1092,7 @@ export function getDrawerConnectionSubtitle(
     (r) =>
       r.contract.batchStage === "TASK_RESTRICTED_READ_ONLY" ||
       r.contract.writeCapability === "TASK_RESTRICTED_NO_WRITE"
-    );
+  );
   const compatRows = readOnlyRows.filter(
     (r) =>
       r.contract.batchStage === "READ_ONLY_COMPATIBILITY" ||
@@ -1742,7 +1215,14 @@ function hasMediaAltSubkeyMatchInList(listArr, destKey) {
   );
 }
 
-export function evaluateAndFilterBenchV2Drawers({
+/**
+- Pure semantic evaluation of all Bench V2 drawers and rows for a product.
+- Independent of `activeFilter`, `showHardwareFields`, `retainedFieldEditorsByProduct`,
+- and `openDrawersById`. Callers can memoize this result on semantic inputs and pass it
+- into `projectBenchV2DrawerVisibility` for both active render projection and next-filter
+- drawer-opening projection without re-running row or Channel Flow evaluation.
+ */
+export function evaluateBenchV2Drawers({
   activeProductId,
   currentBaseline,
   currentProposedMap,
@@ -1750,15 +1230,34 @@ export function evaluateAndFilterBenchV2Drawers({
   currentApprovalsMap,
   currentKeepOriginalMap,
   currentScanProposalsMetaMap,
-  retainedFieldEditorsByProduct,
   lastSaveReport,
-  activeFilter,
   isRefChoicesBusy,
   isCurrentRefChoicesBoundAndFresh = undefined,
   drawerGroups = undefined,
   policyContext = null,
   allowClonePolicyHeldFields = undefined
 }) {
+  const safeProposedMap =
+    currentProposedMap && typeof currentProposedMap === "object"
+      ? currentProposedMap
+      : {};
+  const safeAiAlternativesMap =
+    currentAiAlternativesMap && typeof currentAiAlternativesMap === "object"
+      ? currentAiAlternativesMap
+      : {};
+  const safeApprovalsMap =
+    currentApprovalsMap && typeof currentApprovalsMap === "object"
+      ? currentApprovalsMap
+      : {};
+  const safeKeepOriginalMap =
+    currentKeepOriginalMap && typeof currentKeepOriginalMap === "object"
+      ? currentKeepOriginalMap
+      : {};
+  const safeScanProposalsMetaMap =
+    currentScanProposalsMetaMap && typeof currentScanProposalsMetaMap === "object"
+      ? currentScanProposalsMetaMap
+      : {};
+
   const effectivePolicyContext = buildContractPolicyContext(
     activeProductId,
     policyContext,
@@ -1776,12 +1275,11 @@ export function evaluateAndFilterBenchV2Drawers({
       ? getEffectiveDrawerGroups(effectivePolicyContext)
       : drawerGroups;
 
-  const activeRetainedEditorsMap = retainedFieldEditorsByProduct[activeProductId] || {};
   const activeSaveReportForCurrentProduct =
     lastSaveReport && lastSaveReport.productId === activeProductId ? lastSaveReport : null;
 
-  // Evaluate canonical multi-consumer Channel Flow missing-fact classification once
-  // per render pass for the bound product baseline (zero network calls, zero mutations).
+  // Evaluate canonical multi-consumer Channel Flow missing/unresolved-fact classification once
+  // per semantic evaluation for the bound product baseline (zero network calls, zero mutations).
   const canonicalFlowLookup = buildCanonicalChannelFlowLookupForBench({
     activeProductId,
     currentBaseline,
@@ -1795,15 +1293,18 @@ export function evaluateAndFilterBenchV2Drawers({
         productId: activeProductId,
         destinationKey: destKey,
         baselineSnapshot: currentBaseline,
-        proposedMapForProduct: currentProposedMap,
-        approvalsMapForProduct: currentApprovalsMap,
-        keepOriginalMapForProduct: currentKeepOriginalMap,
+        proposedMapForProduct: safeProposedMap,
+        approvalsMapForProduct: safeApprovalsMap,
+        keepOriginalMapForProduct: safeKeepOriginalMap,
         policyContext: effectivePolicyContext
       });
 
       const fieldContract = baseEval.contract;
+      const canonicalIdentity = `${fieldContract.owner}:${fieldContract.destinationKey}`;
+      const isHardwareField = isHardwareVisibilityFieldContract(fieldContract);
+
       const obs = baseEval.baselineObservation;
-      const rawPropEntry = currentProposedMap[destKey];
+      const rawPropEntry = safeProposedMap[destKey];
       const proposalOrigin =
         rawPropEntry && typeof rawPropEntry === "object" && rawPropEntry.origin === "AI"
           ? "AI"
@@ -1811,8 +1312,8 @@ export function evaluateAndFilterBenchV2Drawers({
             ? "Manual"
             : "None";
 
-      const heldAiAlternative = currentAiAlternativesMap[destKey] || null;
-      const scanProposalMeta = currentScanProposalsMetaMap[destKey] || null;
+      const heldAiAlternative = safeAiAlternativesMap[destKey] || null;
+      const scanProposalMeta = safeScanProposalsMetaMap[destKey] || null;
 
       const fidelityCheck =
         baseEval?.hasProposalKey && baseEval.proposedValue !== ""
@@ -1871,7 +1372,7 @@ export function evaluateAndFilterBenchV2Drawers({
         activeProductId
       });
 
-      const keepOrigRec = currentKeepOriginalMap?.[destKey] || null;
+      const keepOrigRec = safeKeepOriginalMap[destKey] || null;
       const rawUnstagedScanCandidateValue =
         !baseEval.hasProposalKey &&
         scanProposalMeta &&
@@ -1947,7 +1448,9 @@ export function evaluateAndFilterBenchV2Drawers({
         effectiveIsKeepOriginal || hasValidStagedProposal ? null : rawActionableScanMeta;
 
       const canonicalFlowFactEvaluation =
-        canonicalFlowLookup?.factEvaluationsByDestination.get(destKey) || null;
+        canonicalFlowLookup?.factEvaluationsByCanonicalId.get(canonicalIdentity) ||
+        canonicalFlowLookup?.factEvaluationsByDestination.get(destKey) ||
+        null;
       const overlappingRemedyCandidate =
         canonicalFlowLookup?.remedyCandidatesByDestination.get(destKey) || null;
 
@@ -1971,6 +1474,56 @@ export function evaluateAndFilterBenchV2Drawers({
         effectiveIsKeepOriginal || hasValidStagedProposal
           ? null
           : rawMissingApplicableFactMeta;
+
+      const rawUnresolvedApplicabilityMeta = missingApplicableFactMeta
+        ? null
+        : evaluateUnresolvedApplicabilityFactMeta({
+            contract: fieldContract,
+            baselineObservation: obs,
+            typeAndCompleteness: baseEval.typeAndCompleteness,
+            flowFactEvaluation: canonicalFlowFactEvaluation,
+            verifiedInLastSave,
+            isConfirmedCategoryIneligible,
+            policyContext: effectivePolicyContext,
+            activeProductId,
+            currentBaseline
+          });
+
+      const unresolvedApplicabilityMeta =
+        effectiveIsKeepOriginal || hasValidStagedProposal
+          ? null
+          : rawUnresolvedApplicabilityMeta;
+
+      // Delegate active missing/unresolved primary-prompt classification to the
+      // shared pure classifier in bench-v2.review-visibility.jsx.
+      const isProtectedAppData = Boolean(
+        fieldContract.batchStage === "PROTECTED_READ_ONLY" ||
+          fieldContract.writeCapability === "PROTECTED_NO_WRITE"
+      );
+      const isParkedExcluded = Boolean(
+        !isProtectedAppData &&
+          isContractRowLockedByParkedOrProtectedPolicy(
+            fieldContract,
+            effectivePolicyContext
+          )
+      );
+      const activeInputReviewState = resolveBenchV2ActiveInputReviewState({
+        missingApplicableFactMeta: missingApplicableFactMeta ?? null,
+        unresolvedApplicabilityMeta: unresolvedApplicabilityMeta ?? null,
+        isWritableInContext: fieldContract.isWritableInBatch1 === true,
+        isParkedExcluded,
+        isProtectedAppData,
+        isConfirmedCategoryIneligible: isConfirmedCategoryIneligible === true,
+        hasSaveErrorOrConflict: hasSaveErrorOrConflict === true,
+        hasProposalKey: Boolean(baseEval.hasProposalKey),
+        isKeepOriginal: Boolean(effectiveIsKeepOriginal),
+        isApproved: Boolean(baseEval.isApproved),
+        hasActionableUnresolvedScanCandidate: Boolean(actionableScanMeta)
+      });
+      const isActiveMissingApplicable =
+        activeInputReviewState.isActiveMissingApplicable;
+      const isActiveUnresolvedApplicability =
+        activeInputReviewState.isActiveUnresolvedApplicability;
 
       let effectiveConnectionStatus = baseEval.connectionStatus;
       let effectiveReviewStatus = baseEval.reviewStatus;
@@ -2026,9 +1579,9 @@ export function evaluateAndFilterBenchV2Drawers({
 
       // Keep `effectiveReviewStatus` and `effectiveStatusReason` faithful to the
       // active valid human/staged draft, exact approval, Keep Original decision,
-      // or unchanged baseline. Only promote `actionableScanMeta` or
-      // `missingApplicableFactMeta` when NO draft is staged (`!baseEval.hasProposalKey`)
-      // and Keep Original is not active.
+      // or unchanged baseline. Only promote `actionableScanMeta`,
+      // `missingApplicableFactMeta`, or `unresolvedApplicabilityMeta` when NO draft
+      // is staged (`!baseEval.hasProposalKey`) and Keep Original is not active.
       if (actionableScanMeta && !baseEval.hasProposalKey && !effectiveIsKeepOriginal) {
         if (!isCategoryIneligibleBlocked) {
           effectiveReviewStatus = actionableScanMeta.reviewStatusLabel;
@@ -2055,6 +1608,21 @@ export function evaluateAndFilterBenchV2Drawers({
           effectiveStatusReason = `${missingApplicableFactMeta.summaryText} | ${effectiveStatusReason}`;
         } else if (!effectiveStatusReason) {
           effectiveStatusReason = missingApplicableFactMeta.summaryText;
+        }
+      } else if (
+        unresolvedApplicabilityMeta &&
+        !baseEval.hasProposalKey &&
+        !effectiveIsKeepOriginal &&
+        !isCategoryIneligibleBlocked
+      ) {
+        effectiveReviewStatus = unresolvedApplicabilityMeta.reviewStatusLabel;
+        if (
+          effectiveStatusReason &&
+          !effectiveStatusReason.includes(unresolvedApplicabilityMeta.reason)
+        ) {
+          effectiveStatusReason = `${unresolvedApplicabilityMeta.summaryText} | ${effectiveStatusReason}`;
+        } else if (!effectiveStatusReason) {
+          effectiveStatusReason = unresolvedApplicabilityMeta.summaryText;
         }
       }
 
@@ -2097,12 +1665,17 @@ export function evaluateAndFilterBenchV2Drawers({
 
       const enrichedRow = {
         ...baseEval,
+        canonicalIdentity,
+        isHardwareField,
         isKeepOriginal: effectiveIsKeepOriginal,
         proposalOrigin,
         heldAiAlternative,
         scanProposalMeta,
         actionableScanMeta,
         missingApplicableFactMeta,
+        unresolvedApplicabilityMeta,
+        isActiveMissingApplicable,
+        isActiveUnresolvedApplicability,
         canonicalFlowFactEvaluation,
         hasSaveErrorOrConflict,
         fidelityCheck,
@@ -2115,23 +1688,21 @@ export function evaluateAndFilterBenchV2Drawers({
         isConfirmedCategoryIneligible
       };
 
-      const isEditorRetained = activeRetainedEditorsMap[destKey] === true;
-      const matchesCurrentFilter =
-        activeFilter === "All" ||
-        isEditorRetained ||
-        matchesBenchV2Filter(enrichedRow, activeFilter, effectivePolicyContext);
+      const needsReview = doesBenchV2RowNeedReview(
+        enrichedRow,
+        effectivePolicyContext
+      );
+      enrichedRow.needsReview = needsReview;
 
-      return {
-        ...enrichedRow,
-        isEditorRetained,
-        matchesCurrentFilter
-      };
+      return enrichedRow;
     });
 
-    const visibleRows =
-      activeFilter === "All"
-        ? evaluatedRows
-        : evaluatedRows.filter((r) => r.matchesCurrentFilter);
+    const drawerUniqueHardwareRows = deduplicateRowsByCanonicalIdentity(
+      evaluatedRows.filter((r) => r.isHardwareField)
+    );
+    const drawerHardwareNeedsReviewCount = drawerUniqueHardwareRows.filter(
+      (r) => r.needsReview
+    ).length;
 
     return {
       ...drawer,
@@ -2139,43 +1710,273 @@ export function evaluateAndFilterBenchV2Drawers({
         drawer.drawerId,
         effectivePolicyContext
       ),
-      evaluatedRows,
-      visibleRows
+      hardwareRowCount: drawerUniqueHardwareRows.length,
+      hardwareNeedsReviewCount: drawerHardwareNeedsReviewCount,
+      evaluatedRows
     };
   });
 
-  const visibleDrawerGroups =
-    activeFilter === "All"
-      ? evaluatedDrawerGroups
-      : evaluatedDrawerGroups.filter((d) => d.visibleRows.length > 0);
-
+  // Full pre-visibility evaluated row source — never truncated by `showHardwareFields`.
   const allEvaluatedRows = evaluatedDrawerGroups.flatMap((d) => d.evaluatedRows);
-  const totalVisibleFilteredRowCount = evaluatedDrawerGroups.reduce(
-    (acc, d) => acc + d.visibleRows.length,
-    0
-  );
-  const stagedProposalRows = allEvaluatedRows.filter((r) => r.hasProposalKey);
-  const validApprovedRows = allEvaluatedRows.filter(
+  const uniqueEvaluatedRows = deduplicateRowsByCanonicalIdentity(allEvaluatedRows);
+
+  const stagedProposalRows = uniqueEvaluatedRows.filter((r) => r.hasProposalKey);
+  const validApprovedRows = uniqueEvaluatedRows.filter(
     (r) => r.isApproved && r.fidelityCheck.faithful
   );
-  const keepOriginalRows = allEvaluatedRows.filter((r) => r.isKeepOriginal);
-  const missingApplicableRows = allEvaluatedRows.filter((r) =>
+  const keepOriginalRows = uniqueEvaluatedRows.filter((r) => r.isKeepOriginal);
+
+  const missingApplicableRows = uniqueEvaluatedRows.filter((r) =>
     Boolean(r.missingApplicableFactMeta)
   );
-  const heldAiAlternativesCount = Object.keys(currentAiAlternativesMap).length;
+  const unresolvedApplicabilityRows = uniqueEvaluatedRows.filter((r) =>
+    Boolean(r.unresolvedApplicabilityMeta)
+  );
+
+  // Explicit active-input counts over full owner-qualified deduplicated scope
+  // using the shared classifier results (preserving finite 0).
+  const activeMissingApplicableCount = uniqueEvaluatedRows.filter(
+    (r) => r.isActiveMissingApplicable === true
+  ).length;
+  const activeUnresolvedApplicabilityCount = uniqueEvaluatedRows.filter(
+    (r) => r.isActiveUnresolvedApplicability === true
+  ).length;
+
+  // Pre-visibility review union counts across unique owner-qualified destinations
+  // (overlapping reason buckets on a single row count once, never added together).
+  const needsReviewRows = uniqueEvaluatedRows.filter((r) => r.needsReview);
+  const hardwareEvaluatedRows = uniqueEvaluatedRows.filter((r) => r.isHardwareField);
+  const hardwareNeedsReviewRows = hardwareEvaluatedRows.filter((r) => r.needsReview);
+  const heldAiAlternativesCount = Object.keys(safeAiAlternativesMap).length;
 
   return {
-    activeRetainedEditorsMap,
+    activeProductId,
+    effectivePolicyContext,
     activeSaveReportForCurrentProduct,
     evaluatedDrawerGroups,
-    visibleDrawerGroups,
     allEvaluatedRows,
-    totalVisibleFilteredRowCount,
     stagedProposalRows,
     validApprovedRows,
     keepOriginalRows,
     missingApplicableRows,
+    missingApplicableCount: missingApplicableRows.length,
+    unresolvedApplicabilityRows,
+    unresolvedApplicabilityCount: unresolvedApplicabilityRows.length,
+    activeMissingApplicableCount,
+    activeUnresolvedApplicabilityCount,
+    needsReviewRows,
+    overallNeedsReviewCount: needsReviewRows.length,
+    hardwareEvaluatedRows,
+    hardwareNeedsReviewRows,
+    hardwareNeedsReviewCount: hardwareNeedsReviewRows.length,
     canonicalFlowSummaryCounts: canonicalFlowLookup?.summaryCounts || null,
     heldAiAlternativesCount
   };
+}
+
+/**
+- Pure presentation projection over an already-evaluated `evaluateBenchV2Drawers` result.
+- Applies `activeFilter`, `showHardwareFields`, and `retainedFieldEditorsByProduct`
+- without mutating `evaluation` or re-running any row, category, or Channel Flow evaluator.
+ */
+export function projectBenchV2DrawerVisibility({
+  evaluation,
+  activeFilter = "All",
+  showHardwareFields = true,
+  retainedFieldEditorsByProduct = null
+}) {
+  const effectiveShowHardwareFields = showHardwareFields !== false;
+  const normalizedFilter =
+    typeof activeFilter === "string" && activeFilter !== "" ? activeFilter : "All";
+
+  const activeProductId = evaluation?.activeProductId ?? null;
+  const activeRetainedEditorsMap =
+    activeProductId &&
+    retainedFieldEditorsByProduct &&
+    typeof retainedFieldEditorsByProduct === "object" &&
+    !Array.isArray(retainedFieldEditorsByProduct) &&
+    retainedFieldEditorsByProduct[activeProductId] &&
+    typeof retainedFieldEditorsByProduct[activeProductId] === "object"
+      ? retainedFieldEditorsByProduct[activeProductId]
+      : {};
+
+  const sourceDrawerGroups = Array.isArray(evaluation?.evaluatedDrawerGroups)
+    ? evaluation.evaluatedDrawerGroups
+    : [];
+
+  const projectedDrawerGroups = sourceDrawerGroups.map((drawer) => {
+    const sourceRows = Array.isArray(drawer.evaluatedRows)
+      ? drawer.evaluatedRows
+      : [];
+
+    const projectedEvaluatedRows = sourceRows.map((row) => {
+      const destKey = row.contract.destinationKey;
+      const isHiddenByHardwareToggle = Boolean(
+        row.isHardwareField && !effectiveShowHardwareFields
+      );
+      const isEditorRetained = activeRetainedEditorsMap[destKey] === true;
+      const matchesCurrentFilter =
+        normalizedFilter === "All" ||
+        isEditorRetained ||
+        matchesPreEvaluatedBenchV2Filter(row, normalizedFilter);
+
+      return {
+        ...row,
+        isHiddenByHardwareToggle,
+        isEditorRetained,
+        matchesCurrentFilter
+      };
+    });
+
+    const drawerHiddenHardwareRowCount = effectiveShowHardwareFields
+      ? 0
+      : typeof drawer.hardwareRowCount === "number"
+        ? drawer.hardwareRowCount
+        : deduplicateRowsByCanonicalIdentity(
+            projectedEvaluatedRows.filter(
+              (r) => r.isHardwareField && r.isHiddenByHardwareToggle
+            )
+          ).length;
+
+    // Hardware toggle ONLY suppresses presentation in `visibleRows` when OFF;
+    // `evaluatedRows` retains every row for review counts, telemetry, preflight, and Save.
+    const visibleRows = projectedEvaluatedRows.filter(
+      (r) =>
+        !r.isHiddenByHardwareToggle &&
+        (normalizedFilter === "All" || r.matchesCurrentFilter)
+    );
+
+    return {
+      ...drawer,
+      hiddenHardwareRowCount: drawerHiddenHardwareRowCount,
+      evaluatedRows: projectedEvaluatedRows,
+      visibleRows
+    };
+  });
+
+  const visibleDrawerGroups = projectedDrawerGroups.filter((d) =>
+    normalizedFilter === "All" && effectiveShowHardwareFields
+      ? true
+      : d.visibleRows.length > 0
+  );
+
+  const allEvaluatedRows = projectedDrawerGroups.flatMap((d) => d.evaluatedRows);
+  const totalVisibleFilteredRowCount = projectedDrawerGroups.reduce(
+    (acc, d) => acc + d.visibleRows.length,
+    0
+  );
+
+  const hardwareEvaluatedRows = Array.isArray(evaluation?.hardwareEvaluatedRows)
+    ? evaluation.hardwareEvaluatedRows
+    : [];
+  const hiddenHardwareRowCount = effectiveShowHardwareFields
+    ? 0
+    : hardwareEvaluatedRows.length;
+
+  return {
+    showHardwareFields: effectiveShowHardwareFields,
+    activeRetainedEditorsMap,
+    activeSaveReportForCurrentProduct:
+      evaluation?.activeSaveReportForCurrentProduct ?? null,
+    evaluatedDrawerGroups: projectedDrawerGroups,
+    visibleDrawerGroups,
+    allEvaluatedRows,
+    totalVisibleFilteredRowCount,
+    stagedProposalRows: Array.isArray(evaluation?.stagedProposalRows)
+      ? evaluation.stagedProposalRows
+      : [],
+    validApprovedRows: Array.isArray(evaluation?.validApprovedRows)
+      ? evaluation.validApprovedRows
+      : [],
+    keepOriginalRows: Array.isArray(evaluation?.keepOriginalRows)
+      ? evaluation.keepOriginalRows
+      : [],
+    missingApplicableRows: Array.isArray(evaluation?.missingApplicableRows)
+      ? evaluation.missingApplicableRows
+      : [],
+    missingApplicableCount:
+      typeof evaluation?.missingApplicableCount === "number"
+        ? evaluation.missingApplicableCount
+        : 0,
+    unresolvedApplicabilityRows: Array.isArray(evaluation?.unresolvedApplicabilityRows)
+      ? evaluation.unresolvedApplicabilityRows
+      : [],
+    unresolvedApplicabilityCount:
+      typeof evaluation?.unresolvedApplicabilityCount === "number"
+        ? evaluation.unresolvedApplicabilityCount
+        : 0,
+    activeMissingApplicableCount:
+      typeof evaluation?.activeMissingApplicableCount === "number" &&
+      Number.isFinite(evaluation.activeMissingApplicableCount)
+        ? evaluation.activeMissingApplicableCount
+        : 0,
+    activeUnresolvedApplicabilityCount:
+      typeof evaluation?.activeUnresolvedApplicabilityCount === "number" &&
+      Number.isFinite(evaluation.activeUnresolvedApplicabilityCount)
+        ? evaluation.activeUnresolvedApplicabilityCount
+        : 0,
+    needsReviewRows: Array.isArray(evaluation?.needsReviewRows)
+      ? evaluation.needsReviewRows
+      : [],
+    overallNeedsReviewCount:
+      typeof evaluation?.overallNeedsReviewCount === "number"
+        ? evaluation.overallNeedsReviewCount
+        : 0,
+    hardwareEvaluatedRows,
+    hardwareNeedsReviewRows: Array.isArray(evaluation?.hardwareNeedsReviewRows)
+      ? evaluation.hardwareNeedsReviewRows
+      : [],
+    hardwareNeedsReviewCount:
+      typeof evaluation?.hardwareNeedsReviewCount === "number"
+        ? evaluation.hardwareNeedsReviewCount
+        : 0,
+    hiddenHardwareRowCount,
+    canonicalFlowSummaryCounts: evaluation?.canonicalFlowSummaryCounts ?? null,
+    heldAiAlternativesCount:
+      typeof evaluation?.heldAiAlternativesCount === "number"
+        ? evaluation.heldAiAlternativesCount
+        : 0
+  };
+}
+
+export function evaluateAndFilterBenchV2Drawers({
+  activeProductId,
+  currentBaseline,
+  currentProposedMap,
+  currentAiAlternativesMap,
+  currentApprovalsMap,
+  currentKeepOriginalMap,
+  currentScanProposalsMetaMap,
+  retainedFieldEditorsByProduct,
+  lastSaveReport,
+  activeFilter,
+  isRefChoicesBusy,
+  isCurrentRefChoicesBoundAndFresh = undefined,
+  drawerGroups = undefined,
+  policyContext = null,
+  allowClonePolicyHeldFields = undefined,
+  showHardwareFields = true
+}) {
+  const evaluation = evaluateBenchV2Drawers({
+    activeProductId,
+    currentBaseline,
+    currentProposedMap,
+    currentAiAlternativesMap,
+    currentApprovalsMap,
+    currentKeepOriginalMap,
+    currentScanProposalsMetaMap,
+    lastSaveReport,
+    isRefChoicesBusy,
+    isCurrentRefChoicesBoundAndFresh,
+    drawerGroups,
+    policyContext,
+    allowClonePolicyHeldFields
+  });
+
+  return projectBenchV2DrawerVisibility({
+    evaluation,
+    activeFilter,
+    showHardwareFields,
+    retainedFieldEditorsByProduct
+  });
 }

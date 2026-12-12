@@ -151,15 +151,15 @@ export function splitUtf8CodePoints(text, maxBytesPerChunk = MAX_CHUNK_UTF8_BYTE
 }
 
 /**
- * Computes the exact UTF-16 code-unit step (1 or 2) and exact UTF-8 byte cost
- * inside a JSON-serialized string value (excluding the 2 outer `"` delimiters)
- * for the next Unicode scalar value or isolated surrogate at `str[index]`,
- * matching V8/ECMA-262 `JSON.stringify` RFC 8259 escaping rules:
- * - Short escapes (`"`, `\`, `\b`, `\f`, `\n`, `\r`, `\t`): 2 content bytes.
- * - Remaining ASCII control chars (`0x00..0x1F`): 6 content bytes (`\u00XX`).
- * - Isolated (unpaired) UTF-16 surrogates (`0xD800..0xDFFF`): 6 content bytes (`\udxxx`).
- * - Paired astral code points (`U+10000..U+10FFFF`): 2 code units, 4 UTF-8 bytes.
- * - Other BMP code points: 1 byte (`<= 0x7F`), 2 bytes (`<= 0x7FF`), or 3 bytes (`<= 0xFFFF`).
+- Computes the exact UTF-16 code-unit step (1 or 2) and exact UTF-8 byte cost
+- inside a JSON-serialized string value (excluding the 2 outer `"` delimiters)
+- for the next Unicode scalar value or isolated surrogate at `str[index]`,
+- matching V8/ECMA-262 `JSON.stringify` RFC 8259 escaping rules:
+- - Short escapes (`"`, `\`, `\b`, `\f`, `\n`, `\r`, `\t`): 2 content bytes.
+- - Remaining ASCII control chars (`0x00..0x1F`): 6 content bytes (`\u00XX`).
+- - Isolated (unpaired) UTF-16 surrogates (`0xD800..0xDFFF`): 6 content bytes (`\udxxx`).
+- - Paired astral code points (`U+10000..U+10FFFF`): 2 code units, 4 UTF-8 bytes.
+- - Other BMP code points: 1 byte (`<= 0x7F`), 2 bytes (`<= 0x7FF`), or 3 bytes (`<= 0xFFFF`).
  */
 export function measureJsonEscapedNextSymbol(str, index) {
   const firstUnit = str.charCodeAt(index);
@@ -209,9 +209,9 @@ export function measureJsonEscapedNextSymbol(str, index) {
 }
 
 /**
- * Returns the exact UTF-8 byte length of `str` as serialized inside a JSON
- * string value (excluding the two surrounding `"` quotes), i.e.,
- * `utf8ByteLength(JSON.stringify(str)) - 2`.
+- Returns the exact UTF-8 byte length of `str` as serialized inside a JSON
+- string value (excluding the two surrounding `"` quotes), i.e.,
+- `utf8ByteLength(JSON.stringify(str)) - 2`.
  */
 export function jsonEscapedContentUtf8Bytes(str) {
   if (typeof str !== "string" || str.length === 0) {
@@ -227,18 +227,18 @@ export function jsonEscapedContentUtf8Bytes(str) {
 }
 
 /**
- * Splits `text` on Unicode scalar / isolated-surrogate boundaries so that EVERY
- * chunk's JSON-escaped content UTF-8 byte length is `<= maxEscapedContentBytes`
- * (and optionally its raw UTF-8 byte length is `<= maxRawUtf8Bytes` when finite).
+- Splits `text` on Unicode scalar / isolated-surrogate boundaries so that EVERY
+- chunk's JSON-escaped content UTF-8 byte length is `<= maxEscapedContentBytes`
+- (and optionally its raw UTF-8 byte length is `<= maxRawUtf8Bytes` when finite).
  *
- * - Never guesses character minimum widths: checks the actual next symbol's
- *   `escapedUtf8Bytes` (1, 2, 3, 4, or 6 bytes) against `maxEscapedContentBytes`.
- * - Handles `text === ""` honestly via `preserveEmptyStringChunk`: when `false`
- *   (default for cache storage where empty text produces `[]`), returns `[]` if
- *   `maxEscapedContentBytes >= 0`; when `true` (if an envelope carries `text: ""`),
- *   returns `[""]` iff `maxEscapedContentBytes >= 0`.
- * - Rejects with `{ ok: false, code: "metadata_exceeds_response_ceiling" }` ONLY
- *   when `maxEscapedContentBytes < 0` or an actual symbol in `text` cannot fit.
+- - Never guesses character minimum widths: checks the actual next symbol's
+-   `escapedUtf8Bytes` (1, 2, 3, 4, or 6 bytes) against `maxEscapedContentBytes`.
+- - Handles `text === ""` honestly via `preserveEmptyStringChunk`: when `false`
+-   (default for cache storage where empty text produces `[]`), returns `[]` if
+-   `maxEscapedContentBytes >= 0`; when `true` (if an envelope carries `text: ""`),
+-   returns `[""]` iff `maxEscapedContentBytes >= 0`.
+- - Rejects with `{ ok: false, code: "metadata_exceeds_response_ceiling" }` ONLY
+-   when `maxEscapedContentBytes < 0` or an actual symbol in `text` cannot fit.
  */
 export function splitJsonEscapedUtf8Chunks(
   text,
@@ -353,23 +353,23 @@ function maxDecimalMagnitudeForDigits(value) {
 }
 
 /**
- * Terminating fixed-point envelope-aware chunk planner shared by organized views
- * and precomputed cache chunk builders (`reportChunks` and `uiAuditChunks`).
+- Terminating fixed-point envelope-aware chunk planner shared by organized views
+- and precomputed cache chunk builders (`reportChunks` and `uiAuditChunks`).
  *
- * Given:
- * - `text`: full string to split losslessly into 1..N chunks (or "" -> [] / [""]).
- * - `buildProbeEnvelope(counterBounds)`: callback returning the COMPLETE actual
- *   JSON response envelope for this exact record/view with `text: ""`, populated
- *   with exact immutable record strings, defensible mutable live-pin bounds
- *   (`isHistoricalSuperseded: false`, `supersededByRevision: Number.MAX_SAFE_INTEGER`,
- *   `pinExpiresAt: "+999999-12-31T23:59:59.999Z"` when `isLiveBenchState`), and
- *   the current upper-bound integers for `chunkIndex`, `chunkCount`,
- *   `chunkUtf8Bytes`, `totalUtf8Bytes`, `hasMoreChunks: false`, and `nextChunkIndex`.
+- Given:
+- - `text`: full string to split losslessly into 1..N chunks (or "" -> [] / [""]).
+- - `buildProbeEnvelope(counterBounds)`: callback returning the COMPLETE actual
+-   JSON response envelope for this exact record/view with `text: ""`, populated
+-   with exact immutable record strings, defensible mutable live-pin bounds
+-   (`isHistoricalSuperseded: false`, `supersededByRevision: Number.MAX_SAFE_INTEGER`,
+-   `pinExpiresAt: "+999999-12-31T23:59:59.999Z"` when `isLiveBenchState`), and
+-   the current upper-bound integers for `chunkIndex`, `chunkCount`,
+-   `chunkUtf8Bytes`, `totalUtf8Bytes`, `hasMoreChunks: false`, and `nextChunkIndex`.
  *
- * Guarantees termination in `<= 4` iterations because tightening or relaxing
- * digit widths of `chunkCount` (`1..text.length + 1`) is monotonic over at most
- * `1..7` decimal digits (`text.length <= 1,048,576`), and verifies every resulting
- * chunk against `MAX_RESPONSE_UTF8_BYTES` (`3500`) using exact `JSON.stringify`.
+- Guarantees termination in `<= 4` iterations because tightening or relaxing
+- digit widths of `chunkCount` (`1..text.length + 1`) is monotonic over at most
+- `1..7` decimal digits (`text.length <= 1,048,576`), and verifies every resulting
+- chunk against `MAX_RESPONSE_UTF8_BYTES` (`3500`) using exact `JSON.stringify`.
  */
 export function buildEnvelopeBoundedTextChunks({
   text,
@@ -560,11 +560,11 @@ export function buildEnvelopeBoundedTextChunks({
 }
 
 /**
- * Returns defensible upper-bound values for mutable live-bench read-pin and
- * supersession fields so chunk boundaries computed at write time or initial
- * organized-view read time NEVER overflow `3500` bytes if the record is later
- * pinned (`pinExpiresAt` ISO string) and superseded (`supersededByRevision`
- * positive safe integer).
+- Returns defensible upper-bound values for mutable live-bench read-pin and
+- supersession fields so chunk boundaries computed at write time or initial
+- organized-view read time NEVER overflow `3500` bytes if the record is later
+- pinned (`pinExpiresAt` ISO string) and superseded (`supersededByRevision`
+- positive safe integer).
  */
 export function getMutableLivePinEnvelopeBounds() {
   return {
@@ -691,6 +691,13 @@ export function evaluateFieldAttentionFlags(key, fieldObj, saveEvidence) {
       statusHolds.registryRole === "EXCLUDED_INPUT"
   );
 
+  const isProtectedAppData = Boolean(
+    fieldObj?.isProtectedAppData ||
+      statusHolds.isProtectedAppData ||
+      fieldObj?.registryRole === "PROTECTED_DATA" ||
+      statusHolds.registryRole === "PROTECTED_DATA"
+  );
+
   const isDisplayPlaceholder = Boolean(
     evalBase.isDisplayOnlyPlaceholderOrNa || statusHolds.isImageAltCapabilityPlaceholder
   );
@@ -716,6 +723,11 @@ export function evaluateFieldAttentionFlags(key, fieldObj, saveEvidence) {
     typeof statusHolds.fieldStatus === "string" ? statusHolds.fieldStatus.trim() : "";
   const proposalStatus =
     typeof working.proposalStatus === "string" ? working.proposalStatus.trim() : "";
+
+  const isCategoryIneligible = Boolean(
+    statusHolds.categoryEligibilityStatus === "category_ineligible" ||
+      fieldStatus === "Ineligible for product category"
+  );
 
   const isKeepOriginal = Boolean(
     !isParkedExcluded &&
@@ -847,12 +859,50 @@ export function evaluateFieldAttentionFlags(key, fieldObj, saveEvidence) {
   const isUnverifiedProposal =
     !isParkedExcluded && !isKeepOriginal && fieldStatus === "Unverified proposal";
 
+  // Explicit active unstaged blank-review reasons (never inferred from bare truthy metadata
+  // objects, never resurrecting parked/protected/ineligible/resolved rows, and never inflating
+  // isEffectiveProposedChange).
+  const isEligibleForUnstagedBlankReview = Boolean(
+    !isParkedExcluded &&
+      !isProtectedAppData &&
+      !isCategoryIneligible &&
+      !isKeepOriginal &&
+      !isExplicitlyApproved &&
+      !isContentPreApproved &&
+      !isEffectiveProposedChange
+  );
+
+  const hasExplicitActiveMissingApplicableFlag =
+    working.missingApplicableFact === true ||
+    (isPlainObject(working.missingApplicableFact) &&
+      working.missingApplicableFact.isMissingApplicable === true);
+
+  const hasExplicitActiveUnresolvedApplicabilityFlag =
+    working.unresolvedApplicability === true ||
+    (isPlainObject(working.unresolvedApplicability) &&
+      working.unresolvedApplicability.isUnresolvedApplicability === true);
+
+  const isActiveMissingApplicable = Boolean(
+    isEligibleForUnstagedBlankReview &&
+      (fieldStatus === "Missing applicable input" ||
+        hasExplicitActiveMissingApplicableFlag)
+  );
+
+  const isActiveUnresolvedApplicability = Boolean(
+    isEligibleForUnstagedBlankReview &&
+      !isActiveMissingApplicable &&
+      (fieldStatus === "Blank (applicability unconfirmed)" ||
+        hasExplicitActiveUnresolvedApplicabilityFlag)
+  );
+
   // Clean Keep-Original, clean Approved, clean Content-Pre-Approved, and clean Parked rows do NOT need review
   const needsReview = Boolean(
     hasGenuineSaveOrApiError ||
       (!isParkedExcluded &&
         !isKeepOriginal &&
         (isRequiredMissing ||
+          isActiveMissingApplicable ||
+          isActiveUnresolvedApplicability ||
           isUnverifiedProposal ||
           hasConflict ||
           isBlockedWhenRelevant ||
@@ -864,7 +914,8 @@ export function evaluateFieldAttentionFlags(key, fieldObj, saveEvidence) {
 
   // Actionable for the review view: includes active proposals, approved/pre-approved writes,
   // keep-original decisions (so rejected suggestions and retained baselines remain inspectable),
-  // manual edits, genuine conflicts/blocks, and submitted items, while excluding clean untouched parked/blank rows.
+  // manual edits, genuine conflicts/blocks, active missing/unresolved blank review items, and
+  // submitted items, while excluding clean untouched parked/blank rows.
   const isActionableForReview = Boolean(
     isEffectiveProposedChange ||
       isKeepOriginal ||
@@ -889,6 +940,8 @@ export function evaluateFieldAttentionFlags(key, fieldObj, saveEvidence) {
     hasConflict,
     hasHoldFlag: hasTechnicalOrContractHoldFlag,
     isBlockedWhenRelevant,
+    isActiveMissingApplicable,
+    isActiveUnresolvedApplicability,
     needsReview,
     isActionableForReview,
     inSaveBlocked,
@@ -1029,6 +1082,15 @@ export function buildIndexViewData(record, snapshot) {
   const orderedDrawers = buildOrderedDrawersList(snapshot, record);
   const compactAuditSummary = extractCompactUiAuditSummary(record);
 
+  // Invocation-local reuse preserves repeated virtual drawer memberships.
+  const attentionFlagsByKey = new Map();
+  const getAttentionFlags = (key, fieldObj) => {
+    if (!attentionFlagsByKey.has(key)) {
+      attentionFlagsByKey.set(key, evaluateFieldAttentionFlags(key, fieldObj, saveEvidence));
+    }
+    return attentionFlagsByKey.get(key);
+  };
+
   const drawerSummaries = orderedDrawers.map((d) => {
     let proposed = 0;
     let approved = 0;
@@ -1037,6 +1099,8 @@ export function buildIndexViewData(record, snapshot) {
     let blocked = 0;
     let conflicts = 0;
     let needsReview = 0;
+    let missingApplicable = 0;
+    let unresolvedApplicability = 0;
     let parkedExcluded = 0;
 
     for (let i = 0; i < d.fieldKeys.length; i += 1) {
@@ -1045,7 +1109,7 @@ export function buildIndexViewData(record, snapshot) {
       if (!isPlainObject(fieldObj)) {
         continue;
       }
-      const flags = evaluateFieldAttentionFlags(k, fieldObj, saveEvidence);
+      const flags = getAttentionFlags(k, fieldObj);
       if (flags.isParkedExcluded) parkedExcluded += 1;
       if (flags.isEffectiveProposedChange) proposed += 1;
       if (flags.isExplicitlyApproved) approved += 1;
@@ -1054,6 +1118,8 @@ export function buildIndexViewData(record, snapshot) {
       if (flags.isBlockedWhenRelevant) blocked += 1;
       if (flags.hasConflict) conflicts += 1;
       if (flags.needsReview) needsReview += 1;
+      if (flags.isActiveMissingApplicable) missingApplicable += 1;
+      if (flags.isActiveUnresolvedApplicability) unresolvedApplicability += 1;
     }
 
     return {
@@ -1068,6 +1134,8 @@ export function buildIndexViewData(record, snapshot) {
         blocked,
         conflicts,
         needsReview,
+        ...(missingApplicable > 0 ? { missingApplicable } : {}),
+        ...(unresolvedApplicability > 0 ? { unresolvedApplicability } : {}),
         ...(parkedExcluded > 0 ? { parkedExcluded } : {}),
       },
     };
@@ -1081,6 +1149,8 @@ export function buildIndexViewData(record, snapshot) {
   let totalBlocked = 0;
   let totalConflicts = 0;
   let totalNeedsReview = 0;
+  let totalMissingApplicable = 0;
+  let totalUnresolvedApplicability = 0;
   let totalParkedExcluded = 0;
 
   for (let i = 0; i < allFieldKeys.length; i += 1) {
@@ -1089,7 +1159,7 @@ export function buildIndexViewData(record, snapshot) {
     if (!isPlainObject(fieldObj)) {
       continue;
     }
-    const flags = evaluateFieldAttentionFlags(k, fieldObj, saveEvidence);
+    const flags = getAttentionFlags(k, fieldObj);
     if (flags.isParkedExcluded) totalParkedExcluded += 1;
     if (flags.isEffectiveProposedChange) totalProposed += 1;
     if (flags.isExplicitlyApproved) totalApproved += 1;
@@ -1098,6 +1168,8 @@ export function buildIndexViewData(record, snapshot) {
     if (flags.isBlockedWhenRelevant) totalBlocked += 1;
     if (flags.hasConflict) totalConflicts += 1;
     if (flags.needsReview) totalNeedsReview += 1;
+    if (flags.isActiveMissingApplicable) totalMissingApplicable += 1;
+    if (flags.isActiveUnresolvedApplicability) totalUnresolvedApplicability += 1;
   }
 
   return {
@@ -1123,6 +1195,8 @@ export function buildIndexViewData(record, snapshot) {
       blocked: totalBlocked,
       conflicts: totalConflicts,
       needsReview: totalNeedsReview,
+      missingApplicable: totalMissingApplicable,
+      unresolvedApplicability: totalUnresolvedApplicability,
     },
     drawers: drawerSummaries,
   };
@@ -1243,6 +1317,8 @@ export function buildReviewViewData(snapshot, record = null) {
   let conflictCount = 0;
   let blockedOrHoldCount = 0;
   let needsReviewCount = 0;
+  let missingApplicableCount = 0;
+  let unresolvedApplicabilityCount = 0;
   let parkedExcludedTotalCount = 0;
 
   for (let i = 0; i < orderedKeys.length; i += 1) {
@@ -1267,6 +1343,8 @@ export function buildReviewViewData(snapshot, record = null) {
     if (flags.hasConflict) conflictCount += 1;
     if (flags.isBlockedWhenRelevant) blockedOrHoldCount += 1;
     if (flags.needsReview) needsReviewCount += 1;
+    if (flags.isActiveMissingApplicable) missingApplicableCount += 1;
+    if (flags.isActiveUnresolvedApplicability) unresolvedApplicabilityCount += 1;
 
     const rawBase = isPlainObject(fieldObj.rawStoredBaseline)
       ? fieldObj.rawStoredBaseline
@@ -1302,6 +1380,21 @@ export function buildReviewViewData(snapshot, record = null) {
     if (statusHolds.isChannelFlagReadOnly) holdFlags.push("channelFlagReadOnly");
     if (flags.inSaveBlocked) holdFlags.push("blockedInLastRepair");
 
+    const projectedReviewStatus =
+      typeof statusHolds.reviewStatus === "string" && statusHolds.reviewStatus.trim() !== ""
+        ? statusHolds.reviewStatus.trim()
+        : null;
+
+    const activeMissingApplicableMeta =
+      flags.isActiveMissingApplicable && isPlainObject(working.missingApplicableFact)
+        ? working.missingApplicableFact
+        : null;
+
+    const activeUnresolvedApplicabilityMeta =
+      flags.isActiveUnresolvedApplicability && isPlainObject(working.unresolvedApplicability)
+        ? working.unresolvedApplicability
+        : null;
+
     items.push({
       key: k,
       targetKey: fieldObj.targetKey || k,
@@ -1317,6 +1410,7 @@ export function buildReviewViewData(snapshot, record = null) {
         (flags.isParkedExcluded ? "EXCLUDED_INPUT" : "PRIMARY_CANDIDATE_DESTINATION"),
       isParkedExcluded: flags.isParkedExcluded,
       fieldStatus: statusHolds.fieldStatus || null,
+      reviewStatus: projectedReviewStatus,
       applicability: statusHolds.applicability || null,
       rawBaselineEvidenceAvailable: Boolean(rawBase.evidenceAvailable),
       rawBaselineExists: Boolean(rawBase.exists),
@@ -1332,6 +1426,14 @@ export function buildReviewViewData(snapshot, record = null) {
       isContentPreApproved: Boolean(working.isContentPreApproved),
       preApprovalReason: working.preApprovalReason || null,
       contentNeedsReview: flags.needsReview,
+      isMissingApplicable: flags.isActiveMissingApplicable,
+      isUnresolvedApplicability: flags.isActiveUnresolvedApplicability,
+      ...(activeMissingApplicableMeta
+        ? { missingApplicableFact: activeMissingApplicableMeta }
+        : {}),
+      ...(activeUnresolvedApplicabilityMeta
+        ? { unresolvedApplicability: activeUnresolvedApplicabilityMeta }
+        : {}),
       source: working.source || null,
       stage: working.stage || null,
       isBlocked: flags.isBlockedWhenRelevant,
@@ -1361,6 +1463,8 @@ export function buildReviewViewData(snapshot, record = null) {
       conflicts: conflictCount,
       blockedOrHeld: blockedOrHoldCount,
       needsReview: needsReviewCount,
+      missingApplicable: missingApplicableCount,
+      unresolvedApplicability: unresolvedApplicabilityCount,
     },
     saveVerificationSummary: {
       hasRepairAttemptInSession: Boolean(saveEvidence.hasRepairAttemptInSession),

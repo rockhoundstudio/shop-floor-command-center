@@ -266,6 +266,13 @@ function parseIsoMsSafe(isoStr) {
   return Number.isFinite(ms) ? ms : null;
 }
 
+function formatOptionalReviewCountDisplay(rawCount, fallbackLabel = "pending") {
+  if (typeof rawCount === "number" && Number.isFinite(rawCount) && rawCount >= 0) {
+    return String(rawCount);
+  }
+  return fallbackLabel;
+}
+
 function deriveSidekickSyncPresentation({
   syncStatus,
   isCurrentBaselineBoundToActiveProduct,
@@ -486,8 +493,58 @@ export function BenchV2HeaderAndBannersView({
   handleJsonDraftFileSelect = null,
   handleApplyPastedJsonDraftPacket = null,
   handleClearJsonImportPasteText = null,
-  handleDismissJsonImportReport = null
+  handleDismissJsonImportReport = null,
+  // Optional controlled hardware visibility & review count props (safe backward-compatible defaults)
+  showHardwareFields = true,
+  onToggleShowHardwareFields = null,
+  overallNeedsReviewCount = null,
+  hardwareNeedsReviewCount = null,
+  missingApplicableCount = null,
+  unresolvedApplicabilityCount = null,
+  hiddenHardwareRowCount = null,
+  onSelectFilterAndOpenNextDrawer = null
 }) {
+  const isHardwareFieldsShown = showHardwareFields !== false;
+  const hasHardwareToggleCallback = typeof onToggleShowHardwareFields === "function";
+
+  const hasOverallNeedsReview =
+    typeof overallNeedsReviewCount === "number" &&
+    Number.isFinite(overallNeedsReviewCount) &&
+    overallNeedsReviewCount >= 0;
+  const hasHardwareNeedsReview =
+    typeof hardwareNeedsReviewCount === "number" &&
+    Number.isFinite(hardwareNeedsReviewCount) &&
+    hardwareNeedsReviewCount >= 0;
+  const hasMissingApplicable =
+    typeof missingApplicableCount === "number" &&
+    Number.isFinite(missingApplicableCount) &&
+    missingApplicableCount >= 0;
+  const hasUnresolvedApplicability =
+    typeof unresolvedApplicabilityCount === "number" &&
+    Number.isFinite(unresolvedApplicabilityCount) &&
+    unresolvedApplicabilityCount >= 0;
+  const hasHiddenHardwareCount =
+    typeof hiddenHardwareRowCount === "number" &&
+    Number.isFinite(hiddenHardwareRowCount) &&
+    hiddenHardwareRowCount >= 0;
+
+  const hardwareNeedsReviewDisplay = formatOptionalReviewCountDisplay(
+    hardwareNeedsReviewCount,
+    "pending"
+  );
+  const overallNeedsReviewDisplay = formatOptionalReviewCountDisplay(
+    overallNeedsReviewCount,
+    "pending"
+  );
+  const missingApplicableDisplay = formatOptionalReviewCountDisplay(
+    missingApplicableCount,
+    "pending"
+  );
+  const unresolvedApplicabilityDisplay = formatOptionalReviewCountDisplay(
+    unresolvedApplicabilityCount,
+    "pending"
+  );
+
   const hasJsonImportWiring = Boolean(
     typeof setIsJsonImportPanelOpen === "function" &&
       typeof setJsonImportPasteText === "function" &&
@@ -583,6 +640,26 @@ export function BenchV2HeaderAndBannersView({
   const isValidatePasteButtonDisabled = Boolean(
     isJsonImportControlDisabled || safePasteText.trim() === ""
   );
+
+  const handleFilterSelectChange = (e) => {
+    const nextFilterVal = e?.target?.value ?? "All";
+    if (typeof setActiveFilter === "function") {
+      setActiveFilter(nextFilterVal);
+    }
+    if (typeof onSelectFilterAndOpenNextDrawer === "function") {
+      onSelectFilterAndOpenNextDrawer(nextFilterVal);
+    }
+  };
+
+  const handleHardwareToggleChange = (e) => {
+    if (!hasHardwareToggleCallback) return;
+    onToggleShowHardwareFields(Boolean(e?.target?.checked));
+  };
+
+  const handleRevealHardwareFieldsClick = () => {
+    if (!hasHardwareToggleCallback) return;
+    onToggleShowHardwareFields(true);
+  };
 
   return (
     <>
@@ -702,6 +779,115 @@ export function BenchV2HeaderAndBannersView({
                 </span>
               )}
             </div>
+
+            {/* TRUTHFUL PRE-VISIBILITY REVIEW SUMMARY & ALWAYS-VISIBLE HARDWARE REVIEW INDICATOR */}
+            <div
+              aria-label="Review Summary and Hardware Review Indicator"
+              style={{
+                marginTop: "8px",
+                display: "flex",
+                flexWrap: "wrap",
+                alignItems: "center",
+                gap: "8px",
+                fontSize: "14px",
+                color: "#1e293b"
+              }}
+            >
+              <span
+                role="status"
+                aria-live="polite"
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  padding: "3px 10px",
+                  borderRadius: "999px",
+                  fontWeight: 700,
+                  backgroundColor:
+                    hasHardwareNeedsReview && hardwareNeedsReviewCount > 0
+                      ? "#fff7ed"
+                      : "#f1f5f9",
+                  color:
+                    hasHardwareNeedsReview && hardwareNeedsReviewCount > 0
+                      ? "#9a3412"
+                      : "#334155",
+                  border:
+                    hasHardwareNeedsReview && hardwareNeedsReviewCount > 0
+                      ? "1px solid #fdba74"
+                      : "1px solid #cbd5e1"
+                }}
+              >
+                {`Hardware: ${hardwareNeedsReviewDisplay} needs review`}
+              </span>
+
+              <span>
+                Overall needs review (pre-visibility union):{" "}
+                <strong>{overallNeedsReviewDisplay}</strong>
+                {!hasOverallNeedsReview ? " (pending filter counts)" : ""}
+              </span>
+              <span>&bull;</span>
+              <span>
+                Missing applicable: <strong>{missingApplicableDisplay}</strong>
+                {!hasMissingApplicable ? " (pending filter counts)" : ""}
+              </span>
+              <span>&bull;</span>
+              <span>
+                Applicability unresolved: <strong>{unresolvedApplicabilityDisplay}</strong>
+                {!hasUnresolvedApplicability ? " (pending filter counts)" : ""}
+              </span>
+            </div>
+
+            <div style={{ marginTop: "4px", fontSize: "13px", color: "#475569" }}>
+              Review counts reflect unique evaluated destinations across overlapping reasons
+              (not an additive partition) and remain active even when work is pending or
+              hardware fields are hidden.
+            </div>
+
+            {!isHardwareFieldsShown && (
+              <div
+                role="status"
+                style={{
+                  marginTop: "8px",
+                  padding: "8px 12px",
+                  borderRadius: "8px",
+                  backgroundColor: "#fffbeb",
+                  border: "1px solid #d97706",
+                  color: "#78350f",
+                  fontSize: "14px",
+                  fontWeight: 600,
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  gap: "10px"
+                }}
+              >
+                <span>
+                  Hardware fields are currently <strong>HIDDEN</strong> in display
+                  {hasHiddenHardwareCount
+                    ? ` (${hiddenHardwareRowCount} hardware row${hiddenHardwareRowCount === 1 ? "" : "s"} hidden; ${hardwareNeedsReviewDisplay} hardware need${hardwareNeedsReviewCount === 1 ? "" : "s"} review)`
+                    : ` (${hardwareNeedsReviewDisplay} hardware need${hardwareNeedsReviewCount === 1 ? "" : "s"} review)`}
+                  . Underlying values, applicability, drafts, approvals, Keep Original, and
+                  saveability are unchanged.
+                </span>
+                {hasHardwareToggleCallback && (
+                  <button
+                    type="button"
+                    onClick={handleRevealHardwareFieldsClick}
+                    style={{
+                      padding: "4px 12px",
+                      fontSize: "13px",
+                      fontWeight: 700,
+                      backgroundColor: "#ffffff",
+                      color: "#0f172a",
+                      border: "1px solid #b45309",
+                      borderRadius: "6px",
+                      cursor: "pointer"
+                    }}
+                  >
+                    Show Hardware Fields
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           <div style={{ display: "flex", flexWrap: "wrap", gap: "12px", alignItems: "center" }}>
@@ -1616,7 +1802,7 @@ export function BenchV2HeaderAndBannersView({
           )}
         </div>
 
-        {/* RESTORED TAB 3 DRAWER FILTER BAR + DRAWER EXPAND/COLLAPSE CONTROLS */}
+        {/* RESTORED TAB 3 DRAWER FILTER BAR + HARDWARE VISIBILITY CONTROL + DRAWER EXPAND/COLLAPSE CONTROLS */}
         <div
           style={{
             marginTop: "16px",
@@ -1634,7 +1820,7 @@ export function BenchV2HeaderAndBannersView({
               display: "flex",
               flexWrap: "wrap",
               alignItems: "center",
-              gap: "10px"
+              gap: "12px"
             }}
           >
             <label
@@ -1648,7 +1834,7 @@ export function BenchV2HeaderAndBannersView({
               id="bench-v2-field-filter"
               aria-label="Filter Fields"
               value={activeFilter}
-              onChange={(e) => setActiveFilter(e.target.value)}
+              onChange={handleFilterSelectChange}
               style={{
                 padding: "8px 12px",
                 fontSize: "16px",
@@ -1666,6 +1852,37 @@ export function BenchV2HeaderAndBannersView({
                 </option>
               ))}
             </select>
+
+            <label
+              htmlFor="bench-v2-show-hardware-fields-checkbox"
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "8px",
+                padding: "6px 12px",
+                fontSize: "15px",
+                fontWeight: 600,
+                backgroundColor: "#f8fafc",
+                color: hasHardwareToggleCallback ? "#0f172a" : "#475569",
+                border: "1px solid #64748b",
+                borderRadius: "8px",
+                cursor: hasHardwareToggleCallback ? "pointer" : "default"
+              }}
+            >
+              <input
+                id="bench-v2-show-hardware-fields-checkbox"
+                type="checkbox"
+                checked={isHardwareFieldsShown}
+                disabled={!hasHardwareToggleCallback}
+                onChange={handleHardwareToggleChange}
+                style={{
+                  width: "16px",
+                  height: "16px",
+                  cursor: hasHardwareToggleCallback ? "pointer" : "not-allowed"
+                }}
+              />
+              <span>Show hardware fields</span>
+            </label>
 
             {activeFilter !== "All" && (
               <button
@@ -1689,6 +1906,9 @@ export function BenchV2HeaderAndBannersView({
             <span style={{ fontSize: "15px", color: "#334155" }}>
               Showing <strong>{totalVisibleFilteredRowCount}</strong> of{" "}
               <strong>{allEvaluatedRowsCount}</strong> fields
+              {!isHardwareFieldsShown && hasHiddenHardwareCount
+                ? ` (${hiddenHardwareRowCount} hardware hidden in presentation)`
+                : ""}
             </span>
           </div>
 
@@ -1730,7 +1950,7 @@ export function BenchV2HeaderAndBannersView({
           single-variant <code>mm-google-shopping.age_group</code>, <code>condition</code>,
           and <code>gender</code> (PRODUCTVARIANT) are wired when single-variant readiness
           passes, while <code>mm-google-shopping.custom_product</code> remains held. Across
-          the drawers, all 17 retained <code>shopify.*</code> reference attributes (including{" "}
+          the drawers, all 15 retained <code>shopify.*</code> reference attributes (including{" "}
           <code>shopify.jewelry-type</code>, <code>shopify.material</code>, and{" "}
           <code>shopify.color-pattern</code>) are connected with automatic read-only
           reference choice loading, product category constraint eligibility, and verified

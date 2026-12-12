@@ -223,7 +223,16 @@ export function BenchV2WorkspaceView({
   handleAcceptAiAlternative,
   handleDismissAiAlternative,
   handleToggleApproval,
-  handleToggleKeepOriginal
+  handleToggleKeepOriginal,
+  // Optional root-owned hardware visibility & review count props (safe backward-compatible defaults)
+  showHardwareFields = true,
+  onToggleShowHardwareFields = null,
+  overallNeedsReviewCount = null,
+  hardwareNeedsReviewCount = null,
+  missingApplicableCount = null,
+  unresolvedApplicabilityCount = null,
+  hiddenHardwareRowCount = null,
+  onSelectFilterAndOpenNextDrawer = null
 }) {
   const {
     isCleanNonErrorSaveOrPreflightOutcome,
@@ -334,6 +343,14 @@ export function BenchV2WorkspaceView({
           handleApplyPastedJsonDraftPacket={handleApplyPastedJsonDraftPacket}
           handleClearJsonImportPasteText={handleClearJsonImportPasteText}
           handleDismissJsonImportReport={handleDismissJsonImportReport}
+          showHardwareFields={showHardwareFields}
+          onToggleShowHardwareFields={onToggleShowHardwareFields}
+          overallNeedsReviewCount={overallNeedsReviewCount}
+          hardwareNeedsReviewCount={hardwareNeedsReviewCount}
+          missingApplicableCount={missingApplicableCount}
+          unresolvedApplicabilityCount={unresolvedApplicabilityCount}
+          hiddenHardwareRowCount={hiddenHardwareRowCount}
+          onSelectFilterAndOpenNextDrawer={onSelectFilterAndOpenNextDrawer}
         />
 
         {/* NON-ERROR BANNER FOR GENUINE NO-WRITE PREFLIGHT PASSED OR NO CHANGES REQUIRED */}
@@ -1036,6 +1053,11 @@ export function BenchV2WorkspaceView({
           allowClonePolicyHeldFields={
             effectiveAllowClonePolicyHeldFields ? true : undefined
           }
+          showHardwareFields={showHardwareFields}
+          overallNeedsReviewCount={overallNeedsReviewCount}
+          hardwareNeedsReviewCount={hardwareNeedsReviewCount}
+          hiddenHardwareRowCount={hiddenHardwareRowCount}
+          unresolvedApplicabilityRowsCount={unresolvedApplicabilityCount}
         />
       </div>
     </div>

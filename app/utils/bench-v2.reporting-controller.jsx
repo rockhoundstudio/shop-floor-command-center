@@ -221,18 +221,24 @@ export function useBenchV2ChannelFlowInspectorController({
     isCurrentRefChoicesBoundAndFresh
   ]);
 
-  const flowEvaluation = useMemo(() => {
+  const flowEvaluationContext = useMemo(() => {
     if (!effectiveBaselineForEval) return null;
     const trimmedDryRun =
       typeof dryRunExpressionInput === "string" ? dryRunExpressionInput.trim() : "";
-    return evaluateProductChannelAndCategoryFlow({
-      snapshot: effectiveBaselineForEval,
-      channelMappingSnapshots: customMappingSnapshots,
-      customSimulationExpressions: trimmedDryRun
-        ? { operator_dry_run: dryRunExpressionInput }
-        : null
+    return Object.freeze({
+      baseline: effectiveBaselineForEval,
+      mappingSnapshots: customMappingSnapshots,
+      rawDryRunExpression: dryRunExpressionInput,
+      evaluation: evaluateProductChannelAndCategoryFlow({
+        snapshot: effectiveBaselineForEval,
+        channelMappingSnapshots: customMappingSnapshots,
+        customSimulationExpressions: trimmedDryRun
+          ? { operator_dry_run: dryRunExpressionInput }
+          : null
+      })
     });
   }, [effectiveBaselineForEval, customMappingSnapshots, dryRunExpressionInput]);
+  const flowEvaluation = flowEvaluationContext?.evaluation ?? null;
 
   const currentInspectorSessionFingerprint = useMemo(() => {
     const trimmedDry = typeof dryRunExpressionInput === "string" ? dryRunExpressionInput.trim() : "";
@@ -285,13 +291,23 @@ export function useBenchV2ChannelFlowInspectorController({
       const trimmedDry =
         typeof effectiveDryExpr === "string" ? effectiveDryExpr.trim() : "";
 
-      const evalForPublish = evaluateProductChannelAndCategoryFlow({
-        snapshot: effectiveBaselineForEval,
-        channelMappingSnapshots: effectiveSnapshots,
-        customSimulationExpressions: trimmedDry
-          ? { operator_dry_run: effectiveDryExpr }
-          : null
-      });
+      // Apply/reset can publish before React commits: reuse only exact effective inputs.
+      // The display fingerprint trims dry-run text and is not a reuse identity.
+      const canReuseFlowEvaluation = Boolean(
+        flowEvaluationContext &&
+          flowEvaluationContext.baseline === effectiveBaselineForEval &&
+          flowEvaluationContext.mappingSnapshots === effectiveSnapshots &&
+          flowEvaluationContext.rawDryRunExpression === effectiveDryExpr
+      );
+      const evalForPublish = canReuseFlowEvaluation
+        ? flowEvaluationContext.evaluation
+        : evaluateProductChannelAndCategoryFlow({
+            snapshot: effectiveBaselineForEval,
+            channelMappingSnapshots: effectiveSnapshots,
+            customSimulationExpressions: trimmedDry
+              ? { operator_dry_run: effectiveDryExpr }
+              : null
+          });
 
       const targetFingerprint = JSON.stringify({
         productId: targetProductId,
@@ -518,6 +534,7 @@ export function useBenchV2ChannelFlowInspectorController({
       effectiveBaselineForEval,
       customMappingSnapshots,
       dryRunExpressionInput,
+      flowEvaluationContext,
       isCurrentRefChoicesBoundAndFresh,
       activeProductHeadline
     ]
