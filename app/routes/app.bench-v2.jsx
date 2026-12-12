@@ -958,7 +958,8 @@ export default function BenchV2Route() {
     handleJsonDraftFileSelect,
     handleApplyPastedJsonDraftPacket,
     handleClearJsonImportPasteText,
-    handleDismissJsonImportReport
+    handleDismissJsonImportReport,
+    captureImportPreconditions
   } = useBenchV2JsonDraftImporter({
     activeProductId,
     activeProductIdRef,
@@ -2318,6 +2319,8 @@ export default function BenchV2Route() {
       currentBaseline?.defsReadComplete !== true
   );
 
+  const currentImportPreconditions = captureImportPreconditions();
+
   // ==========================================================================
   // SIDEKICK LIVE BENCH SNAPSHOT BUILDER & SINGLE-FLIGHT PUBLISHER
   // ==========================================================================
@@ -2365,7 +2368,10 @@ export default function BenchV2Route() {
     unresolvedApplicabilityCount,
     activeMissingApplicableCount,
     activeUnresolvedApplicabilityCount,
-    hiddenHardwareRowCount
+    hiddenHardwareRowCount,
+    currentJsonImportReport,
+    currentBaselineContextSignature: currentImportPreconditions.expectedContextSigAtStart,
+    currentImportPolicySignature: currentImportPreconditions.expectedPolicySigAtStart
   });
 
   // ==========================================================================

@@ -384,9 +384,9 @@ function inspectPhysicalWearableEvidence(normSnap) {
   const fittingOpeningMm = readClean("custom.fitting_opening_mm");
 
   const isPositiveToken = (v) =>
-    Boolean(v) && !/^(no|false|0|none|n\/a|unknown|not\s+applicable)$/i.test(v);
+    Boolean(v) && !/^(no|false|0|none|n\/a|unknown|not\s+applicable|not\s+included)$/i.test(v);
   const isExplicitNegativeOrNone = (v) =>
-    Boolean(v) && /^(no|false|0|none|n\/a|not\s+applicable)$/i.test(v);
+    Boolean(v) && /^(no|false|0|none|n\/a|not\s+applicable|not\s+included)$/i.test(v);
 
   // Note: jewelry_type merely differing from "N/A" is NOT sufficient hardware evidence alone.
   const hasConfirmedChainOrCord =
@@ -398,7 +398,7 @@ function inspectPhysicalWearableEvidence(normSnap) {
   const hasConfirmedBailOrFinding =
     isPositiveToken(bailIncluded) || isPositiveToken(findingType);
   const hasExplicitNoBail =
-    /^(no|false|0|none)$/i.test(bailIncluded) && !isPositiveToken(findingType);
+    /^(no|false|0|none|not\s+included)$/i.test(bailIncluded) && !isPositiveToken(findingType);
 
   const hasPositiveWireMaterialValue = isPositiveToken(wireMaterial);
   const hasExplicitNegativeWireMaterialValue = isExplicitNegativeOrNone(wireMaterial);

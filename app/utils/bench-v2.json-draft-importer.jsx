@@ -5,7 +5,9 @@
 // Extracted from app/routes/app.bench-v2.jsx (File 1 of 2 for JSON importer
 // module extraction). Contains shared retirement/proposal helpers, packet
 // key/bound allowlists, atomic JSON draft packet validation & unapproved
-// draft staging, replay protection, and FileReader lifecycle guards.
+// draft staging, replay protection, FileReader lifecycle guards, and the
+// narrow programmatic seam for pre-async trusted preconditions and
+// packet/session/context-bound staging receipts.
 // ==========================================================================
 
 import { useState, useEffect, useRef, useCallback } from "react";
@@ -109,6 +111,82 @@ export function measureUtf8Bytes(str) {
     // Fallback below
   }
   return str.length;
+}
+
+function buildFrozenJsonImportReport({
+  ok,
+  packetId = null,
+  productId = null,
+  benchSessionId = null,
+  variantId = null,
+  baselineContextSignature = null,
+  policySignature = null,
+  sourceName = "Pasted JSON",
+  completedAt = new Date().toISOString(),
+  stagedCount = 0,
+  stagedDestinations = [],
+  stagedEntries = [],
+  summary = "",
+  rejectionReasons = [],
+  stagedDetails = [],
+  confirmedExpectedBlocks = []
+}) {
+  const cleanPacketId =
+    typeof packetId === "string" && packetId.trim() !== "" ? packetId.trim() : null;
+  const cleanSessionId =
+    typeof benchSessionId === "string" && benchSessionId.trim() !== ""
+      ? benchSessionId.trim()
+      : null;
+  const cleanVariantId =
+    typeof variantId === "string" && variantId.trim() !== "" ? variantId.trim() : null;
+  const frozenDestinations = Object.freeze(
+    Array.isArray(stagedDestinations) ? [...stagedDestinations] : []
+  );
+  const frozenEntries = Object.freeze(
+    Array.isArray(stagedEntries)
+      ? stagedEntries.map((entry) => Object.freeze({ ...entry }))
+      : []
+  );
+  const frozenRejections = Object.freeze(
+    Array.isArray(rejectionReasons) ? [...rejectionReasons] : []
+  );
+  const frozenDetails = Object.freeze(
+    Array.isArray(stagedDetails) ? [...stagedDetails] : []
+  );
+  const frozenExpectedBlocks = Object.freeze(
+    Array.isArray(confirmedExpectedBlocks) ? [...confirmedExpectedBlocks] : []
+  );
+
+  return Object.freeze({
+    ok: ok === true,
+    packetId: cleanPacketId,
+    productId: productId || null,
+    benchSessionId: cleanSessionId,
+    variantId: cleanVariantId,
+    baselineContextSignature:
+      typeof baselineContextSignature === "string" && baselineContextSignature !== ""
+        ? baselineContextSignature
+        : null,
+    policySignature:
+      typeof policySignature === "string" && policySignature !== ""
+        ? policySignature
+        : null,
+    sourceName: typeof sourceName === "string" && sourceName !== "" ? sourceName : "Pasted JSON",
+    completedAt,
+    stagedCount:
+      typeof stagedCount === "number" && Number.isFinite(stagedCount) && stagedCount >= 0
+        ? stagedCount
+        : 0,
+    stagedDestinations: frozenDestinations,
+    stagedEntries: frozenEntries,
+    approved: false,
+    saved: false,
+    stateScheduledNotObserved: ok === true,
+    summary,
+    rejectionReasons: frozenRejections,
+    stagedDetails: frozenDetails,
+    confirmedExpectedBlocks: frozenExpectedBlocks
+  });
 }
 
 /**
@@ -361,6 +439,37 @@ export function useBenchV2JsonDraftImporter({
 
   const currentJsonImportReport = lastJsonImportReportByProduct[activeProductId] || null;
 
+  // Captures trusted Bench product, session, baseline context, and policy signatures
+  // synchronously BEFORE any asynchronous handoff/file operation begins.
+  const captureImportPreconditions = useCallback(() => {
+    const liveProductId = activeProductIdRef.current;
+    const liveSessionId = benchSessionIdRef.current;
+    const liveRawBaseline =
+      baselineByProductRef.current[liveProductId] || rawCurrentBaselineRef.current || null;
+    const liveContextSig = buildStandardizedBaselineContextSignature(liveRawBaseline);
+    const livePolicySig = buildImportPolicySignatureSnapshot({
+      liveProductId,
+      rawActiveTestExecutionContext: resolvedActiveTestExecutionContextRef.current,
+      rawBenchPolicyContext: resolvedPolicyContextRef.current,
+      rawBenchAllowClonePolicyHeldFields: resolvedAllowClonePolicyHeldFieldsRef.current
+    });
+
+    return Object.freeze({
+      expectedProductIdAtStart: liveProductId,
+      expectedSessionIdAtStart: liveSessionId,
+      expectedContextSigAtStart: liveContextSig,
+      expectedPolicySigAtStart: livePolicySig
+    });
+  }, [
+    activeProductIdRef,
+    benchSessionIdRef,
+    baselineByProductRef,
+    rawCurrentBaselineRef,
+    resolvedActiveTestExecutionContextRef,
+    resolvedPolicyContextRef,
+    resolvedAllowClonePolicyHeldFieldsRef
+  ]);
+
   // ==========================================================================
   // ATOMIC JSON DRAFT PACKET VALIDATOR & UNAPPROVED DRAFT STAGER
   // ==========================================================================
@@ -384,6 +493,12 @@ export function useBenchV2JsonDraftImporter({
       const liveMergedBaseline = currentBaselineRef.current;
       const liveIsRefChoicesFresh = Boolean(isCurrentRefChoicesBoundAndFreshRef.current);
       const liveContextSig = buildStandardizedBaselineContextSignature(liveRawBaseline);
+      const livePrimaryVariantId =
+        liveMergedBaseline &&
+        liveMergedBaseline.productId === liveProductId &&
+        isExactProductVariantGid(liveMergedBaseline.primaryVariantId)
+          ? liveMergedBaseline.primaryVariantId
+          : null;
 
       const liveTrustedPolicyState = resolveTrustedBenchPolicyStateForImport({
         liveProductId,
@@ -401,25 +516,32 @@ export function useBenchV2JsonDraftImporter({
       const recordRejectedImport = (summary, rejectionReasons = [], packetId = null) => {
         const targetReportProductId =
           isExactProductGid(liveProductId) ? liveProductId : activeProductId;
+        const rejectedReport = buildFrozenJsonImportReport({
+          ok: false,
+          packetId,
+          productId: targetReportProductId,
+          benchSessionId: liveSessionId,
+          variantId: livePrimaryVariantId,
+          baselineContextSignature: liveContextSig,
+          policySignature: livePolicySig,
+          sourceName,
+          completedAt: new Date().toISOString(),
+          stagedCount: 0,
+          stagedDestinations: [],
+          stagedEntries: [],
+          summary,
+          rejectionReasons:
+            Array.isArray(rejectionReasons) && rejectionReasons.length > 0
+              ? rejectionReasons
+              : [summary],
+          stagedDetails: [],
+          confirmedExpectedBlocks: []
+        });
         setLastJsonImportReportByProduct((prev) => ({
           ...prev,
-          [targetReportProductId]: {
-            ok: false,
-            packetId: typeof packetId === "string" && packetId.trim() !== "" ? packetId.trim() : null,
-            productId: targetReportProductId,
-            sourceName,
-            completedAt: new Date().toISOString(),
-            stagedCount: 0,
-            summary,
-            rejectionReasons:
-              Array.isArray(rejectionReasons) && rejectionReasons.length > 0
-                ? rejectionReasons
-                : [summary],
-            stagedDetails: [],
-            confirmedExpectedBlocks: []
-          }
+          [targetReportProductId]: rejectedReport
         }));
-        return false;
+        return rejectedReport;
       };
 
       if (
@@ -441,9 +563,9 @@ export function useBenchV2JsonDraftImporter({
         (expectedPolicySigAtStart && expectedPolicySigAtStart !== livePolicySig)
       ) {
         return recordRejectedImport(
-          "Aborted JSON draft import because the active product, bench session, factual baseline, or Clone Test policy state changed while reading the file.",
+          "Aborted JSON draft import because the active product, bench session, factual baseline, or Clone Test policy state changed while reading the packet.",
           [
-            "Live state recheck after file read detected a product, session, baseline, or Clone Test policy change; 0 drafts were staged."
+            "Live state recheck after packet read detected a product, session, baseline, or Clone Test policy change; 0 drafts were staged."
           ]
         );
       }
@@ -999,9 +1121,17 @@ export function useBenchV2JsonDraftImporter({
           continue;
         }
 
+        const entryVariantId =
+          contract.owner === "PRODUCTVARIANT" ||
+          (contract.owner === "INVENTORYITEM" &&
+            contract.destinationKey === "native_shipping_weight")
+            ? obs.variantId || livePrimaryVariantId
+            : null;
+
         validatedEntriesToStage.push({
           destinationKey: destKey,
           owner: contract.owner,
+          variantId: entryVariantId,
           normalizedValue: validation.normalizedValue,
           verifiedActualType: validation.verifiedActualType,
           baselinePresence: obs.presence,
@@ -1312,6 +1442,8 @@ export function useBenchV2JsonDraftImporter({
       const nextProposalsForProduct = {
         ...(proposedByProductRef.current[liveProductId] || {})
       };
+      const stagedDestinations = [];
+      const stagedEntries = [];
       const stagedDetails = [];
       let stagedMediaAltWarning = false;
 
@@ -1322,6 +1454,15 @@ export function useBenchV2JsonDraftImporter({
           origin: "Manual",
           updatedAt: importedAt
         };
+        stagedDestinations.push(item.destinationKey);
+        stagedEntries.push({
+          destinationKey: item.destinationKey,
+          owner: item.owner,
+          variantId: item.variantId || null,
+          expectedProposedValue: item.normalizedValue,
+          verifiedActualType: item.verifiedActualType,
+          updatedAt: importedAt
+        });
         const fromSummary =
           item.baselinePresence === "present"
             ? `"${String(item.baselineRawValue ?? "")}"`
@@ -1366,25 +1507,33 @@ export function useBenchV2JsonDraftImporter({
         ? " Note: native_image_alt draft staging is NOT permission to write; actual media alt writes remain fail-closed until server-side media isolation is verified."
         : "";
 
+      const stagedReport = buildFrozenJsonImportReport({
+        ok: true,
+        packetId: rawPacketId,
+        productId: liveProductId,
+        benchSessionId: liveSessionId,
+        variantId: livePrimaryVariantId,
+        baselineContextSignature: liveContextSig,
+        policySignature: livePolicySig,
+        sourceName,
+        completedAt: importedAt,
+        stagedCount: validatedEntriesToStage.length,
+        stagedDestinations,
+        stagedEntries,
+        summary: `Staged ${validatedEntriesToStage.length} changed unapproved draft${
+          validatedEntriesToStage.length === 1 ? "" : "s"
+        } from packet "${rawPacketId}" (${sourceName})${expectedBlocksNote}. Review and check Approve on the fields you want to save.${mediaHoldSummaryNote}`,
+        rejectionReasons: [],
+        stagedDetails,
+        confirmedExpectedBlocks
+      });
+
       setLastJsonImportReportByProduct((prev) => ({
         ...prev,
-        [liveProductId]: {
-          ok: true,
-          packetId: rawPacketId,
-          productId: liveProductId,
-          sourceName,
-          completedAt: importedAt,
-          stagedCount: validatedEntriesToStage.length,
-          summary: `Staged ${validatedEntriesToStage.length} changed unapproved draft${
-            validatedEntriesToStage.length === 1 ? "" : "s"
-          } from packet "${rawPacketId}" (${sourceName})${expectedBlocksNote}. Review and check Approve on the fields you want to save.${mediaHoldSummaryNote}`,
-          rejectionReasons: [],
-          stagedDetails,
-          confirmedExpectedBlocks
-        }
+        [liveProductId]: stagedReport
       }));
 
-      return true;
+      return stagedReport;
     },
     [
       activeProductId,
@@ -1401,6 +1550,83 @@ export function useBenchV2JsonDraftImporter({
       approvalsByProductRef,
       keepOriginalByProductRef,
       setClientPrevalidationBanner,
+      resolvedActiveTestExecutionContextRef,
+      resolvedPolicyContextRef,
+      resolvedAllowClonePolicyHeldFieldsRef
+    ]
+  );
+
+  // Narrow programmatic seam for authorized external draft handoff pull:
+  // Delegates 100% to validateAndApplyBenchV2JsonDraftPacket and returns the
+  // frozen typed receipt without creating a second validator or draft writer.
+  const applyExternalJsonDraftPacket = useCallback(
+    ({
+      rawJsonText,
+      sourceName = "Authorized Draft Handoff",
+      expectedProductIdAtStart = null,
+      expectedSessionIdAtStart = null,
+      expectedContextSigAtStart = null,
+      expectedPolicySigAtStart = null
+    } = {}) => {
+      if (isAnyOperationBusyRef.current || isJsonImportBusyRef.current) {
+        const liveProductId = activeProductIdRef.current;
+        const liveSessionId = benchSessionIdRef.current;
+        const liveRawBaseline =
+          baselineByProductRef.current[liveProductId] || rawCurrentBaselineRef.current || null;
+        const liveContextSig = buildStandardizedBaselineContextSignature(liveRawBaseline);
+        const livePolicySig = buildImportPolicySignatureSnapshot({
+          liveProductId,
+          rawActiveTestExecutionContext: resolvedActiveTestExecutionContextRef.current,
+          rawBenchPolicyContext: resolvedPolicyContextRef.current,
+          rawBenchAllowClonePolicyHeldFields: resolvedAllowClonePolicyHeldFieldsRef.current
+        });
+        const targetReportProductId =
+          isExactProductGid(liveProductId) ? liveProductId : activeProductId;
+        const busyReport = buildFrozenJsonImportReport({
+          ok: false,
+          packetId: null,
+          productId: targetReportProductId,
+          benchSessionId: liveSessionId,
+          variantId: null,
+          baselineContextSignature: liveContextSig,
+          policySignature: livePolicySig,
+          sourceName,
+          completedAt: new Date().toISOString(),
+          stagedCount: 0,
+          stagedDestinations: [],
+          stagedEntries: [],
+          summary:
+            "Rejected external JSON draft import: another operation or JSON import is currently in progress.",
+          rejectionReasons: [
+            "Wait for the current operation to finish before applying an external JSON draft packet."
+          ],
+          stagedDetails: [],
+          confirmedExpectedBlocks: []
+        });
+        setLastJsonImportReportByProduct((prev) => ({
+          ...prev,
+          [targetReportProductId]: busyReport
+        }));
+        return busyReport;
+      }
+
+      return validateAndApplyBenchV2JsonDraftPacket({
+        rawJsonText,
+        sourceName,
+        expectedProductIdAtStart,
+        expectedSessionIdAtStart,
+        expectedContextSigAtStart,
+        expectedPolicySigAtStart
+      });
+    },
+    [
+      activeProductId,
+      activeProductIdRef,
+      benchSessionIdRef,
+      baselineByProductRef,
+      rawCurrentBaselineRef,
+      isAnyOperationBusyRef,
+      validateAndApplyBenchV2JsonDraftPacket,
       resolvedActiveTestExecutionContextRef,
       resolvedPolicyContextRef,
       resolvedAllowClonePolicyHeldFieldsRef
@@ -1431,35 +1657,36 @@ export function useBenchV2JsonDraftImporter({
         return;
       }
 
-      const startProductId = activeProductIdRef.current;
-      const startSessionId = benchSessionIdRef.current;
-      const startRawBaseline =
-        baselineByProductRef.current[startProductId] || rawCurrentBaselineRef.current || null;
-      const startContextSig = buildStandardizedBaselineContextSignature(startRawBaseline);
-      const startPolicySig = buildImportPolicySignatureSnapshot({
-        liveProductId: startProductId,
-        rawActiveTestExecutionContext: resolvedActiveTestExecutionContextRef.current,
-        rawBenchPolicyContext: resolvedPolicyContextRef.current,
-        rawBenchAllowClonePolicyHeldFields: resolvedAllowClonePolicyHeldFieldsRef.current
-      });
+      const startPreconditions = captureImportPreconditions();
+      const startProductId = startPreconditions.expectedProductIdAtStart;
+      const startSessionId = startPreconditions.expectedSessionIdAtStart;
+      const startContextSig = startPreconditions.expectedContextSigAtStart;
+      const startPolicySig = startPreconditions.expectedPolicySigAtStart;
 
       if (fileSize > BENCH_V2_JSON_DRAFT_MAX_BYTES) {
+        const oversizeReport = buildFrozenJsonImportReport({
+          ok: false,
+          packetId: null,
+          productId: startProductId,
+          benchSessionId: startSessionId,
+          variantId: null,
+          baselineContextSignature: startContextSig,
+          policySignature: startPolicySig,
+          sourceName: `File: ${fileName}`,
+          completedAt: new Date().toISOString(),
+          stagedCount: 0,
+          stagedDestinations: [],
+          stagedEntries: [],
+          summary: `Rejected JSON file "${fileName}": file size (${fileSize} bytes) exceeds the ${BENCH_V2_JSON_DRAFT_MAX_BYTES}-byte (256 KB) limit before reading.`,
+          rejectionReasons: [
+            `File "${fileName}" is ${fileSize} bytes; maximum allowed size is ${BENCH_V2_JSON_DRAFT_MAX_BYTES} bytes.`
+          ],
+          stagedDetails: [],
+          confirmedExpectedBlocks: []
+        });
         setLastJsonImportReportByProduct((prev) => ({
           ...prev,
-          [startProductId]: {
-            ok: false,
-            packetId: null,
-            productId: startProductId,
-            sourceName: `File: ${fileName}`,
-            completedAt: new Date().toISOString(),
-            stagedCount: 0,
-            summary: `Rejected JSON file "${fileName}": file size (${fileSize} bytes) exceeds the ${BENCH_V2_JSON_DRAFT_MAX_BYTES}-byte (256 KB) limit before reading.`,
-            rejectionReasons: [
-              `File "${fileName}" is ${fileSize} bytes; maximum allowed size is ${BENCH_V2_JSON_DRAFT_MAX_BYTES} bytes.`
-            ],
-            stagedDetails: [],
-            confirmedExpectedBlocks: []
-          }
+          [startProductId]: oversizeReport
         }));
         return;
       }
@@ -1500,38 +1727,39 @@ export function useBenchV2JsonDraftImporter({
         isJsonImportBusyRef.current = false;
         setIsJsonImportBusy(false);
 
+        const readErrorReport = buildFrozenJsonImportReport({
+          ok: false,
+          packetId: null,
+          productId: startProductId,
+          benchSessionId: startSessionId,
+          variantId: null,
+          baselineContextSignature: startContextSig,
+          policySignature: startPolicySig,
+          sourceName: `File: ${fileName}`,
+          completedAt: new Date().toISOString(),
+          stagedCount: 0,
+          stagedDestinations: [],
+          stagedEntries: [],
+          summary: `Failed to read JSON file "${fileName}".`,
+          rejectionReasons: [
+            reader.error?.message || `FileReader failed while reading "${fileName}".`
+          ],
+          stagedDetails: [],
+          confirmedExpectedBlocks: []
+        });
         setLastJsonImportReportByProduct((prev) => ({
           ...prev,
-          [startProductId]: {
-            ok: false,
-            packetId: null,
-            productId: startProductId,
-            sourceName: `File: ${fileName}`,
-            completedAt: new Date().toISOString(),
-            stagedCount: 0,
-            summary: `Failed to read JSON file "${fileName}".`,
-            rejectionReasons: [
-              reader.error?.message || `FileReader failed while reading "${fileName}".`
-            ],
-            stagedDetails: [],
-            confirmedExpectedBlocks: []
-          }
+          [startProductId]: readErrorReport
         }));
       };
 
       reader.readAsText(selectedFile);
     },
     [
-      activeProductIdRef,
-      benchSessionIdRef,
-      baselineByProductRef,
-      rawCurrentBaselineRef,
       isAnyOperationBusyRef,
       setClientPrevalidationBanner,
-      validateAndApplyBenchV2JsonDraftPacket,
-      resolvedActiveTestExecutionContextRef,
-      resolvedPolicyContextRef,
-      resolvedAllowClonePolicyHeldFieldsRef
+      captureImportPreconditions,
+      validateAndApplyBenchV2JsonDraftPacket
     ]
   );
 
@@ -1539,37 +1767,21 @@ export function useBenchV2JsonDraftImporter({
     if (isAnyOperationBusyRef.current || isJsonImportBusyRef.current) {
       return;
     }
-    const startProductId = activeProductIdRef.current;
-    const startSessionId = benchSessionIdRef.current;
-    const startRawBaseline =
-      baselineByProductRef.current[startProductId] || rawCurrentBaselineRef.current || null;
-    const startContextSig = buildStandardizedBaselineContextSignature(startRawBaseline);
-    const startPolicySig = buildImportPolicySignatureSnapshot({
-      liveProductId: startProductId,
-      rawActiveTestExecutionContext: resolvedActiveTestExecutionContextRef.current,
-      rawBenchPolicyContext: resolvedPolicyContextRef.current,
-      rawBenchAllowClonePolicyHeldFields: resolvedAllowClonePolicyHeldFieldsRef.current
-    });
+    const startPreconditions = captureImportPreconditions();
 
     validateAndApplyBenchV2JsonDraftPacket({
       rawJsonText: jsonImportPasteText,
       sourceName: "Pasted JSON",
-      expectedProductIdAtStart: startProductId,
-      expectedSessionIdAtStart: startSessionId,
-      expectedContextSigAtStart: startContextSig,
-      expectedPolicySigAtStart: startPolicySig
+      expectedProductIdAtStart: startPreconditions.expectedProductIdAtStart,
+      expectedSessionIdAtStart: startPreconditions.expectedSessionIdAtStart,
+      expectedContextSigAtStart: startPreconditions.expectedContextSigAtStart,
+      expectedPolicySigAtStart: startPreconditions.expectedPolicySigAtStart
     });
   }, [
-    activeProductIdRef,
-    benchSessionIdRef,
-    baselineByProductRef,
-    rawCurrentBaselineRef,
     isAnyOperationBusyRef,
     jsonImportPasteText,
-    validateAndApplyBenchV2JsonDraftPacket,
-    resolvedActiveTestExecutionContextRef,
-    resolvedPolicyContextRef,
-    resolvedAllowClonePolicyHeldFieldsRef
+    captureImportPreconditions,
+    validateAndApplyBenchV2JsonDraftPacket
   ]);
 
   const handleClearJsonImportPasteText = useCallback(() => {
@@ -1594,6 +1806,8 @@ export function useBenchV2JsonDraftImporter({
     handleJsonDraftFileSelect,
     handleApplyPastedJsonDraftPacket,
     handleClearJsonImportPasteText,
-    handleDismissJsonImportReport
+    handleDismissJsonImportReport,
+    captureImportPreconditions,
+    applyExternalJsonDraftPacket
   };
 }

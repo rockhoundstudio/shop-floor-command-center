@@ -204,7 +204,11 @@ export function useBenchV2LiveTelemetryPublisher({
   unresolvedApplicabilityCount = undefined,
   activeMissingApplicableCount = undefined,
   activeUnresolvedApplicabilityCount = undefined,
-  hiddenHardwareRowCount = undefined
+  hiddenHardwareRowCount = undefined,
+  // Optional packet/session/context-bound JSON import observation props (safe backward-compatible defaults)
+  currentJsonImportReport = null,
+  currentBaselineContextSignature = null,
+  currentImportPolicySignature = null
 }) {
   const isMountedRef = useRef(true);
   const benchSessionIdRef = useRef(benchSessionId);
@@ -548,7 +552,10 @@ export function useBenchV2LiveTelemetryPublisher({
       unresolvedApplicabilityCount,
       activeMissingApplicableCount,
       activeUnresolvedApplicabilityCount,
-      hiddenHardwareRowCount
+      hiddenHardwareRowCount,
+      currentJsonImportReport,
+      currentBaselineContextSignature,
+      currentImportPolicySignature
     });
 
     if (!builtSpec) {
@@ -619,6 +626,9 @@ export function useBenchV2LiveTelemetryPublisher({
     activeMissingApplicableCount,
     activeUnresolvedApplicabilityCount,
     hiddenHardwareRowCount,
+    currentJsonImportReport,
+    currentBaselineContextSignature,
+    currentImportPolicySignature,
     bumpSyncVersion
   ]);
 

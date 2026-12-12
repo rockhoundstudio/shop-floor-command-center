@@ -8,7 +8,8 @@
 // - Zero server/DB/network imports, zero import back to telemetry-sync or root/UI.
 // - Assembles live_bench_state snapshots strictly from ALL evaluated rows
 //   (never visibleRows or hardware-filtered subsets) with active missing-applicable
-//   and unresolved-applicability review parity for Sidekick organized views.
+//   and unresolved-applicability review parity for Sidekick organized views,
+//   plus bounded packet/session/context-bound post-render JSON import observation.
 // ==========================================================================
 
 import {
@@ -206,6 +207,335 @@ function resolveFiniteNonNegativeCount(rawCount, fallbackCount) {
   return fallbackCount;
 }
 
+// Evaluates bounded packet/session/context-linked JSON import observation by
+// comparing the frozen importer receipt's typed `stagedEntries` against the
+// actual post-render serialized `fieldsByKey` and trusted context signatures.
+// Never emits raw proposal text values into diagnosticsStats, never claims
+// approval or Shopify Save, and never equates missing context with a match.
+function buildLastJsonImportObservation({
+  currentJsonImportReport,
+  activeProductId,
+  benchSessionId,
+  currentBaselineContextSignature,
+  currentImportPolicySignature,
+  fieldsByKey
+}) {
+  if (
+    !currentJsonImportReport ||
+    typeof currentJsonImportReport !== "object" ||
+    Array.isArray(currentJsonImportReport)
+  ) {
+    return null;
+  }
+
+  const reportOk = currentJsonImportReport.ok === true;
+  const reportPacketId =
+    typeof currentJsonImportReport.packetId === "string" &&
+    currentJsonImportReport.packetId.trim() !== ""
+      ? currentJsonImportReport.packetId.trim()
+      : null;
+  const reportProductId =
+    typeof currentJsonImportReport.productId === "string" &&
+    currentJsonImportReport.productId.trim() !== ""
+      ? currentJsonImportReport.productId.trim()
+      : null;
+  const reportSessionId =
+    typeof currentJsonImportReport.benchSessionId === "string" &&
+    currentJsonImportReport.benchSessionId.trim() !== ""
+      ? currentJsonImportReport.benchSessionId.trim()
+      : null;
+  const reportSourceName =
+    typeof currentJsonImportReport.sourceName === "string" &&
+    currentJsonImportReport.sourceName.trim() !== ""
+      ? currentJsonImportReport.sourceName.trim().slice(0, 120)
+      : null;
+  const reportCompletedAt =
+    typeof currentJsonImportReport.completedAt === "string" &&
+    currentJsonImportReport.completedAt.trim() !== ""
+      ? currentJsonImportReport.completedAt.trim()
+      : null;
+  const reportStagedCount =
+    typeof currentJsonImportReport.stagedCount === "number" &&
+    Number.isFinite(currentJsonImportReport.stagedCount) &&
+    currentJsonImportReport.stagedCount >= 0
+      ? currentJsonImportReport.stagedCount
+      : 0;
+  const reportStagedDestinations = Array.isArray(
+    currentJsonImportReport.stagedDestinations
+  )
+    ? currentJsonImportReport.stagedDestinations.filter(
+        (d) => typeof d === "string" && d.trim() !== ""
+      )
+    : [];
+
+  const liveSessionId =
+    typeof benchSessionId === "string" && benchSessionId.trim() !== ""
+      ? benchSessionId.trim()
+      : null;
+
+  const mismatchReasons = [];
+  const pushReason = (code) => {
+    if (!mismatchReasons.includes(code)) {
+      mismatchReasons.push(code);
+    }
+  };
+
+  const productMatches = Boolean(reportProductId && reportProductId === activeProductId);
+  const sessionMatches = Boolean(
+    reportSessionId && liveSessionId && reportSessionId === liveSessionId
+  );
+
+  if (!reportProductId) {
+    pushReason("missing_report_product_id");
+  } else if (!productMatches) {
+    pushReason("product_mismatch");
+  }
+
+  if (!reportSessionId || !liveSessionId) {
+    pushReason("missing_bench_session_id");
+  } else if (!sessionMatches) {
+    pushReason("session_mismatch");
+  }
+
+  // Do not compare another product's or session's entries against this snapshot,
+  // and do not silently discard mismatches in a way that implies success.
+  if (!productMatches || !sessionMatches) {
+    const isHardMismatch =
+      (reportProductId && !productMatches) ||
+      (reportSessionId && liveSessionId && !sessionMatches);
+    return {
+      ok: reportOk,
+      packetId: reportPacketId,
+      productId: reportProductId,
+      benchSessionId: reportSessionId,
+      sourceName: reportSourceName,
+      completedAt: reportCompletedAt,
+      stagedCount: reportStagedCount,
+      stagedDestinations: reportStagedDestinations,
+      observationStatus: isHardMismatch ? "conflicted" : "unknown",
+      matchedCount: 0,
+      conflictedCount: 0,
+      unknownCount: 0,
+      mismatchReasons,
+      approvedByImport: false,
+      savedByImport: false
+    };
+  }
+
+  if (!reportOk) {
+    return {
+      ok: false,
+      packetId: reportPacketId,
+      productId: reportProductId,
+      benchSessionId: reportSessionId,
+      sourceName: reportSourceName,
+      completedAt: reportCompletedAt,
+      stagedCount: 0,
+      stagedDestinations: [],
+      observationStatus: "rejected_not_staged",
+      matchedCount: 0,
+      conflictedCount: 0,
+      unknownCount: 0,
+      approvedByImport: false,
+      savedByImport: false
+    };
+  }
+
+  const reportBaselineSig =
+    typeof currentJsonImportReport.baselineContextSignature === "string" &&
+    currentJsonImportReport.baselineContextSignature.trim() !== ""
+      ? currentJsonImportReport.baselineContextSignature.trim()
+      : null;
+  const reportPolicySig =
+    typeof currentJsonImportReport.policySignature === "string" &&
+    currentJsonImportReport.policySignature.trim() !== ""
+      ? currentJsonImportReport.policySignature.trim()
+      : null;
+  const liveBaselineSig =
+    typeof currentBaselineContextSignature === "string" &&
+    currentBaselineContextSignature.trim() !== ""
+      ? currentBaselineContextSignature.trim()
+      : null;
+  const livePolicySig =
+    typeof currentImportPolicySignature === "string" &&
+    currentImportPolicySignature.trim() !== ""
+      ? currentImportPolicySignature.trim()
+      : null;
+
+  let hasContextConflict = false;
+  let hasContextUnknown = false;
+
+  if (!reportBaselineSig || !liveBaselineSig) {
+    hasContextUnknown = true;
+    pushReason("missing_baseline_context_signature");
+  } else if (reportBaselineSig !== liveBaselineSig) {
+    hasContextConflict = true;
+    pushReason("baseline_context_drift");
+  }
+
+  if (!reportPolicySig || !livePolicySig) {
+    hasContextUnknown = true;
+    pushReason("missing_policy_context_signature");
+  } else if (reportPolicySig !== livePolicySig) {
+    hasContextConflict = true;
+    pushReason("policy_context_drift");
+  }
+
+  const stagedEntries = Array.isArray(currentJsonImportReport.stagedEntries)
+    ? currentJsonImportReport.stagedEntries
+    : null;
+
+  if (
+    !stagedEntries ||
+    stagedEntries.length === 0 ||
+    stagedEntries.length !== reportStagedCount
+  ) {
+    pushReason("missing_or_mismatched_staged_entries");
+    return {
+      ok: true,
+      packetId: reportPacketId,
+      productId: reportProductId,
+      benchSessionId: reportSessionId,
+      sourceName: reportSourceName,
+      completedAt: reportCompletedAt,
+      stagedCount: reportStagedCount,
+      stagedDestinations: reportStagedDestinations,
+      observationStatus: hasContextConflict ? "conflicted" : "unknown",
+      matchedCount: 0,
+      conflictedCount: 0,
+      unknownCount: reportStagedCount,
+      mismatchReasons,
+      approvedByImport: false,
+      savedByImport: false
+    };
+  }
+
+  const matchedDestinations = [];
+  const conflictedDestinations = [];
+  const unknownDestinations = [];
+
+  for (let i = 0; i < stagedEntries.length; i += 1) {
+    const entry = stagedEntries[i];
+    const destKey =
+      typeof entry?.destinationKey === "string" && entry.destinationKey.trim() !== ""
+        ? entry.destinationKey.trim()
+        : null;
+    if (!destKey) {
+      pushReason("invalid_staged_entry_destination");
+      unknownDestinations.push(`index_${i}`);
+      continue;
+    }
+
+    const fieldEntry = fieldsByKey[destKey] || null;
+    if (!fieldEntry) {
+      pushReason("destination_missing_from_snapshot");
+      unknownDestinations.push(destKey);
+      continue;
+    }
+
+    const expectedOwner =
+      typeof entry.owner === "string" && entry.owner.trim() !== ""
+        ? entry.owner.trim()
+        : null;
+    const actualOwner =
+      typeof fieldEntry.registryOwner === "string"
+        ? fieldEntry.registryOwner
+        : null;
+
+    if (!expectedOwner || !actualOwner) {
+      pushReason("missing_owner_evidence");
+      unknownDestinations.push(destKey);
+      continue;
+    }
+    if (expectedOwner !== actualOwner) {
+      pushReason("owner_mismatch");
+      conflictedDestinations.push(destKey);
+      continue;
+    }
+
+    const isVariantBound =
+      expectedOwner === "PRODUCTVARIANT" ||
+      (expectedOwner === "INVENTORYITEM" && destKey === "native_shipping_weight");
+    const expectedVariantId =
+      typeof entry.variantId === "string" && entry.variantId.trim() !== ""
+        ? entry.variantId.trim()
+        : null;
+    const actualVariantId =
+      typeof fieldEntry.variantId === "string" && fieldEntry.variantId.trim() !== ""
+        ? fieldEntry.variantId.trim()
+        : typeof fieldEntry.rawStoredBaseline?.variantId === "string" &&
+            fieldEntry.rawStoredBaseline.variantId.trim() !== ""
+          ? fieldEntry.rawStoredBaseline.variantId.trim()
+          : null;
+
+    if (isVariantBound || expectedVariantId !== null) {
+      if (!expectedVariantId || !actualVariantId) {
+        pushReason("missing_variant_owner_evidence");
+        unknownDestinations.push(destKey);
+        continue;
+      }
+      if (expectedVariantId !== actualVariantId) {
+        pushReason("variant_owner_mismatch");
+        conflictedDestinations.push(destKey);
+        continue;
+      }
+    }
+
+    const working = fieldEntry.workingState || {};
+    const expectedVal = entry.expectedProposedValue;
+    if (typeof expectedVal !== "string") {
+      pushReason("missing_expected_proposed_value");
+      unknownDestinations.push(destKey);
+      continue;
+    }
+
+    if (working.isKeepOriginal === true) {
+      pushReason("overridden_by_keep_original");
+      conflictedDestinations.push(destKey);
+      continue;
+    }
+
+    if (working.proposalExists !== true || working.proposedValue !== expectedVal) {
+      pushReason("proposal_cleared_or_modified");
+      conflictedDestinations.push(destKey);
+      continue;
+    }
+
+    matchedDestinations.push(destKey);
+  }
+
+  let observationStatus = "matched";
+  if (hasContextConflict || conflictedDestinations.length > 0) {
+    observationStatus = "conflicted";
+  } else if (
+    hasContextUnknown ||
+    unknownDestinations.length > 0 ||
+    matchedDestinations.length !== stagedEntries.length
+  ) {
+    observationStatus = "unknown";
+  }
+
+  return {
+    ok: true,
+    packetId: reportPacketId,
+    productId: reportProductId,
+    benchSessionId: reportSessionId,
+    sourceName: reportSourceName,
+    completedAt: reportCompletedAt,
+    stagedCount: reportStagedCount,
+    stagedDestinations: reportStagedDestinations,
+    observationStatus,
+    matchedCount: matchedDestinations.length,
+    conflictedCount: conflictedDestinations.length,
+    unknownCount: unknownDestinations.length,
+    ...(conflictedDestinations.length > 0 ? { conflictedDestinations } : {}),
+    ...(unknownDestinations.length > 0 ? { unknownDestinations } : {}),
+    ...(mismatchReasons.length > 0 ? { mismatchReasons } : {}),
+    approvedByImport: false,
+    savedByImport: false
+  };
+}
+
 // Validates a standalone canonical row that was present in `allEvaluatedRows`
 // but not encountered in `evaluatedDrawerGroups`, using the exact same
 // serializer-validated inputs rather than trusting cached row booleans.
@@ -361,7 +691,11 @@ export function buildLiveBenchSnapshotSpec({
   unresolvedApplicabilityCount = undefined,
   activeMissingApplicableCount = undefined,
   activeUnresolvedApplicabilityCount = undefined,
-  hiddenHardwareRowCount = undefined
+  hiddenHardwareRowCount = undefined,
+  // Optional packet/session/context-bound JSON import observation inputs (safe defaults)
+  currentJsonImportReport = null,
+  currentBaselineContextSignature = null,
+  currentImportPolicySignature = null
 }) {
   if (!isExactProductGid(activeProductId)) {
     return null;
@@ -1269,6 +1603,15 @@ export function buildLiveBenchSnapshotSpec({
     });
   }
 
+  const lastJsonImportObservation = buildLastJsonImportObservation({
+    currentJsonImportReport,
+    activeProductId,
+    benchSessionId,
+    currentBaselineContextSignature,
+    currentImportPolicySignature,
+    fieldsByKey
+  });
+
   const manualEditedKeys = safeAllEvaluatedRows
     .filter((r) => r.hasProposalKey && r.proposalOrigin === "Manual")
     .map((r) => r.contract.destinationKey);
@@ -1621,6 +1964,9 @@ export function buildLiveBenchSnapshotSpec({
         ? { hiddenHardwareRowCount: finalHiddenHardwareRowCount }
         : {}),
       mediaPhotoCount: safeMediaItems.length,
+      ...(lastJsonImportObservation
+        ? { lastJsonImportObservation }
+        : {}),
       lastAiScanSummary: currentAiScanReport
         ? {
             requestId: currentAiScanReport.requestId,
