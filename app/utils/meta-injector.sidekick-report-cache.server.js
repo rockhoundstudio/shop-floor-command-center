@@ -21,6 +21,7 @@ import {
   THEME_PREVIEW_OBSERVATION_MODE,
   PREVIEW_OBSERVATION_PROVENANCE,
   GEMINI_GROUNDED_RESEARCH_MODE,
+  LIVE_PAGE_AUDIT_MODE,
   TTL_MS,
   MAX_FUTURE_SKEW_MS,
   PREVIEW_OBSERVATION_STALE_SECONDS,
@@ -149,7 +150,7 @@ export function storeTelemetryReport(options = {}) {
   }
 
   let productId = null;
-  if (packetMode === GEMINI_GROUNDED_RESEARCH_MODE && packet.productId === null) {
+  if ((packetMode === GEMINI_GROUNDED_RESEARCH_MODE || packetMode === LIVE_PAGE_AUDIT_MODE) && packet.productId === null) {
     productId = null;
   } else {
     const rawProductId =
@@ -244,7 +245,7 @@ export function storeTelemetryReport(options = {}) {
   }
 
   const mode = typeof modeCheck === "string" && modeCheck.trim() ? modeCheck.trim() : null;
-  if (productId === null && mode !== GEMINI_GROUNDED_RESEARCH_MODE) {
+  if (productId === null && mode !== GEMINI_GROUNDED_RESEARCH_MODE && mode !== LIVE_PAGE_AUDIT_MODE) {
     return finalizeResponse({
       ok: false,
       status: "invalid_request",

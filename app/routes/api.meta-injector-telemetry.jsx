@@ -98,6 +98,9 @@ const SAFE_LOG_MODES = new Set([
   "theme_editor_readback",
   "gemini_grounded_research",
   "theme_preview_observation",
+  "live_page_audit",
+  "bench_v2_browser_review",
+  "channel_flow_inspection",
 ]);
 const SAFE_LOG_RESULT_STATUSES = new Set([
   "ok",

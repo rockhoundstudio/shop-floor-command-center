@@ -22,6 +22,7 @@ const CACHE_GLOBAL_KEY = "__ROCKHOUND_META_INJECTOR_SIDEKICK_REPORT_CACHE_V1__";
 // existing manual and live_bench_state stores.
 const CACHE_SCHEMA_VERSION = 5;
 export const GEMINI_GROUNDED_RESEARCH_MODE = "gemini_grounded_research";
+export const LIVE_PAGE_AUDIT_MODE = "live_page_audit";
 
 export const TTL_MS = 30 * 60 * 1000;
 export const MAX_FUTURE_SKEW_MS = 2 * 60 * 1000;

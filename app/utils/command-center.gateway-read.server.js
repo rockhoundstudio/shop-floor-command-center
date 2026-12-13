@@ -2,6 +2,7 @@
 // Internal service only. No public endpoint, OAuth implementation or model call.
 // authorizeRequest MUST verify the transport credential and derive shop/scopes.
 import {
+  storeTelemetryReport,
   listTelemetryReports,
   readTelemetryReport,
 } from "./meta-injector.sidekick-report-cache.server.js";
@@ -16,7 +17,7 @@ import {
 const READ_SCOPE = "gateway:reports:read";
 const SHOP = /^[a-z0-9][a-z0-9-]*\.myshopify\.com$/;
 const PRODUCT = /^gid:\/\/shopify\/Product\/\d+$/;
-const MODES = ["live_bench_state", "theme_editor_readback", "theme_preview_observation", "gemini_grounded_research", "bench_v2_browser_review", "channel_flow_inspection"];
+const MODES = ["live_bench_state", "theme_editor_readback", "theme_preview_observation", "gemini_grounded_research", "bench_v2_browser_review", "channel_flow_inspection", "live_page_audit"];
 const VIEWS = ["chunk", "index", "header", "review", "drawer", "field"];
 const SECTIONS = ["report", "ui_audit"];
 const HANDOFF_OPS = ["status", "peek"];
@@ -96,6 +97,24 @@ const toolDefinitions = [
     },
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
   },
+  {
+    name: "publish_live_page_audit",
+    description: "Store one live_page_audit JSON presentation report in volatile Command Center RAM (30-min TTL) so both Command Center and Sidekick can read it. Never writes to Shopify or DB.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["pageUrl", "auditJson"],
+      properties: {
+        pageUrl: { type: "string", minLength: 8, maxLength: 500 },
+        pageTitle: { type: "string", minLength: 1, maxLength: 240 },
+        productId: { type: "string", pattern: "^gid://shopify/Product/[0-9]+$" },
+        viewportMode: { type: "string", enum: ["desktop", "mobile", "current"] },
+        auditJson: { type: "string", minLength: 2 },
+        sourceLabel: { type: "string", minLength: 1, maxLength: 80 },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
 ];
 
 function plain(value) {
@@ -112,14 +131,14 @@ function validateArguments(definition, args) {
   if (!plain(args)) return false;
   let encoded;
   try { encoded = JSON.stringify(args); } catch { return false; }
-  const maxBytes = definition.name === "stage_bench_v2_draft_handoff" ? MAX_HANDOFF_ARGUMENT_BYTES : MAX_ARGUMENT_BYTES;
+  const maxBytes = (definition.name === "stage_bench_v2_draft_handoff" || definition.name === "publish_live_page_audit") ? MAX_HANDOFF_ARGUMENT_BYTES : MAX_ARGUMENT_BYTES;
   if (encoder.encode(encoded).length > maxBytes) return false;
   const schema = definition.inputSchema;
   if (Object.keys(args).some(key => !Object.hasOwn(schema.properties, key))) return false;
   if ((schema.required || []).some(key => !Object.hasOwn(args, key))) return false;
   for (const [key, value] of Object.entries(args)) {
     const rule = schema.properties[key];
-    if (key === "rawJsonText") {
+    if (key === "rawJsonText" || key === "auditJson") {
       if (typeof value !== "string" || value.trim().length < 2) return false;
       if (encoder.encode(value).length > LOCAL_RAW_DRAFT_PACKET_MAX_UTF8_BYTES) return false;
     } else if (rule.type === "string") {
@@ -128,6 +147,7 @@ function validateArguments(definition, args) {
       if (rule.maxLength && value.length > rule.maxLength) return false;
       if (rule.enum && !rule.enum.includes(value)) return false;
       if (key === "productId" && !PRODUCT.test(value)) return false;
+      if (key === "pageUrl" && !/^https?:\/\/\S+$/i.test(value)) return false;
     } else if (rule.type === "integer") {
       if (!Number.isSafeInteger(value) || value < rule.minimum) return false;
       if (rule.maximum !== undefined && value > rule.maximum) return false;
@@ -152,6 +172,7 @@ function validateArguments(definition, args) {
 
 export function createGatewayReadService({
   authorizeRequest,
+  storeReport = storeTelemetryReport,
   listReports = listTelemetryReports,
   readReport = readTelemetryReport,
   stageHandoff = stageDraftHandoff,
