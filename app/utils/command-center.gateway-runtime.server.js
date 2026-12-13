@@ -150,7 +150,9 @@ function isUnregisteredBootstrapState() {
 function configurePrivate(origin) {
   const shop = process.env.COMMAND_CENTER_MCP_SHOP || "";
   const clientJson = process.env.COMMAND_CENTER_MCP_CLIENTS_JSON || "";
-  const privateKey = `${origin}\n${shop}\n${clientJson}`;
+  const adminAppKey = (process.env.SHOPIFY_API_KEY || "").trim();
+  const continuationSecret = process.env.SHOPIFY_API_SECRET || "";
+  const privateKey = `${origin}\n${shop}\n${clientJson}\n${adminAppKey}\n${continuationSecret}`;
   if (cachedPrivateHandlers && cachedPrivateKey === privateKey) {
     return cachedPrivateHandlers;
   }
@@ -186,6 +188,9 @@ function configurePrivate(origin) {
     registry,
     repository,
     handleMcp,
+    adminAppKey,
+    continuationSecret,
+    requireEmbeddedAuthorize: true,
     authenticateMerchantRequest: request => authenticate.admin(request),
   });
   cachedPrivateKey = privateKey;

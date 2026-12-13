@@ -1,9 +1,16 @@
 // app/utils/command-center.gateway-http.server.js
 // Framework-neutral handlers; route modules and consent UI are separate.
+import { createHmac, timingSafeEqual } from "node:crypto";
+
 const SCOPE = "gateway:reports:read";
 const MAX_FORM_BYTES = 8192;
 const MAX_URL_CHARS = 8192;
 const OAUTH_KEYS = ["client_id", "redirect_uri", "response_type", "scope", "state", "resource", "code_challenge", "code_challenge_method"];
+const TICKET_PARAM = "mcp_ticket";
+const TICKET_DOMAIN = "command-center:mcp-authorize:v1";
+const TICKET_TTL_MS = 5 * 60 * 1000;
+const MAX_TICKET_CHARS = 4096;
+const ADMIN_APP_KEY_PATTERN = /^[A-Za-z0-9_-]{16,128}$/;
 class InputError extends Error {
   constructor(status = 400) { super("Invalid gateway request"); this.status = status; }
 }
@@ -43,7 +50,7 @@ function checkMethod(request, expected) {
 async function guarded(action) {
   try { return await action(); }
   catch (error) {
-    // Preserve Shopify's own login/token-exchange redirects and boundaries.
+    // Preserve Shopify login/token-exchange redirects and boundaries.
     if (error instanceof Response) throw error;
     return json({ error: error instanceof InputError ? "invalid_request" : "temporarily_unavailable" }, error instanceof InputError ? error.status : 503);
   }
@@ -76,8 +83,11 @@ async function formBody(request, allowed) {
   if ([...form.values()].some(value => value.length > 4096)) throw new InputError();
   return form;
 }
-function clientError() { return json({ error: "invalid_client" }, 401, { "WWW-Authenticate": 'Basic realm="CommandCenterGateway"' }); }
+function clientError() { return json({ error: "invalid_client" }, 401, { "WWW-Authenticate": "Basic realm=\"CommandCenterGateway\"" }); }
 function repoError(result) { return json({ error: result.error || "invalid_grant" }, result.error === "temporarily_unavailable" ? 503 : 400); }
+function signContinuationPayload(secret, payloadB64) {
+  return createHmac("sha256", secret).update(`${TICKET_DOMAIN}\0${payloadB64}`, "utf8").digest();
+}
 
 export function createGatewayDiscoveryHandlers({ origin } = {}) {
   assertCanonicalOrigin(origin);
@@ -126,10 +136,16 @@ export function createGatewayDiscoveryHandlers({ origin } = {}) {
   });
 }
 
-export function createGatewayHttpHandlers({ origin, shop, registry, repository, authenticateMerchantRequest, handleMcp, now = Date.now } = {}) {
+export function createGatewayHttpHandlers({ origin, shop, registry, repository, authenticateMerchantRequest, handleMcp, adminAppKey, continuationSecret, requireEmbeddedAuthorize = false, now = Date.now } = {}) {
   assertCanonicalOrigin(origin);
   if (!/^[a-z0-9][a-z0-9-]*\.myshopify\.com$/.test(shop || "")) throw new TypeError("Canonical app origin and trusted shop required.");
   if (typeof registry?.authenticateClient !== "function" || typeof registry?.validateClientRedirect !== "function" || !repository || typeof authenticateMerchantRequest !== "function" || typeof handleMcp !== "function" || typeof now !== "function") throw new TypeError("Complete private gateway dependencies required.");
+  const hasAdminKey = typeof adminAppKey === "string" ? adminAppKey.length > 0 : adminAppKey !== undefined;
+  const hasSecret = typeof continuationSecret === "string" ? continuationSecret.length > 0 : continuationSecret !== undefined;
+  if (hasAdminKey !== hasSecret) throw new TypeError("Embedded Admin continuation requires both app key and secret.");
+  if (hasAdminKey && (typeof adminAppKey !== "string" || !ADMIN_APP_KEY_PATTERN.test(adminAppKey) || typeof continuationSecret !== "string" || continuationSecret.length < 16)) throw new TypeError("Valid Shopify app key and continuation secret required.");
+  const embeddedContinuationEnabled = hasAdminKey && hasSecret;
+  const storeHandle = shop.slice(0, -".myshopify.com".length);
   const resource = `${origin}/mcp`;
   const discovery = createGatewayDiscoveryHandlers({ origin });
   // Local per-process burst guard, not a distributed or platform limit.
@@ -160,6 +176,49 @@ export function createGatewayHttpHandlers({ origin, shop, registry, repository, 
     if (p.response_type !== "code" || p.code_challenge_method !== "S256" || !/^[A-Za-z0-9_-]{43}$/.test(p.code_challenge || "") || p.scope !== SCOPE || p.resource !== resource || !p.state || p.state.length > 2048 || /[\u0000-\u001f\u007f]/.test(p.state) || !await registry.validateClientRedirect({ clientId: p.client_id, redirectUri: p.redirect_uri })) throw new InputError();
     return p;
   }
+  async function resolveConsentParameters(url) {
+    if (!url.searchParams.has(TICKET_PARAM)) {
+      return authorizationParameters(url, true);
+    }
+    if (!embeddedContinuationEnabled) {
+      throw new Error("Embedded Shopify Admin continuation configuration required.");
+    }
+    if (url.searchParams.getAll(TICKET_PARAM).length !== 1) throw new InputError(400);
+    if (OAUTH_KEYS.some(key => url.searchParams.has(key))) throw new InputError(400);
+    const rawTicket = url.searchParams.get(TICKET_PARAM) || "";
+    if (!rawTicket || rawTicket.length > MAX_TICKET_CHARS) throw new InputError(400);
+    const dot = rawTicket.indexOf(".");
+    if (dot < 1 || rawTicket.indexOf(".", dot + 1) !== -1) throw new InputError(400);
+    const payloadB64 = rawTicket.slice(0, dot);
+    const sigB64 = rawTicket.slice(dot + 1);
+    if (!/^[A-Za-z0-9_-]+$/.test(payloadB64) || !/^[A-Za-z0-9_-]{43}$/.test(sigB64)) throw new InputError(400);
+    const payloadBytes = Buffer.from(payloadB64, "base64url");
+    const providedSig = Buffer.from(sigB64, "base64url");
+    if (payloadBytes.toString("base64url") !== payloadB64 || providedSig.toString("base64url") !== sigB64) throw new InputError(400);
+    const expectedSig = signContinuationPayload(continuationSecret, payloadB64);
+    if (providedSig.length !== expectedSig.length || !timingSafeEqual(providedSig, expectedSig)) throw new InputError(400);
+    let parsed;
+    try {
+      const jsonText = new TextDecoder("utf-8", { fatal: true }).decode(payloadBytes);
+      parsed = JSON.parse(jsonText);
+    } catch {
+      throw new InputError(400);
+    }
+    const at = now();
+    if (!Number.isSafeInteger(at) || at < 0) throw new Error("Invalid server clock.");
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || parsed.v !== 1 || parsed.origin !== origin || parsed.shop !== shop || !Number.isSafeInteger(parsed.exp) || parsed.exp <= at || parsed.exp > at + TICKET_TTL_MS + 30000 || !parsed.p || typeof parsed.p !== "object" || Array.isArray(parsed.p)) {
+      throw new InputError(400);
+    }
+    const synthetic = new URL(`${origin}/mcp/authorize`);
+    for (const [key, value] of Object.entries(parsed.p)) {
+      if (!OAUTH_KEYS.includes(key)) throw new InputError(400);
+      if (value !== null && value !== undefined) {
+        if (typeof value !== "string") throw new InputError(400);
+        synthetic.searchParams.set(key, value);
+      }
+    }
+    return authorizationParameters(synthetic, false);
+  }
   function callback(result) {
     const target = new URL(result.redirectUri);
     // Exact redirect was registered and validated when the consent was made.
@@ -175,6 +234,21 @@ export function createGatewayHttpHandlers({ origin, shop, registry, repository, 
     authorize(request) { return guarded(async () => {
       const url = urlFor(request); const wrong = checkMethod(request, "GET"); if (wrong) return wrong;
       const p = await authorizationParameters(url);
+      if (requireEmbeddedAuthorize && !embeddedContinuationEnabled) {
+        throw new Error("Embedded Shopify Admin continuation configuration required.");
+      }
+      if (embeddedContinuationEnabled) {
+        const at = now();
+        if (!Number.isSafeInteger(at) || at < 0) throw new Error("Invalid server clock.");
+        const payloadB64 = Buffer.from(JSON.stringify({ v: 1, origin, shop, exp: at + TICKET_TTL_MS, p }), "utf8").toString("base64url");
+        const sigB64 = signContinuationPayload(continuationSecret, payloadB64).toString("base64url");
+        const ticket = `${payloadB64}.${sigB64}`;
+        if (ticket.length > MAX_TICKET_CHARS) throw new InputError(400);
+        const destination = new URL(`https://admin.shopify.com/store/${storeHandle}/apps/${adminAppKey}/app/mcp-authorize`);
+        destination.searchParams.set(TICKET_PARAM, ticket);
+        if (destination.href.length > MAX_URL_CHARS) throw new InputError(400);
+        return new Response(null, { status: 302, headers: { Location: destination.href, "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } });
+      }
       const destination = new URL(`${origin}/app/mcp-authorize`);
       for (const [key, value] of Object.entries(p)) destination.searchParams.set(key, value);
       destination.searchParams.set("shop", shop);
@@ -185,7 +259,7 @@ export function createGatewayHttpHandlers({ origin, shop, registry, repository, 
       const context = await authenticateMerchantRequest(request);
       const actor = merchant(context);
       if (!actor) return json({ error: "not_authorized" }, 403);
-      const p = await authorizationParameters(url, true);
+      const p = await resolveConsentParameters(url);
       const result = await repository.createConsent({ merchant: actor, clientId: p.client_id, redirectUri: p.redirect_uri, codeChallenge: p.code_challenge, state: p.state, requestedResource: p.resource, scope: p.scope });
       return result.ok ? json(result) : repoError(result);
     }); },
