@@ -1,4 +1,4 @@
-// Proposed NEW app/utils/command-center.gateway-http.server.js
+// app/utils/command-center.gateway-http.server.js
 // Framework-neutral handlers; route modules and consent UI are separate.
 const SCOPE = "gateway:reports:read";
 const MAX_FORM_BYTES = 8192;
@@ -16,6 +16,37 @@ function json(value, status = 200, extra = {}) {
     "X-Content-Type-Options": "nosniff",
     ...extra,
   } });
+}
+function assertCanonicalOrigin(origin) {
+  const base = new URL(origin);
+  if (base.protocol !== "https:" || base.origin !== origin || base.pathname !== "/" || base.search || base.hash || base.username || base.password) {
+    throw new TypeError("Canonical HTTPS app origin required.");
+  }
+  return base;
+}
+function validateRequestUrl(request, origin) {
+  if (typeof request?.url !== "string" || request.url.length > MAX_URL_CHARS) throw new InputError(400);
+  const url = new URL(request.url);
+  if (url.origin !== origin) throw new InputError(400);
+  return url;
+}
+function checkCrossOriginHeader(request, origin) {
+  if (request.headers.has("origin") && request.headers.get("origin") !== origin) {
+    return json({ error: "origin_not_allowed" }, 403);
+  }
+  return null;
+}
+function checkMethod(request, expected) {
+  if (request.method !== expected) return json({ error: "method_not_allowed" }, 405, { Allow: expected });
+  return null;
+}
+async function guarded(action) {
+  try { return await action(); }
+  catch (error) {
+    // Preserve Shopify's own login/token-exchange redirects and boundaries.
+    if (error instanceof Response) throw error;
+    return json({ error: error instanceof InputError ? "invalid_request" : "temporarily_unavailable" }, error instanceof InputError ? error.status : 503);
+  }
 }
 async function formBody(request, allowed) {
   if ((request.headers.get("content-type") || "").split(";")[0].trim().toLowerCase() !== "application/x-www-form-urlencoded") throw new InputError(415);
@@ -48,11 +79,59 @@ async function formBody(request, allowed) {
 function clientError() { return json({ error: "invalid_client" }, 401, { "WWW-Authenticate": 'Basic realm="CommandCenterGateway"' }); }
 function repoError(result) { return json({ error: result.error || "invalid_grant" }, result.error === "temporarily_unavailable" ? 503 : 400); }
 
+export function createGatewayDiscoveryHandlers({ origin } = {}) {
+  assertCanonicalOrigin(origin);
+  const resource = `${origin}/mcp`;
+  const resourceMetadataUrl = `${origin}/.well-known/oauth-protected-resource`;
+
+  return Object.freeze({
+    serverMetadata(request) { return guarded(async () => {
+      validateRequestUrl(request, origin);
+      const forbiddenOrigin = checkCrossOriginHeader(request, origin);
+      if (forbiddenOrigin) return forbiddenOrigin;
+      const wrong = checkMethod(request, "GET");
+      if (wrong) return wrong;
+      return json({
+        issuer: origin,
+        authorization_endpoint: `${origin}/mcp/authorize`,
+        token_endpoint: `${origin}/mcp/token`,
+        revocation_endpoint: `${origin}/mcp/revoke`,
+        response_types_supported: ["code"],
+        grant_types_supported: ["authorization_code", "refresh_token"],
+        scopes_supported: [SCOPE],
+        code_challenge_methods_supported: ["S256"],
+        token_endpoint_auth_methods_supported: ["client_secret_basic", "client_secret_post"],
+        revocation_endpoint_auth_methods_supported: ["client_secret_basic", "client_secret_post"],
+      });
+    }); },
+    resourceMetadata(request) { return guarded(async () => {
+      validateRequestUrl(request, origin);
+      const forbiddenOrigin = checkCrossOriginHeader(request, origin);
+      if (forbiddenOrigin) return forbiddenOrigin;
+      const wrong = checkMethod(request, "GET");
+      if (wrong) return wrong;
+      return json({ resource, authorization_servers: [origin], scopes_supported: [SCOPE], bearer_methods_supported: ["header"] });
+    }); },
+    mcpDiscoveryProbe(request) { return guarded(async () => {
+      const url = validateRequestUrl(request, origin);
+      if (url.pathname !== "/mcp") return json({ error: "not_found" }, 404);
+      const forbiddenOrigin = checkCrossOriginHeader(request, origin);
+      if (forbiddenOrigin) return forbiddenOrigin;
+      const wrong = checkMethod(request, "POST");
+      if (wrong) return wrong;
+      return json({ error: "invalid_token" }, 401, {
+        "WWW-Authenticate": `Bearer resource_metadata="${resourceMetadataUrl}", scope="${SCOPE}"`,
+      });
+    }); },
+  });
+}
+
 export function createGatewayHttpHandlers({ origin, shop, registry, repository, authenticateMerchantRequest, handleMcp, now = Date.now } = {}) {
-  const base = new URL(origin);
-  if (base.protocol !== "https:" || base.origin !== origin || base.pathname !== "/" || base.search || base.hash || base.username || base.password || !/^[a-z0-9][a-z0-9-]*\.myshopify\.com$/.test(shop || "")) throw new TypeError("Canonical app origin and trusted shop required.");
+  assertCanonicalOrigin(origin);
+  if (!/^[a-z0-9][a-z0-9-]*\.myshopify\.com$/.test(shop || "")) throw new TypeError("Canonical app origin and trusted shop required.");
   if (typeof registry?.authenticateClient !== "function" || typeof registry?.validateClientRedirect !== "function" || !repository || typeof authenticateMerchantRequest !== "function" || typeof handleMcp !== "function" || typeof now !== "function") throw new TypeError("Complete private gateway dependencies required.");
   const resource = `${origin}/mcp`;
+  const discovery = createGatewayDiscoveryHandlers({ origin });
   // Local per-process burst guard, not a distributed or platform limit.
   let windowStartedAt = null;
   let credentialRequests = 0;
@@ -63,9 +142,7 @@ export function createGatewayHttpHandlers({ origin, shop, registry, repository, 
     return credentialRequests <= 100;
   }
   function urlFor(request) {
-    const url = new URL(request.url);
-    if (url.origin !== origin || request.url.length > MAX_URL_CHARS) throw new InputError(400);
-    return url;
+    return validateRequestUrl(request, origin);
   }
   function merchant(context) {
     const session = context?.session;
@@ -83,18 +160,6 @@ export function createGatewayHttpHandlers({ origin, shop, registry, repository, 
     if (p.response_type !== "code" || p.code_challenge_method !== "S256" || !/^[A-Za-z0-9_-]{43}$/.test(p.code_challenge || "") || p.scope !== SCOPE || p.resource !== resource || !p.state || p.state.length > 2048 || /[\u0000-\u001f\u007f]/.test(p.state) || !await registry.validateClientRedirect({ clientId: p.client_id, redirectUri: p.redirect_uri })) throw new InputError();
     return p;
   }
-  async function guarded(action) {
-    try { return await action(); }
-    catch (error) {
-      // Preserve Shopify's own login/token-exchange redirects and boundaries.
-      if (error instanceof Response) throw error;
-      return json({ error: error instanceof InputError ? "invalid_request" : "temporarily_unavailable" }, error instanceof InputError ? error.status : 503);
-    }
-  }
-  function method(request, expected) {
-    if (request.method !== expected) return json({ error: "method_not_allowed" }, 405, { Allow: expected });
-    return null;
-  }
   function callback(result) {
     const target = new URL(result.redirectUri);
     // Exact redirect was registered and validated when the consent was made.
@@ -105,27 +170,10 @@ export function createGatewayHttpHandlers({ origin, shop, registry, repository, 
   }
 
   return Object.freeze({
-    serverMetadata(request) { return guarded(async () => {
-      urlFor(request); const wrong = method(request, "GET"); if (wrong) return wrong;
-      return json({
-        issuer: origin,
-        authorization_endpoint: `${origin}/mcp/authorize`,
-        token_endpoint: `${origin}/mcp/token`,
-        revocation_endpoint: `${origin}/mcp/revoke`,
-        response_types_supported: ["code"],
-        grant_types_supported: ["authorization_code", "refresh_token"],
-        scopes_supported: [SCOPE],
-        code_challenge_methods_supported: ["S256"],
-        token_endpoint_auth_methods_supported: ["client_secret_basic", "client_secret_post"],
-        revocation_endpoint_auth_methods_supported: ["client_secret_basic", "client_secret_post"],
-      });
-    }); },
-    resourceMetadata(request) { return guarded(async () => {
-      urlFor(request); const wrong = method(request, "GET"); if (wrong) return wrong;
-      return json({ resource, authorization_servers: [origin], scopes_supported: [SCOPE], bearer_methods_supported: ["header"] });
-    }); },
+    serverMetadata: discovery.serverMetadata,
+    resourceMetadata: discovery.resourceMetadata,
     authorize(request) { return guarded(async () => {
-      const url = urlFor(request); const wrong = method(request, "GET"); if (wrong) return wrong;
+      const url = urlFor(request); const wrong = checkMethod(request, "GET"); if (wrong) return wrong;
       const p = await authorizationParameters(url);
       const destination = new URL(`${origin}/app/mcp-authorize`);
       for (const [key, value] of Object.entries(p)) destination.searchParams.set(key, value);
@@ -133,7 +181,7 @@ export function createGatewayHttpHandlers({ origin, shop, registry, repository, 
       return new Response(null, { status: 302, headers: { Location: destination.href, "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } });
     }); },
     consentLoader(request) { return guarded(async () => {
-      const url = urlFor(request); const wrong = method(request, "GET"); if (wrong) return wrong;
+      const url = urlFor(request); const wrong = checkMethod(request, "GET"); if (wrong) return wrong;
       const context = await authenticateMerchantRequest(request);
       const actor = merchant(context);
       if (!actor) return json({ error: "not_authorized" }, 403);
@@ -142,7 +190,7 @@ export function createGatewayHttpHandlers({ origin, shop, registry, repository, 
       return result.ok ? json(result) : repoError(result);
     }); },
     consentAction(request) { return guarded(async () => {
-      urlFor(request); const wrong = method(request, "POST"); if (wrong) return wrong;
+      urlFor(request); const wrong = checkMethod(request, "POST"); if (wrong) return wrong;
       if (request.headers.get("origin") !== origin) return json({ error: "origin_not_allowed" }, 403);
       const context = await authenticateMerchantRequest(request);
       const actor = merchant(context);
@@ -155,7 +203,7 @@ export function createGatewayHttpHandlers({ origin, shop, registry, repository, 
       return result.ok ? json({ ok: true, denied: result.denied === true, returnTo: callback(result) }) : repoError(result);
     }); },
     token(request) { return guarded(async () => {
-      urlFor(request); const wrong = method(request, "POST"); if (wrong) return wrong;
+      urlFor(request); const wrong = checkMethod(request, "POST"); if (wrong) return wrong;
       if (!admitted()) return json({ error: "temporarily_unavailable" }, 429, { "Retry-After": "60" });
       const form = await formBody(request, ["grant_type", "code", "redirect_uri", "code_verifier", "refresh_token", "scope", "resource", "client_id", "client_secret"]);
       const client = await registry.authenticateClient(request, form);
@@ -176,7 +224,7 @@ export function createGatewayHttpHandlers({ origin, shop, registry, repository, 
       return json(payload);
     }); },
     revoke(request) { return guarded(async () => {
-      urlFor(request); const wrong = method(request, "POST"); if (wrong) return wrong;
+      urlFor(request); const wrong = checkMethod(request, "POST"); if (wrong) return wrong;
       if (!admitted()) return json({ error: "temporarily_unavailable" }, 429, { "Retry-After": "60" });
       const form = await formBody(request, ["token", "token_type_hint", "client_id", "client_secret"]);
       const client = await registry.authenticateClient(request, form);
