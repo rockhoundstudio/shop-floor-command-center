@@ -80,3 +80,54 @@ model TaxonomyGid {
 
   @@unique([category, term], name: "category_term")
 }
+
+// Gateway authorization only. Existing sessions, cache and geology unchanged.
+enum GatewayOAuthGrantStatus {
+  PENDING
+  ACTIVE
+  REVOKED
+}
+
+enum GatewayOAuthCredentialKind {
+  CONSENT
+  CODE
+  ACCESS
+  REFRESH
+}
+
+model GatewayOAuthGrant {
+  id            String                  @id @default(cuid())
+  issuer        String
+  resource      String
+  shop          String
+  clientId      String
+  redirectUri   String
+  scope         String                  @default("gateway:reports:read")
+  state         String
+  codeChallenge String
+  sessionHash   String
+  status        GatewayOAuthGrantStatus @default(PENDING)
+  expiresAt     DateTime
+  authorizedAt  DateTime?
+  revokedAt     DateTime?
+  createdAt     DateTime                @default(now())
+  updatedAt     DateTime                @updatedAt
+  credentials   GatewayOAuthCredential[]
+
+  @@index([shop, status, expiresAt])
+  @@index([expiresAt])
+}
+
+model GatewayOAuthCredential {
+  tokenDigest String                     @id @db.Char(64)
+  kind        GatewayOAuthCredentialKind
+  grantId     String
+  grant       GatewayOAuthGrant          @relation(fields: [grantId], references: [id], onDelete: Cascade)
+  issuedAt    DateTime                   @default(now())
+  expiresAt   DateTime
+  usedAt      DateTime?
+  revokedAt   DateTime?
+
+  @@index([grantId, kind])
+  @@index([expiresAt])
+}
