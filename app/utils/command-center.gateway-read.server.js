@@ -16,7 +16,7 @@ import {
 const READ_SCOPE = "gateway:reports:read";
 const SHOP = /^[a-z0-9][a-z0-9-]*\.myshopify\.com$/;
 const PRODUCT = /^gid:\/\/shopify\/Product\/\d+$/;
-const MODES = ["live_bench_state", "theme_editor_readback", "theme_preview_observation", "gemini_grounded_research"];
+const MODES = ["live_bench_state", "theme_editor_readback", "theme_preview_observation", "gemini_grounded_research", "bench_v2_browser_review", "channel_flow_inspection"];
 const VIEWS = ["chunk", "index", "header", "review", "drawer", "field"];
 const SECTIONS = ["report", "ui_audit"];
 const HANDOFF_OPS = ["status", "peek"];
