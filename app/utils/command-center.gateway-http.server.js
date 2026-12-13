@@ -4,36 +4,6 @@ const SCOPE = "gateway:reports:read";
 const MAX_FORM_BYTES = 8192;
 const MAX_URL_CHARS = 8192;
 const OAUTH_KEYS = ["client_id", "redirect_uri", "response_type", "scope", "state", "resource", "code_challenge", "code_challenge_method"];
-// BEGIN TEMPORARY DIAGNOSTIC (GATEWAY_URL_DIAG) - Remove with evidenced fix.
-const DIAG_ALLOWED_PATHS = new Set([
-  "/.well-known/oauth-protected-resource",
-  "/.well-known/oauth-authorization-server",
-  "/mcp",
-]);
-const diagLoggedPaths = new Set();
-function logUrlOriginMismatchOnce(request, url) {
-  try {
-    const pathname = url?.pathname;
-    if (typeof pathname !== "string" || !DIAG_ALLOWED_PATHS.has(pathname)) return;
-    if (diagLoggedPaths.has(pathname) || diagLoggedPaths.size >= 3) return;
-    const method = typeof request?.method === "string" ? request.method : "";
-    const protocol = typeof url?.protocol === "string" ? url.protocol : "";
-    const host = typeof url?.host === "string" ? url.host : "";
-    if (
-      !method || method.length > 16 ||
-      !protocol || protocol.length > 16 ||
-      !host || host.length > 255 ||
-      /[\u0000-\u001f\u007f]/.test(`${method}${protocol}${host}`)
-    ) {
-      return;
-    }
-    diagLoggedPaths.add(pathname);
-    console.warn(`GATEWAY_URL_DIAG ${JSON.stringify({ method, pathname, protocol, host })}`);
-  } catch {
-    // Diagnostic failure must never alter the original InputError(400) rejection.
-  }
-}
-// END TEMPORARY DIAGNOSTIC (GATEWAY_URL_DIAG)
 class InputError extends Error {
   constructor(status = 400) { super("Invalid gateway request"); this.status = status; }
 }
@@ -57,10 +27,7 @@ function assertCanonicalOrigin(origin) {
 function validateRequestUrl(request, origin) {
   if (typeof request?.url !== "string" || request.url.length > MAX_URL_CHARS) throw new InputError(400);
   const url = new URL(request.url);
-  if (url.origin !== origin) {
-    logUrlOriginMismatchOnce(request, url);
-    throw new InputError(400);
-  }
+  if (url.origin !== origin) throw new InputError(400);
   return url;
 }
 function checkCrossOriginHeader(request, origin) {

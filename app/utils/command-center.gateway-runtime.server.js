@@ -12,6 +12,7 @@ import {
   createGatewayHttpHandlers,
 } from "./command-center.gateway-http.server.js";
 
+const MAX_URL_CHARS = 8192;
 const SHOP_PATTERN = /^[a-z0-9][a-z0-9-]*\.myshopify\.com$/;
 const DISCOVERY_METHODS = new Set(["serverMetadata", "resourceMetadata"]);
 const PRIVATE_METHODS = new Set(["authorize", "consentLoader", "consentAction", "token", "revoke"]);
@@ -22,7 +23,20 @@ let cachedDiscovery = null;
 let cachedPrivateKey = null;
 let cachedPrivateHandlers = null;
 
-function resolveCanonicalOrigin() {
+function invalidRequestResponse() {
+  return new Response(JSON.stringify({ error: "invalid_request" }), {
+    status: 400,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Pragma": "no-cache",
+      "Referrer-Policy": "no-referrer",
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
+}
+
+function resolveCanonicalBase() {
   if (process.env.COMMAND_CENTER_MCP_ENABLED !== "true") {
     throw new Error("Gateway disabled.");
   }
@@ -38,18 +52,87 @@ function resolveCanonicalOrigin() {
   ) {
     throw new Error("Canonical HTTPS app URL required.");
   }
-  return configuredUrl.origin;
+  return configuredUrl;
+}
+
+function hasExactRawAuthority(rawUrl, scheme, expectedHost) {
+  const prefix = `${scheme}//${expectedHost}`;
+  if (!rawUrl.toLowerCase().startsWith(prefix.toLowerCase())) {
+    return false;
+  }
+  if (rawUrl.length === prefix.length) {
+    return true;
+  }
+  const nextChar = rawUrl.charAt(prefix.length);
+  return nextChar === "/" || nextChar === "?" || nextChar === "#";
+}
+
+function adaptCanonicalRequest(request, base) {
+  if (!request || typeof request.url !== "string" || request.url.length === 0 || request.url.length > MAX_URL_CHARS) {
+    return { ok: false, response: invalidRequestResponse() };
+  }
+  let parsed;
+  try {
+    parsed = new URL(request.url);
+  } catch {
+    return { ok: false, response: invalidRequestResponse() };
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    return { ok: false, response: invalidRequestResponse() };
+  }
+  if (parsed.hostname !== base.hostname || parsed.port !== base.port || parsed.host !== base.host) {
+    return { ok: false, response: invalidRequestResponse() };
+  }
+  if (parsed.protocol === "https:") {
+    if (!hasExactRawAuthority(request.url, "https:", base.host)) {
+      return { ok: false, response: invalidRequestResponse() };
+    }
+    return { ok: true, request };
+  }
+  if (parsed.protocol !== "http:") {
+    return { ok: false, response: invalidRequestResponse() };
+  }
+  // Note: WHATWG URL / native Fetch Request may strip explicit default :80 upstream
+  // before dispatchGateway executes; reject any explicit :80 still observable here.
+  if (!hasExactRawAuthority(request.url, "http:", base.host)) {
+    return { ok: false, response: invalidRequestResponse() };
+  }
+  const canonicalUrl = `${base.origin}${parsed.pathname}${parsed.search}${parsed.hash}`;
+  if (canonicalUrl.length > MAX_URL_CHARS) {
+    return { ok: false, response: invalidRequestResponse() };
+  }
+  const method = typeof request.method === "string" && request.method ? request.method : "GET";
+  const upperMethod = method.toUpperCase();
+  const canCarryBody = upperMethod !== "GET" && upperMethod !== "HEAD";
+  if (canCarryBody && request.bodyUsed === true) {
+    return { ok: false, response: invalidRequestResponse() };
+  }
+  const init = {
+    method,
+    headers: new Headers(request.headers),
+    signal: request.signal,
+  };
+  if (typeof request.redirect === "string") init.redirect = request.redirect;
+  if (typeof request.integrity === "string" && request.integrity) init.integrity = request.integrity;
+  if (typeof request.keepalive === "boolean") init.keepalive = request.keepalive;
+  if (typeof request.referrerPolicy === "string" && request.referrerPolicy) init.referrerPolicy = request.referrerPolicy;
+  if (canCarryBody && request.body !== null && request.body !== undefined) {
+    init.body = request.body;
+    init.duplex = "half";
+  }
+  return { ok: true, request: new Request(canonicalUrl, init) };
 }
 
 function configureDiscovery() {
-  const origin = resolveCanonicalOrigin();
+  const base = resolveCanonicalBase();
+  const origin = base.origin;
   if (cachedDiscovery && cachedDiscoveryKey === origin) {
-    return { origin, discovery: cachedDiscovery };
+    return { base, origin, discovery: cachedDiscovery };
   }
   const discovery = createGatewayDiscoveryHandlers({ origin });
   cachedDiscoveryKey = origin;
   cachedDiscovery = discovery;
-  return { origin, discovery };
+  return { base, origin, discovery };
 }
 
 function isUnregisteredBootstrapState() {
@@ -115,15 +198,20 @@ export async function dispatchGateway(method, request) {
     if (!ALL_METHODS.has(method)) {
       throw new Error("Unknown gateway handler.");
     }
-    const { origin, discovery } = configureDiscovery();
+    const { base, origin, discovery } = configureDiscovery();
+    const adapted = adaptCanonicalRequest(request, base);
+    if (!adapted.ok) {
+      return adapted.response;
+    }
+    const canonicalRequest = adapted.request;
     if (DISCOVERY_METHODS.has(method)) {
-      return await discovery[method](request);
+      return await discovery[method](canonicalRequest);
     }
     if (method === "mcp" && isUnregisteredBootstrapState()) {
-      return await discovery.mcpDiscoveryProbe(request);
+      return await discovery.mcpDiscoveryProbe(canonicalRequest);
     }
     const handlers = configurePrivate(origin);
-    return await handlers[method](request);
+    return await handlers[method](canonicalRequest);
   } catch (error) {
     if (error instanceof Response) throw error;
     // Never return configuration text, token material or Prisma error details.
