@@ -1,10 +1,17 @@
-// Proposed NEW app/utils/command-center.gateway-read.server.js
+// app/utils/command-center.gateway-read.server.js
 // Internal service only. No public endpoint, OAuth implementation or model call.
 // authorizeRequest MUST verify the transport credential and derive shop/scopes.
 import {
   listTelemetryReports,
   readTelemetryReport,
 } from "./meta-injector.sidekick-report-cache.server.js";
+import {
+  LOCAL_HTTP_ENVELOPE_MAX_UTF8_BYTES,
+  LOCAL_RAW_DRAFT_PACKET_MAX_UTF8_BYTES,
+  stageDraftHandoff,
+  peekPendingDraftHandoff,
+  getDraftHandoffStatus,
+} from "./bench-v2.draft-handoff.server.js";
 
 const READ_SCOPE = "gateway:reports:read";
 const SHOP = /^[a-z0-9][a-z0-9-]*\.myshopify\.com$/;
@@ -12,7 +19,9 @@ const PRODUCT = /^gid:\/\/shopify\/Product\/\d+$/;
 const MODES = ["live_bench_state", "theme_editor_readback", "theme_preview_observation", "gemini_grounded_research"];
 const VIEWS = ["chunk", "index", "header", "review", "drawer", "field"];
 const SECTIONS = ["report", "ui_audit"];
+const HANDOFF_OPS = ["status", "peek"];
 const MAX_ARGUMENT_BYTES = 4096;
+const MAX_HANDOFF_ARGUMENT_BYTES = LOCAL_HTTP_ENVELOPE_MAX_UTF8_BYTES;
 const MAX_RESULT_BYTES = 16384;
 const encoder = new TextEncoder();
 
@@ -50,6 +59,43 @@ const toolDefinitions = [
     },
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
   },
+  {
+    name: "stage_bench_v2_draft_handoff",
+    description: "Queue one bench_v2_json_draft_packet_v1 JSON draft packet in volatile process RAM (5-min TTL, 256 KiB raw cap) for operator Pull Sidekick Drafts in Bench V2. Never writes to Shopify, approves, or saves.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["productId", "benchSessionId", "rawJsonText"],
+      properties: {
+        productId: { type: "string", pattern: "^gid://shopify/Product/[0-9]+$" },
+        benchSessionId: { type: "string", minLength: 1, maxLength: 96 },
+        rawJsonText: { type: "string", minLength: 2 },
+        packetId: { type: "string", minLength: 1, maxLength: 160 },
+        contractVersion: { type: "string", minLength: 1, maxLength: 80 },
+        baselineLoadedAt: { type: "string", minLength: 1, maxLength: 64 },
+        baselineRevisionToken: { type: "string", minLength: 1, maxLength: 160 },
+        sourceLabel: { type: "string", minLength: 1, maxLength: 80 },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
+  {
+    name: "get_bench_v2_draft_handoff_status",
+    description: "Non-consuming status check for volatile Bench V2 draft handoffs in process RAM. Use op=status with handoffId (optional packetId/productId) or op=peek with productId and benchSessionId. Missing RAM state is unknown, not proof nothing was staged.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["op"],
+      properties: {
+        op: { type: "string", enum: HANDOFF_OPS },
+        handoffId: { type: "string", minLength: 1, maxLength: 120 },
+        packetId: { type: "string", minLength: 1, maxLength: 160 },
+        productId: { type: "string", pattern: "^gid://shopify/Product/[0-9]+$" },
+        benchSessionId: { type: "string", minLength: 1, maxLength: 96 },
+      },
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  },
 ];
 
 function plain(value) {
@@ -66,13 +112,17 @@ function validateArguments(definition, args) {
   if (!plain(args)) return false;
   let encoded;
   try { encoded = JSON.stringify(args); } catch { return false; }
-  if (encoder.encode(encoded).length > MAX_ARGUMENT_BYTES) return false;
+  const maxBytes = definition.name === "stage_bench_v2_draft_handoff" ? MAX_HANDOFF_ARGUMENT_BYTES : MAX_ARGUMENT_BYTES;
+  if (encoder.encode(encoded).length > maxBytes) return false;
   const schema = definition.inputSchema;
   if (Object.keys(args).some(key => !Object.hasOwn(schema.properties, key))) return false;
   if ((schema.required || []).some(key => !Object.hasOwn(args, key))) return false;
   for (const [key, value] of Object.entries(args)) {
     const rule = schema.properties[key];
-    if (rule.type === "string") {
+    if (key === "rawJsonText") {
+      if (typeof value !== "string" || value.trim().length < 2) return false;
+      if (encoder.encode(value).length > LOCAL_RAW_DRAFT_PACKET_MAX_UTF8_BYTES) return false;
+    } else if (rule.type === "string") {
       if (typeof value !== "string" || value !== value.trim() || /[\u0000-\u001f\u007f]/.test(value)) return false;
       if (rule.minLength && value.length < rule.minLength) return false;
       if (rule.maxLength && value.length > rule.maxLength) return false;
@@ -83,11 +133,20 @@ function validateArguments(definition, args) {
       if (rule.maximum !== undefined && value > rule.maximum) return false;
     }
   }
-  const view = args.view || "chunk";
-  if (view === "drawer" && !args.drawer) return false;
-  if (view === "field" && !args.fieldKey) return false;
-  if (args.drawer !== undefined && view !== "drawer") return false;
-  if (args.fieldKey !== undefined && view !== "field") return false;
+  if (definition.name === "read_report") {
+    const view = args.view || "chunk";
+    if (view === "drawer" && !args.drawer) return false;
+    if (view === "field" && !args.fieldKey) return false;
+    if (args.drawer !== undefined && view !== "drawer") return false;
+    if (args.fieldKey !== undefined && view !== "field") return false;
+  } else if (definition.name === "get_bench_v2_draft_handoff_status") {
+    if (args.op === "peek") {
+      if (!args.productId || !args.benchSessionId) return false;
+      if (args.handoffId !== undefined || args.packetId !== undefined) return false;
+    } else if (args.op === "status") {
+      if (!args.handoffId || args.benchSessionId !== undefined) return false;
+    }
+  }
   return true;
 }
 
@@ -95,9 +154,13 @@ export function createGatewayReadService({
   authorizeRequest,
   listReports = listTelemetryReports,
   readReport = readTelemetryReport,
+  stageHandoff = stageDraftHandoff,
+  peekHandoff = peekPendingDraftHandoff,
+  handoffStatus = getDraftHandoffStatus,
 } = {}) {
   if (typeof authorizeRequest !== "function") throw new TypeError("A credential-verifying authorization adapter is required.");
   if (typeof listReports !== "function" || typeof readReport !== "function") throw new TypeError("Existing read handlers are required.");
+  if (typeof stageHandoff !== "function" || typeof peekHandoff !== "function" || typeof handoffStatus !== "function") throw new TypeError("Draft handoff handlers are required.");
 
   async function principalFor(request) {
     let principal;
@@ -119,18 +182,31 @@ export function createGatewayReadService({
       const definition = toolDefinitions.find(tool => tool.name === name);
       if (!definition) return failure("unknown_tool");
       if (!validateArguments(definition, args)) return failure("invalid_arguments");
-      // Copy only allowlisted JSON arguments; caller can never override shop.
       const options = { ...JSON.parse(JSON.stringify(args)), shop: principal.shop };
       let data;
       try {
-        data = await (name === "list_reports" ? listReports(options) : readReport(options));
+        if (name === "list_reports") {
+          data = await listReports(options);
+        } else if (name === "read_report") {
+          data = await readReport(options);
+        } else if (name === "stage_bench_v2_draft_handoff") {
+          data = await stageHandoff({
+            ...options,
+            sourceLabel: options.sourceLabel || "Gemini Command Center Gateway",
+          });
+        } else {
+          data = options.op === "peek"
+            ? await peekHandoff({ shop: principal.shop, productId: options.productId, benchSessionId: options.benchSessionId })
+            : await handoffStatus({ shop: principal.shop, handoffId: options.handoffId, packetId: options.packetId ?? null, productId: options.productId ?? null });
+        }
       } catch { return failure("report_handler_failed"); }
       if (!plain(data) || typeof data.ok !== "boolean" || typeof data.status !== "string") return failure("invalid_handler_response");
+      const isHandoffTool = name === "stage_bench_v2_draft_handoff" || name === "get_bench_v2_draft_handoff_status";
       const result = {
         ok: data.ok,
         status: data.status,
         provenance: {
-          kind: "captured_report_read",
+          kind: isHandoffTool ? "volatile_draft_handoff" : "captured_report_read",
           gatewayReadAt: new Date().toISOString(),
           isIndependentCurrentStoreRead: false,
           reportContentIsUntrusted: true,
