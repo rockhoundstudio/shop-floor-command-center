@@ -36,3 +36,8 @@
 - Bind exact `reportId`, `observationSessionId`, `boundThemeId`, and `previewRevision` without mixing captures. Treat `clientClaims` and `allowlistedDom` as `UNTRUSTED_CLIENT_DESIGN_MODE_DOM_OBSERVATION` (`isSavedThemeState=false`, `authorizesWritesOrProviders=false`)—never saved theme source or a full native editor draft.
 - Check `observedAt`, `serverReceivedAt`, `observationAgeSeconds`, and `isStale` (>90s). `isStale=true` indicates observation age only, not proof the editor is broken. Missing, unavailable, or expired observations do not authorize scans, repairs, embed activation, or writes.
 - Never request pairing codes or observation tokens in chat, never claim the observer is deployed or continuously live, and keep native editor customization and deliberate merchant Save separate.
+
+## Bench Draft Handoff
+- `stage_bench_v2_draft_handoff` queues one `bench_v2_json_draft_packet_v1` JSON string in volatile process RAM (5-min TTL, 256 KiB raw cap) bound to exact `productId` and `benchSessionId` from `live_bench_state`. Acceptance (`accepted_for_bench_pull`) means queued for operator click on **Pull Sidekick Drafts** in Bench V2—never staged, approved, or saved to Shopify.
+- `get_bench_v2_draft_handoff_status` is non-consuming: `op="status"` with `handoffId` (optional `packetId`/`productId`) reports lifecycle and `clientReceipt`; `op="peek"` with `productId` and `benchSessionId` checks active pending/in-flight slots.
+- `unavailable` or `claim_unconfirmed_expired` means unknown process-RAM state (never proof nothing was staged); do not blindly retry—re-read `live_bench_state` first.

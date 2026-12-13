@@ -2,7 +2,16 @@ const TELEMETRY_ENDPOINT =
   "https://shop-floor-command-center.onrender.com/api/meta-injector-telemetry";
 const STATUS_ENDPOINT =
   "https://shop-floor-command-center.onrender.com/api/sidekick-research-status";
+const DRAFT_HANDOFF_ENDPOINT =
+  "https://shop-floor-command-center.onrender.com/api/bench-v2-draft-handoff";
 const REQUEST_TIMEOUT_MS = 4500;
+const POST_TIMEOUT_MS = 8000;
+const LOCAL_RAW_DRAFT_PACKET_MAX_UTF8_BYTES = 262144;
+const LOCAL_HTTP_ENVELOPE_MAX_UTF8_BYTES = 589824;
+const BENCH_V2_JSON_DRAFT_PACKET_SCHEMA = "bench_v2_json_draft_packet_v1";
+const CONTROL_CHAR_REGEX = /[\u0000-\u001F\u007F]/;
+const STRICT_ISO_TIMESTAMP_PATTERN =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 const MAX_RESPONSE_UTF8_BYTES = 3500;
 const MAX_REQUEST_KEY_CHARS = 160;
 const PRODUCT_GID_REGEX = /^gid:\/\/shopify\/Product\/\d+$/;
@@ -25,6 +34,25 @@ const ALLOWED_READ_KEYS = new Set([
 ]);
 
 const ALLOWED_STATUS_KEYS = new Set(["metaobjectId", "requestKey"]);
+
+const ALLOWED_STAGE_HANDOFF_KEYS = new Set([
+  "productId",
+  "benchSessionId",
+  "packetId",
+  "rawJsonText",
+  "contractVersion",
+  "baselineLoadedAt",
+  "baselineRevisionToken",
+  "sourceLabel",
+]);
+
+const ALLOWED_HANDOFF_STATUS_KEYS = new Set([
+  "op",
+  "handoffId",
+  "packetId",
+  "productId",
+  "benchSessionId",
+]);
 
 const ALLOWED_READ_SECTIONS = new Set(["report", "ui_audit"]);
 
@@ -558,23 +586,172 @@ function buildStatusSearchParams(rawInput) {
   return { ok: true, params };
 }
 
+function isValidTrimmedId(value, maxLen) {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  return trimmed.length > 0 && trimmed === value && trimmed.length <= maxLen && !CONTROL_CHAR_REGEX.test(trimmed);
+}
+
+function buildStageHandoffBody(rawInput) {
+  if (!isPlainObject(rawInput)) {
+    return { ok: false, error: buildErrorResult("invalid_request", "invalid_input", "Tool input must be a plain object.") };
+  }
+  const keyError = validateAllowedKeys(rawInput, ALLOWED_STAGE_HANDOFF_KEYS, "stage_bench_v2_draft_handoff");
+  if (keyError) return { ok: false, error: keyError };
+
+  if (typeof rawInput.productId !== "string" || !PRODUCT_GID_REGEX.test(rawInput.productId)) {
+    return { ok: false, error: buildErrorResult("invalid_request", "invalid_product_id", "productId must match gid://shopify/Product/<digits>.") };
+  }
+  if (!isValidTrimmedId(rawInput.benchSessionId, 96)) {
+    return { ok: false, error: buildErrorResult("invalid_request", "invalid_bench_session_id", "benchSessionId must be a trimmed string up to 96 chars.") };
+  }
+  if (typeof rawInput.rawJsonText !== "string" || rawInput.rawJsonText.trim().length === 0) {
+    return { ok: false, error: buildErrorResult("invalid_request", "empty_packet_text", "rawJsonText must be a non-empty JSON string.") };
+  }
+  const rawBytes = getUtf8ByteLength(rawInput.rawJsonText);
+  if (rawBytes > LOCAL_RAW_DRAFT_PACKET_MAX_UTF8_BYTES) {
+    return { ok: false, error: buildErrorResult("invalid_request", "raw_packet_too_large", `rawJsonText (${rawBytes} bytes) exceeds 256 KiB cap.`) };
+  }
+
+  let parsed;
+  try { parsed = JSON.parse(rawInput.rawJsonText); } catch {
+    return { ok: false, error: buildErrorResult("invalid_request", "malformed_packet_json", "rawJsonText is not valid JSON.") };
+  }
+  if (!isPlainObject(parsed) || parsed.schema !== BENCH_V2_JSON_DRAFT_PACKET_SCHEMA) {
+    return { ok: false, error: buildErrorResult("invalid_request", "invalid_packet_schema", `Packet schema must be "${BENCH_V2_JSON_DRAFT_PACKET_SCHEMA}".`) };
+  }
+  if (parsed.productId !== rawInput.productId || parsed.benchSessionId !== rawInput.benchSessionId) {
+    return { ok: false, error: buildErrorResult("invalid_request", "packet_context_mismatch", "Packet productId and benchSessionId must match arguments.") };
+  }
+  if (!isValidTrimmedId(parsed.packetId, 160) || !isValidTrimmedId(parsed.contractVersion, 80)) {
+    return { ok: false, error: buildErrorResult("invalid_request", "invalid_packet_identity", "Packet requires trimmed packetId and contractVersion.") };
+  }
+  if (!Array.isArray(parsed.entries) || parsed.entries.length === 0 || parsed.entries.length > 120) {
+    return { ok: false, error: buildErrorResult("invalid_request", "invalid_packet_entries", "packet.entries must hold 1 to 120 entries.") };
+  }
+
+  const body = {
+    intent: "stage_handoff",
+    productId: rawInput.productId,
+    benchSessionId: rawInput.benchSessionId,
+    rawJsonText: rawInput.rawJsonText,
+  };
+
+  if (rawInput.packetId !== undefined && rawInput.packetId !== null) {
+    if (!isValidTrimmedId(rawInput.packetId, 160) || rawInput.packetId !== parsed.packetId) {
+      return { ok: false, error: buildErrorResult("invalid_request", "packet_id_mismatch", "Optional packetId must match packet.packetId.") };
+    }
+    body.packetId = rawInput.packetId;
+  }
+  if (rawInput.contractVersion !== undefined && rawInput.contractVersion !== null) {
+    if (typeof rawInput.contractVersion !== "string" || rawInput.contractVersion !== parsed.contractVersion) {
+      return { ok: false, error: buildErrorResult("invalid_request", "contract_version_mismatch", "Optional contractVersion must match packet.contractVersion.") };
+    }
+    body.contractVersion = rawInput.contractVersion;
+  }
+  if (rawInput.baselineLoadedAt !== undefined && rawInput.baselineLoadedAt !== null) {
+    const ts = typeof rawInput.baselineLoadedAt === "string" ? rawInput.baselineLoadedAt.trim() : "";
+    if (!ts || ts.length > 64 || !STRICT_ISO_TIMESTAMP_PATTERN.test(ts) || !Number.isFinite(Date.parse(ts))) {
+      return { ok: false, error: buildErrorResult("invalid_request", "invalid_baseline_loaded_at", "baselineLoadedAt must be a valid ISO-8601 timestamp.") };
+    }
+    body.baselineLoadedAt = ts;
+  }
+  if (rawInput.baselineRevisionToken !== undefined && rawInput.baselineRevisionToken !== null) {
+    if (!isValidTrimmedId(rawInput.baselineRevisionToken, 160)) {
+      return { ok: false, error: buildErrorResult("invalid_request", "invalid_baseline_revision_token", "baselineRevisionToken must be a trimmed string up to 160 chars.") };
+    }
+    body.baselineRevisionToken = rawInput.baselineRevisionToken;
+  }
+  if (rawInput.sourceLabel !== undefined && rawInput.sourceLabel !== null) {
+    if (typeof rawInput.sourceLabel !== "string" || !rawInput.sourceLabel.trim() || CONTROL_CHAR_REGEX.test(rawInput.sourceLabel)) {
+      return { ok: false, error: buildErrorResult("invalid_request", "invalid_source_label", "sourceLabel must be a clean non-empty string.") };
+    }
+    body.sourceLabel = rawInput.sourceLabel.trim().slice(0, 80);
+  }
+
+  const serializedBody = JSON.stringify(body);
+  if (getUtf8ByteLength(serializedBody) > LOCAL_HTTP_ENVELOPE_MAX_UTF8_BYTES) {
+    return { ok: false, error: buildErrorResult("invalid_request", "http_envelope_too_large", "Encoded POST body exceeds 576 KiB cap.") };
+  }
+  return { ok: true, serializedBody };
+}
+
+function buildHandoffStatusSearchParams(rawInput) {
+  if (!isPlainObject(rawInput)) {
+    return { ok: false, error: buildErrorResult("invalid_request", "invalid_input", "Tool input must be a plain object with required op.") };
+  }
+  const keyError = validateAllowedKeys(rawInput, ALLOWED_HANDOFF_STATUS_KEYS, "get_bench_v2_draft_handoff_status");
+  if (keyError) return { ok: false, error: keyError };
+
+  const op = typeof rawInput.op === "string" ? rawInput.op.trim() : "";
+  const params = new URLSearchParams();
+
+  if (op === "peek") {
+    if (rawInput.handoffId !== undefined && rawInput.handoffId !== null) {
+      return { ok: false, error: buildErrorResult("invalid_request", "unexpected_handoff_id", 'handoffId is not accepted for op="peek".') };
+    }
+    if (rawInput.packetId !== undefined && rawInput.packetId !== null) {
+      return { ok: false, error: buildErrorResult("invalid_request", "unexpected_packet_id", 'packetId is not accepted for op="peek".') };
+    }
+    if (typeof rawInput.productId !== "string" || !PRODUCT_GID_REGEX.test(rawInput.productId)) {
+      return { ok: false, error: buildErrorResult("invalid_request", "invalid_product_id", 'op="peek" requires exact productId.') };
+    }
+    if (!isValidTrimmedId(rawInput.benchSessionId, 96)) {
+      return { ok: false, error: buildErrorResult("invalid_request", "invalid_bench_session_id", 'op="peek" requires trimmed benchSessionId.') };
+    }
+    params.set("op", "peek");
+    params.set("productId", rawInput.productId);
+    params.set("benchSessionId", rawInput.benchSessionId);
+    return { ok: true, params };
+  }
+
+  if (op === "status") {
+    if (rawInput.benchSessionId !== undefined && rawInput.benchSessionId !== null) {
+      return { ok: false, error: buildErrorResult("invalid_request", "unexpected_bench_session_id", 'benchSessionId is not accepted for op="status".') };
+    }
+    if (!isValidTrimmedId(rawInput.handoffId, 120)) {
+      return { ok: false, error: buildErrorResult("invalid_request", "invalid_handoff_id", 'op="status" requires trimmed handoffId.') };
+    }
+    params.set("op", "status");
+    params.set("handoffId", rawInput.handoffId);
+    if (rawInput.packetId !== undefined && rawInput.packetId !== null) {
+      if (!isValidTrimmedId(rawInput.packetId, 160)) {
+        return { ok: false, error: buildErrorResult("invalid_request", "invalid_packet_id", "Optional packetId must be a trimmed string.") };
+      }
+      params.set("packetId", rawInput.packetId);
+    }
+    if (rawInput.productId !== undefined && rawInput.productId !== null) {
+      if (typeof rawInput.productId !== "string" || !PRODUCT_GID_REGEX.test(rawInput.productId)) {
+        return { ok: false, error: buildErrorResult("invalid_request", "invalid_product_id", "Optional productId must match gid://shopify/Product/<digits>.") };
+      }
+      params.set("productId", rawInput.productId);
+    }
+    return { ok: true, params };
+  }
+
+  return { ok: false, error: buildErrorResult("invalid_request", "invalid_op", 'op must be "status" or "peek".') };
+}
+
 async function fetchJsonGetEndpoint(endpointUrl, searchParams, serviceLabel) {
+  return await fetchJsonEndpoint(`${endpointUrl}?${searchParams.toString()}`, { method: "GET", headers: { Accept: "application/json" } }, serviceLabel, REQUEST_TIMEOUT_MS);
+}
+
+async function fetchJsonPostEndpoint(endpointUrl, serializedBody, serviceLabel) {
+  return await fetchJsonEndpoint(endpointUrl, { method: "POST", headers: { Accept: "application/json", "Content-Type": "application/json; charset=utf-8" }, body: serializedBody }, serviceLabel, POST_TIMEOUT_MS);
+}
+
+async function fetchJsonEndpoint(requestUrl, requestInit, serviceLabel, timeoutMs) {
   const controller = new AbortController();
   let timedOut = false;
 
   const timerId = setTimeout(() => {
     timedOut = true;
     controller.abort();
-  }, REQUEST_TIMEOUT_MS);
-
-  const requestUrl = `${endpointUrl}?${searchParams.toString()}`;
+  }, timeoutMs);
 
   try {
     const response = await fetch(requestUrl, {
-      method: "GET",
-      headers: {
-        Accept: "application/json",
-      },
+      ...requestInit,
       redirect: "manual",
       signal: controller.signal,
     });
@@ -648,7 +825,7 @@ async function fetchJsonGetEndpoint(endpointUrl, searchParams, serviceLabel) {
       return buildErrorResult(
         "error",
         "request_timeout",
-        `${serviceLabel} request timed out after ${REQUEST_TIMEOUT_MS}ms.`
+        `${serviceLabel} request timed out after ${timeoutMs}ms.`
       );
     }
     return buildErrorResult(
@@ -669,28 +846,42 @@ async function fetchStatusGet(searchParams) {
   return await fetchJsonGetEndpoint(STATUS_ENDPOINT, searchParams, "status");
 }
 
+async function fetchDraftHandoffGet(searchParams) {
+  return await fetchJsonGetEndpoint(DRAFT_HANDOFF_ENDPOINT, searchParams, "draft_handoff");
+}
+
+async function fetchDraftHandoffPost(serializedBody) {
+  return await fetchJsonPostEndpoint(DRAFT_HANDOFF_ENDPOINT, serializedBody, "draft_handoff");
+}
+
 export default async function extension() {
   shopify.tools.register("list_meta_injector_reports", async (input) => {
     const built = buildListSearchParams(input);
-    if (!built.ok) {
-      return built.error;
-    }
+    if (!built.ok) return built.error;
     return await fetchTelemetryGet(built.params);
   });
 
   shopify.tools.register("read_meta_injector_report", async (input) => {
     const built = buildReadSearchParams(input);
-    if (!built.ok) {
-      return built.error;
-    }
+    if (!built.ok) return built.error;
     return await fetchTelemetryGet(built.params);
   });
 
   shopify.tools.register("get_sidekick_research_request_status", async (input) => {
     const built = buildStatusSearchParams(input);
-    if (!built.ok) {
-      return built.error;
-    }
+    if (!built.ok) return built.error;
     return await fetchStatusGet(built.params);
+  });
+
+  shopify.tools.register("stage_bench_v2_draft_handoff", async (input) => {
+    const built = buildStageHandoffBody(input);
+    if (!built.ok) return built.error;
+    return await fetchDraftHandoffPost(built.serializedBody);
+  });
+
+  shopify.tools.register("get_bench_v2_draft_handoff_status", async (input) => {
+    const built = buildHandoffStatusSearchParams(input);
+    if (!built.ok) return built.error;
+    return await fetchDraftHandoffGet(built.params);
   });
 }

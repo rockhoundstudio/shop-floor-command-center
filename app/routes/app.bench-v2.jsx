@@ -7,9 +7,10 @@
 // - Owns authoritative per-product baseline, staged proposals, exact-value
 //   approvals, Keep Original decisions, Clone Test Fence state, on-demand
 //   freshness probe & dirty-draft reconciliation, post-save deferred loader
-//   replay, shared live-state refs, JSON draft importer, writer controller,
-//   AI scan controller, standardized reference loader, and settled Sidekick
-//   telemetry coordination (`useBenchV2SettledTelemetryCoordinator`).
+//   replay, shared live-state refs, JSON draft importer, Sidekick draft
+//   handoff pull client, writer controller, AI scan controller, standardized
+//   reference loader, and settled Sidekick telemetry coordination
+//   (`useBenchV2SettledTelemetryCoordinator`).
 // - Delegates stateless workspace rendering to `BenchV2WorkspaceView`.
 // ==========================================================================
 
@@ -55,6 +56,9 @@ import {
   hasExplicitReferenceReplacementFlag,
   useBenchV2JsonDraftImporter
 } from "../utils/bench-v2.json-draft-importer.jsx";
+import {
+  useBenchV2DraftHandoffPull
+} from "../utils/bench-v2.draft-handoff-client.jsx";
 import {
   useBenchV2AiScanController,
   useBenchV2DeferredAiReferenceResolver
@@ -959,7 +963,8 @@ export default function BenchV2Route() {
     handleApplyPastedJsonDraftPacket,
     handleClearJsonImportPasteText,
     handleDismissJsonImportReport,
-    captureImportPreconditions
+    captureImportPreconditions,
+    applyExternalJsonDraftPacket
   } = useBenchV2JsonDraftImporter({
     activeProductId,
     activeProductIdRef,
@@ -983,6 +988,25 @@ export default function BenchV2Route() {
     allowClonePolicyHeldFieldsRef: effectiveAllowClonePolicyHeldFieldsRef
   });
 
+  // 9E. Explicit Sidekick Draft Handoff Pull Hook (Click-Only, Precondition-Bound, Receipt-Tracked)
+  const {
+    isDraftHandoffPullBusy,
+    currentDraftHandoffStatus,
+    handlePullSidekickDrafts,
+    handleDismissDraftHandoffStatus
+  } = useBenchV2DraftHandoffPull({
+    activeProductId,
+    activeProductIdRef,
+    benchSessionIdRef,
+    currentBaselineRef,
+    isSwitchingSelectedProductRef,
+    isAnyOperationBusyRef,
+    isJsonImportBusy,
+    captureImportPreconditions,
+    applyExternalJsonDraftPacket,
+    setClientPrevalidationBanner
+  });
+
   // 8. Save Request Tracking, Prevalidation, No-Write Preflight & Verified-Only Readback Controller Hook
   const {
     isWriterBusy,
@@ -999,7 +1023,7 @@ export default function BenchV2Route() {
     currentBaselineRef,
     isAiScanBusyRef,
     isRefChoicesBusyRef,
-    isJsonImportBusy,
+    isJsonImportBusy: isJsonImportBusy || isDraftHandoffPullBusy,
     proposedByProduct,
     setProposedByProduct,
     approvalsByProduct,
@@ -1232,7 +1256,11 @@ export default function BenchV2Route() {
   }, [freshnessFetcher.state, freshnessFetcher.data]);
 
   const isMutatingOrSwitchingBusy = Boolean(
-    isWriterBusy || isJsonImportBusy || isBaselineReloading || isSwitchingSelectedProduct
+    isWriterBusy ||
+      isJsonImportBusy ||
+      isDraftHandoffPullBusy ||
+      isBaselineReloading ||
+      isSwitchingSelectedProduct
   );
   isScanBlockingBusyRef.current = isMutatingOrSwitchingBusy;
 
@@ -1261,7 +1289,7 @@ export default function BenchV2Route() {
     isAnyOperationBusyRef,
     isScanBlockingBusyRef,
     ensureStandardizedReferenceChoicesLoadedOrInFlightRef,
-    isJsonImportBusy,
+    isJsonImportBusy: isJsonImportBusy || isDraftHandoffPullBusy,
     proposedByProduct,
     proposedByProductRef,
     setProposedByProduct,
@@ -1292,7 +1320,7 @@ export default function BenchV2Route() {
     rawCurrentBaseline,
     baselineByProductRef,
     stagedVisionCandidatesByProductRef,
-    isWriterBusy: isWriterBusy || isJsonImportBusy,
+    isWriterBusy: isWriterBusy || isJsonImportBusy || isDraftHandoffPullBusy,
     isAiScanBusy,
     isBaselineReloading,
     setClientPrevalidationBanner
@@ -1461,7 +1489,7 @@ export default function BenchV2Route() {
     if (e && typeof e.preventDefault === "function") {
       e.preventDefault();
     }
-    if (isAnyOperationBusy || isJsonImportBusy || isPickerLoading) return;
+    if (isAnyOperationBusy || isJsonImportBusy || isDraftHandoffPullBusy || isPickerLoading) return;
     const cleanQuery = searchInputText.trim();
     setCommittedSearchQuery(cleanQuery);
     setPickerCursorHistory([]);
@@ -1471,7 +1499,7 @@ export default function BenchV2Route() {
   };
 
   const handleClearProductSearch = () => {
-    if (isAnyOperationBusy || isJsonImportBusy || isPickerLoading) return;
+    if (isAnyOperationBusy || isJsonImportBusy || isDraftHandoffPullBusy || isPickerLoading) return;
     setSearchInputText("");
     setCommittedSearchQuery("");
     setPickerCursorHistory([]);
@@ -1480,7 +1508,7 @@ export default function BenchV2Route() {
   };
 
   const handleNextProductPage = () => {
-    if (isAnyOperationBusy || isJsonImportBusy || isPickerLoading) return;
+    if (isAnyOperationBusy || isJsonImportBusy || isDraftHandoffPullBusy || isPickerLoading) return;
     const nextCursor = pickerPageState?.pageInfo?.endCursor;
     if (!pickerPageState?.pageInfo?.hasNextPage || !nextCursor) return;
 
@@ -1493,6 +1521,7 @@ export default function BenchV2Route() {
     if (
       isAnyOperationBusy ||
       isJsonImportBusy ||
+      isDraftHandoffPullBusy ||
       isPickerLoading ||
       pickerCursorHistory.length === 0
     ) {
@@ -1505,24 +1534,34 @@ export default function BenchV2Route() {
   };
 
   const handleSelectProductGid = (nextProductGid) => {
-    if (isWriterBusy || isAiScanBusy || isRefChoicesBusy || isJsonImportBusy) {
+    if (
+      isWriterBusy ||
+      isAiScanBusy ||
+      isRefChoicesBusy ||
+      isJsonImportBusy ||
+      isDraftHandoffPullBusy
+    ) {
       setClientPrevalidationBanner({
         tone: "warning",
         title: isWriterBusy
           ? "Cannot switch products while saving"
           : isAiScanBusy
             ? "Cannot switch products while AI Scan is running"
-            : isJsonImportBusy
-              ? "Cannot switch products while reading JSON draft packet"
-              : "Cannot switch products while loading reference choices",
+            : isDraftHandoffPullBusy
+              ? "Cannot switch products while pulling Sidekick drafts"
+              : isJsonImportBusy
+                ? "Cannot switch products while reading JSON draft packet"
+                : "Cannot switch products while loading reference choices",
         reasons: [
           isWriterBusy
             ? "Wait for the current save request to finish before switching products."
             : isAiScanBusy
               ? "Wait for the current AI Scan to finish before switching products."
-              : isJsonImportBusy
-                ? "Wait for the current JSON draft import to finish before switching products."
-                : "Wait for the current reference choices request to finish before switching products."
+              : isDraftHandoffPullBusy
+                ? "Wait for the current Sidekick draft pull to finish before switching products."
+                : isJsonImportBusy
+                  ? "Wait for the current JSON draft import to finish before switching products."
+                  : "Wait for the current reference choices request to finish before switching products."
         ]
       });
       return;
@@ -1637,6 +1676,7 @@ export default function BenchV2Route() {
     if (
       isAnyOperationBusyRef.current ||
       isJsonImportBusy ||
+      isDraftHandoffPullBusy ||
       isSwitchingSelectedProductRef.current ||
       !isCurrentRefChoicesBoundAndFreshRef.current ||
       !latestSnap ||
@@ -1712,7 +1752,7 @@ export default function BenchV2Route() {
       return;
     }
 
-    if (isAnyOperationBusy || isJsonImportBusy) {
+    if (isAnyOperationBusy || isJsonImportBusy || isDraftHandoffPullBusy) {
       setClientPrevalidationBanner({
         tone: "warning",
         title: "Cannot edit reference list while an operation is busy",
@@ -2349,7 +2389,7 @@ export default function BenchV2Route() {
     stagedVisionCandidatesByProduct,
     activeFilter,
     openDrawersById,
-    isWriterBusy: isWriterBusy || isJsonImportBusy,
+    isWriterBusy: isWriterBusy || isJsonImportBusy || isDraftHandoffPullBusy,
     isAiScanBusy,
     isRefChoicesBusy,
     isBaselineReloading,
@@ -2386,7 +2426,7 @@ export default function BenchV2Route() {
     isForegroundProductSwitchLoading,
     isSwitchingSelectedProduct,
     isWriterBusy,
-    isJsonImportBusy,
+    isJsonImportBusy: isJsonImportBusy || isDraftHandoffPullBusy,
     isAiScanBusy,
     isRefChoicesBusy,
     isBaselineReloading,
@@ -2408,10 +2448,15 @@ export default function BenchV2Route() {
   );
 
   const prevPageDisabled =
-    isAnyOperationBusy || isJsonImportBusy || isPickerLoading || pickerCursorHistory.length === 0;
+    isAnyOperationBusy ||
+    isJsonImportBusy ||
+    isDraftHandoffPullBusy ||
+    isPickerLoading ||
+    pickerCursorHistory.length === 0;
   const nextPageDisabled =
     isAnyOperationBusy ||
     isJsonImportBusy ||
+    isDraftHandoffPullBusy ||
     isPickerLoading ||
     !pickerPageState?.pageInfo?.hasNextPage ||
     !pickerPageState?.pageInfo?.endCursor;
@@ -2487,6 +2532,7 @@ export default function BenchV2Route() {
       isBaselineReloading={isBaselineReloading}
       isPickerLoading={isPickerLoading}
       isRefChoicesBusy={isRefChoicesBusy}
+      isDraftHandoffPullBusy={isDraftHandoffPullBusy}
       isJsonImportBusy={isJsonImportBusy}
       isFreshnessProbeBusy={isFreshnessProbeBusy}
       canRetryRefChoicesForCurrentProduct={canRetryRefChoicesForCurrentProduct}
@@ -2529,6 +2575,9 @@ export default function BenchV2Route() {
       handleApplyPastedJsonDraftPacket={handleApplyPastedJsonDraftPacket}
       handleClearJsonImportPasteText={handleClearJsonImportPasteText}
       handleDismissJsonImportReport={handleDismissJsonImportReport}
+      currentDraftHandoffStatus={currentDraftHandoffStatus}
+      handlePullSidekickDrafts={handlePullSidekickDrafts}
+      handleDismissDraftHandoffStatus={handleDismissDraftHandoffStatus}
       isCloneTestModeEnabled={isCloneTestModeEnabled}
       onToggleCloneTestMode={handleToggleCloneTestMode}
       allowClonePolicyHeldFieldsFlag={allowClonePolicyHeldFieldsFlag}

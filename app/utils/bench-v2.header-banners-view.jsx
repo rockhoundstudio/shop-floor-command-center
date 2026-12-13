@@ -33,6 +33,11 @@ export const BANNER_TONE_PALETTES = Object.freeze({
     border: "2px solid #1d4ed8",
     color: "#1e3a8a"
   }),
+  success: Object.freeze({
+    backgroundColor: "#f0fdf4",
+    border: "2px solid #15803d",
+    color: "#14532d"
+  }),
   successNoColor: Object.freeze({
     backgroundColor: "#f0fdf4",
     border: "2px solid #15803d"
@@ -200,6 +205,7 @@ export function resolveBenchV2ForegroundTaskStatus({
   isBaselineReloading = false,
   isAiScanBusy = false,
   isRefChoicesBusy = false,
+  isDraftHandoffPullBusy = false,
   isJsonImportBusy = false,
   isPickerLoading = false,
   activeProductTitle = ""
@@ -243,6 +249,12 @@ export function resolveBenchV2ForegroundTaskStatus({
     return {
       taskKey: "resolving_references",
       label: `Resolving standardized reference choices for ${cleanTitle}...`
+    };
+  }
+  if (isDraftHandoffPullBusy) {
+    return {
+      taskKey: "pulling_sidekick_drafts",
+      label: `Claiming and validating Sidekick draft packet for ${cleanTitle}...`
     };
   }
   if (isJsonImportBusy) {
@@ -494,6 +506,11 @@ export function BenchV2HeaderAndBannersView({
   handleApplyPastedJsonDraftPacket = null,
   handleClearJsonImportPasteText = null,
   handleDismissJsonImportReport = null,
+  // Authorized Sidekick Draft Handoff Pull props (safe backward-compatible defaults)
+  isDraftHandoffPullBusy = false,
+  currentDraftHandoffStatus = null,
+  handlePullSidekickDrafts = null,
+  handleDismissDraftHandoffStatus = null,
   // Optional controlled hardware visibility & review count props (safe backward-compatible defaults)
   showHardwareFields = true,
   onToggleShowHardwareFields = null,
@@ -552,15 +569,18 @@ export function BenchV2HeaderAndBannersView({
       typeof handleApplyPastedJsonDraftPacket === "function"
   );
 
+  const hasDraftHandoffPullWiring = typeof handlePullSidekickDrafts === "function";
+  const isImportOrHandoffBusy = Boolean(isJsonImportBusy || isDraftHandoffPullBusy);
+
   const isExclusiveOperationBusy =
     typeof isMutatingOrSwitchingBusy === "boolean"
       ? Boolean(
           isMutatingOrSwitchingBusy ||
             isWriterBusy ||
             isBaselineReloading ||
-            isJsonImportBusy
+            isImportOrHandoffBusy
         )
-      : Boolean(isWriterBusy || isBaselineReloading || isJsonImportBusy);
+      : Boolean(isWriterBusy || isBaselineReloading || isImportOrHandoffBusy);
 
   const isCurrentBaselineBoundToActiveProduct = Boolean(
     currentBaseline && currentBaseline.productId === activeProductId
@@ -582,9 +602,17 @@ export function BenchV2HeaderAndBannersView({
   const isJsonImportControlDisabled = Boolean(
     !hasJsonImportWiring ||
       isAnyOperationBusy ||
-      isJsonImportBusy ||
+      isImportOrHandoffBusy ||
       !currentBaseline ||
       currentBaseline.productId !== activeProductId
+  );
+
+  const isPullSidekickDraftsDisabled = Boolean(
+    !hasDraftHandoffPullWiring ||
+      isAnyOperationBusy ||
+      isImportOrHandoffBusy ||
+      isSwitchingSelectedProduct ||
+      !isCurrentBaselineBoundToActiveProduct
   );
 
   const safePasteText =
@@ -603,6 +631,7 @@ export function BenchV2HeaderAndBannersView({
     isBaselineReloading: Boolean(isBaselineReloading),
     isAiScanBusy: Boolean(isAiScanBusy),
     isRefChoicesBusy: Boolean(isRefChoicesBusy),
+    isDraftHandoffPullBusy: Boolean(isDraftHandoffPullBusy),
     isJsonImportBusy: Boolean(isJsonImportBusy),
     isPickerLoading: Boolean(isPickerLoading),
     activeProductTitle
@@ -615,7 +644,7 @@ export function BenchV2HeaderAndBannersView({
     isSwitchingSelectedProduct: Boolean(isSwitchingSelectedProduct),
     isBaselineReloading: Boolean(isBaselineReloading),
     isWriterBusy: Boolean(isWriterBusy),
-    isJsonImportBusy: Boolean(isJsonImportBusy),
+    isJsonImportBusy: isImportOrHandoffBusy,
     isAiScanBusy: Boolean(isAiScanBusy),
     isRefChoicesBusy: Boolean(isRefChoicesBusy),
     hasSyncCallback
@@ -629,13 +658,13 @@ export function BenchV2HeaderAndBannersView({
     isBaselineReloading || isSwitchingSelectedProduct
   );
   const isReloadButtonDisabled = Boolean(
-    isAnyOperationBusy || isJsonImportBusy || isSwitchingSelectedProduct
+    isAnyOperationBusy || isImportOrHandoffBusy || isSwitchingSelectedProduct
   );
   const isSaveButtonDisabled = Boolean(
-    isAnyOperationBusy || isJsonImportBusy || validApprovedRowsCount === 0
+    isAnyOperationBusy || isImportOrHandoffBusy || validApprovedRowsCount === 0
   );
   const isSearchButtonDisabled = Boolean(
-    isAnyOperationBusy || isJsonImportBusy || isPickerLoading
+    isAnyOperationBusy || isImportOrHandoffBusy || isPickerLoading
   );
   const isValidatePasteButtonDisabled = Boolean(
     isJsonImportControlDisabled || safePasteText.trim() === ""
@@ -965,6 +994,51 @@ export function BenchV2HeaderAndBannersView({
 
             <button
               type="button"
+              onClick={() => {
+                if (isPullSidekickDraftsDisabled || !hasDraftHandoffPullWiring) return;
+                handlePullSidekickDrafts();
+              }}
+              disabled={isPullSidekickDraftsDisabled}
+              title={
+                !hasDraftHandoffPullWiring
+                  ? "Sidekick draft handoff pull pending route connection."
+                  : "Claim and validate pending Sidekick draft packet for this product and Bench session (stages unapproved drafts only)."
+              }
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                justifyContent: "center",
+                padding: "10px 18px",
+                fontSize: "16px",
+                fontWeight: 700,
+                backgroundColor: isDraftHandoffPullBusy
+                  ? "#0f766e"
+                  : isPullSidekickDraftsDisabled
+                    ? "#cbd5e1"
+                    : "#f0fdfa",
+                color: isDraftHandoffPullBusy
+                  ? "#ffffff"
+                  : isPullSidekickDraftsDisabled
+                    ? "#334155"
+                    : "#115e59",
+                border: "2px solid #0f766e",
+                borderRadius: "8px",
+                cursor: isPullSidekickDraftsDisabled ? "not-allowed" : "pointer"
+              }}
+            >
+              {isDraftHandoffPullBusy && (
+                <BenchV2TaskSpinner
+                  size={20}
+                  trackColor="#5eead4"
+                  indicatorColor="#ffffff"
+                  marginRight="8px"
+                />
+              )}
+              {isDraftHandoffPullBusy ? "Pulling Drafts..." : "Pull Sidekick Drafts"}
+            </button>
+
+            <button
+              type="button"
               onClick={handleExplicitAiScanProduct}
               disabled={isAiScanControlDisabled}
               style={{
@@ -1010,7 +1084,7 @@ export function BenchV2HeaderAndBannersView({
               disabled={
                 !hasJsonImportWiring ||
                 isAnyOperationBusy ||
-                isJsonImportBusy ||
+                isImportOrHandoffBusy ||
                 !currentBaseline
               }
               title={
@@ -1029,6 +1103,7 @@ export function BenchV2HeaderAndBannersView({
                   ? "#1e293b"
                   : !hasJsonImportWiring ||
                     isAnyOperationBusy ||
+                    isDraftHandoffPullBusy ||
                     !currentBaseline
                     ? "#cbd5e1"
                     : isJsonImportPanelOpen
@@ -1038,6 +1113,7 @@ export function BenchV2HeaderAndBannersView({
                   ? "#ffffff"
                   : !hasJsonImportWiring ||
                     isAnyOperationBusy ||
+                    isDraftHandoffPullBusy ||
                     !currentBaseline
                     ? "#334155"
                     : isJsonImportPanelOpen
@@ -1048,7 +1124,7 @@ export function BenchV2HeaderAndBannersView({
                 cursor:
                   !hasJsonImportWiring ||
                   isAnyOperationBusy ||
-                  isJsonImportBusy ||
+                  isImportOrHandoffBusy ||
                   !currentBaseline
                     ? "not-allowed"
                     : "pointer"
@@ -1480,7 +1556,7 @@ export function BenchV2HeaderAndBannersView({
                 id="bench-v2-product-search-input"
                 type="text"
                 value={searchInputText}
-                disabled={isAnyOperationBusy || isJsonImportBusy}
+                disabled={isAnyOperationBusy || isImportOrHandoffBusy}
                 placeholder="Type product or stone name, then press Enter or Search..."
                 onChange={(e) => setSearchInputText(e.target.value)}
                 style={{
@@ -1632,8 +1708,8 @@ export function BenchV2HeaderAndBannersView({
                   <button
                     type="button"
                     onClick={handlePreviousProductPage}
-                    disabled={prevPageDisabled || isJsonImportBusy}
-                    style={getPagerButtonStyle(prevPageDisabled || isJsonImportBusy)}
+                    disabled={prevPageDisabled || isImportOrHandoffBusy}
+                    style={getPagerButtonStyle(prevPageDisabled || isImportOrHandoffBusy)}
                   >
                     Previous 50
                   </button>
@@ -1645,8 +1721,8 @@ export function BenchV2HeaderAndBannersView({
                   <button
                     type="button"
                     onClick={handleNextProductPage}
-                    disabled={nextPageDisabled || isJsonImportBusy}
-                    style={getPagerButtonStyle(nextPageDisabled || isJsonImportBusy)}
+                    disabled={nextPageDisabled || isImportOrHandoffBusy}
+                    style={getPagerButtonStyle(nextPageDisabled || isImportOrHandoffBusy)}
                   >
                     Next 50
                   </button>
@@ -1740,7 +1816,7 @@ export function BenchV2HeaderAndBannersView({
                                   color: "#1d4ed8"
                                 }}
                               >
-- {stagedCountForItem} draft
+                                &bull; {stagedCountForItem} draft
                                 {stagedCountForItem === 1 ? "" : "s"}
                                 {approvedCountForItem > 0
                                   ? ` (${approvedCountForItem} approved)`
@@ -1765,7 +1841,7 @@ export function BenchV2HeaderAndBannersView({
 
                         <button
                           type="button"
-                          disabled={isAnyOperationBusy || isJsonImportBusy || isCurrent}
+                          disabled={isAnyOperationBusy || isImportOrHandoffBusy || isCurrent}
                           onClick={() => handleSelectProductGid(item.id)}
                           style={{
                             padding: "9px 18px",
@@ -1773,11 +1849,11 @@ export function BenchV2HeaderAndBannersView({
                             fontWeight: 700,
                             backgroundColor: isCurrent
                               ? "#15803d"
-                              : isAnyOperationBusy || isJsonImportBusy
+                              : isAnyOperationBusy || isImportOrHandoffBusy
                                 ? "#cbd5e1"
                                 : "#0f172a",
                             color:
-                              isCurrent || (!isAnyOperationBusy && !isJsonImportBusy)
+                              isCurrent || (!isAnyOperationBusy && !isImportOrHandoffBusy)
                                 ? "#ffffff"
                                 : "#334155",
                             border: isCurrent
@@ -1785,7 +1861,7 @@ export function BenchV2HeaderAndBannersView({
                               : "2px solid #0f172a",
                             borderRadius: "8px",
                             cursor:
-                              isAnyOperationBusy || isJsonImportBusy || isCurrent
+                              isAnyOperationBusy || isImportOrHandoffBusy || isCurrent
                                 ? "not-allowed"
                                 : "pointer",
                             flexShrink: 0
@@ -2065,6 +2141,99 @@ export function BenchV2HeaderAndBannersView({
                 &bull; {errMsg}
               </div>
             ))}
+        </div>
+      )}
+
+      {/* DISMISSIBLE SIDEKICK DRAFT HANDOFF PULL STATUS BANNER */}
+      {currentDraftHandoffStatus && (
+        <div
+          role="region"
+          aria-label="Sidekick Draft Handoff Status"
+          style={getBannerBoxStyle(
+            currentDraftHandoffStatus.tone === "success"
+              ? "success"
+              : currentDraftHandoffStatus.tone === "warning"
+                ? "warning"
+                : currentDraftHandoffStatus.tone === "info"
+                  ? "info"
+                  : "error",
+            "16px 20px"
+          )}
+        >
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "flex-start",
+              gap: "12px"
+            }}
+          >
+            <div>
+              <div style={{ fontSize: "17px", fontWeight: 700 }}>
+                {currentDraftHandoffStatus.title || "Sidekick Draft Handoff Status"}
+              </div>
+              <div style={{ marginTop: "4px", fontSize: "15px", color: "#0f172a" }}>
+                {currentDraftHandoffStatus.message}
+              </div>
+              {(currentDraftHandoffStatus.handoffId ||
+                currentDraftHandoffStatus.packetId ||
+                currentDraftHandoffStatus.errorCode) && (
+                <div style={{ marginTop: "6px", fontSize: "13px", color: "#334155" }}>
+                  {currentDraftHandoffStatus.handoffId && (
+                    <>
+                      Handoff ID: <code>{currentDraftHandoffStatus.handoffId}</code>
+                    </>
+                  )}
+                  {currentDraftHandoffStatus.packetId && (
+                    <>
+                      {currentDraftHandoffStatus.handoffId ? " | " : ""}
+                      Packet ID: <code>{currentDraftHandoffStatus.packetId}</code>
+                    </>
+                  )}
+                  {currentDraftHandoffStatus.sourceLabel && (
+                    <>
+                      {" "}
+                      | Source: {currentDraftHandoffStatus.sourceLabel}
+                    </>
+                  )}
+                  {" | "}Approved: <code>false</code> | Saved: <code>false</code>
+                  {currentDraftHandoffStatus.errorCode && (
+                    <>
+                      {" "}
+                      | Code: <code>{currentDraftHandoffStatus.errorCode}</code>
+                    </>
+                  )}
+                </div>
+              )}
+              {currentDraftHandoffStatus.receiptStatusNote && (
+                <div style={{ marginTop: "4px", fontSize: "13px", color: "#475569" }}>
+                  {currentDraftHandoffStatus.receiptStatusNote}
+                </div>
+              )}
+            </div>
+            {typeof handleDismissDraftHandoffStatus === "function" && (
+              <button
+                type="button"
+                onClick={handleDismissDraftHandoffStatus}
+                style={DISMISS_BTN_STYLE}
+              >
+                Dismiss
+              </button>
+            )}
+          </div>
+
+          {Array.isArray(currentDraftHandoffStatus.stagedDestinations) &&
+            currentDraftHandoffStatus.stagedDestinations.length > 0 && (
+              <details style={{ marginTop: "8px", fontSize: "14px", color: "#0f172a" }}>
+                <summary style={{ cursor: "pointer", fontWeight: 700 }}>
+                  Pulled Unapproved Destinations (
+                  {currentDraftHandoffStatus.stagedDestinations.length})
+                </summary>
+                <div style={{ marginTop: "4px" }}>
+                  <code>{currentDraftHandoffStatus.stagedDestinations.join(", ")}</code>
+                </div>
+              </details>
+            )}
         </div>
       )}
 

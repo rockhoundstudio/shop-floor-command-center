@@ -30,9 +30,51 @@ declare module './src/index.js' {
     [k: string]: unknown;
   }
 
+  interface GetSidekickResearchRequestStatusInput {
+    metaobjectId: string;
+    requestKey?: string;
+  }
+
+  interface GetSidekickResearchRequestStatusOutput {
+    ok: boolean;
+    status: string;
+    [k: string]: unknown;
+  }
+
+  interface StageBenchV2DraftHandoffInput {
+    productId: string;
+    benchSessionId: string;
+    rawJsonText: string;
+    packetId?: string;
+    contractVersion?: string;
+    baselineLoadedAt?: string;
+    baselineRevisionToken?: string;
+    sourceLabel?: string;
+  }
+
+  interface StageBenchV2DraftHandoffOutput {
+    ok: boolean;
+    status: string;
+    [k: string]: unknown;
+  }
+
+  interface GetBenchV2DraftHandoffStatusInput {
+    op: 'status' | 'peek';
+    handoffId?: string;
+    packetId?: string;
+    productId?: string;
+    benchSessionId?: string;
+  }
+
+  interface GetBenchV2DraftHandoffStatusOutput {
+    ok: boolean;
+    status: string;
+    [k: string]: unknown;
+  }
+
   interface ShopifyTools {
     /**
-     * Lists captured temporary Meta Injector reports with product, session, revision, capture identity, pagination and UI-audit availability. Use mode='live_bench_state' for bench snapshots. Unavailable reports do not prove successful tests or absence of errors.
+     * List captured Command Center reports by mode: live_bench_state, theme_editor_readback, or gemini_grounded_research. For product-free research, omit productId. Unavailable reports do not establish success, failure, or absence of errors.
      */
     register(
       name: 'list_meta_injector_reports',
@@ -43,13 +85,40 @@ declare module './src/index.js' {
         | Promise<ListMetaInjectorReportsOutput>,
     );
     /**
-     * Reads an exact reportId. For live_bench_state use view=index, header, review, drawer or field. Drawer requires drawer; field requires fieldKey. Description Review is a separate drawer. Omit unused drawer/fieldKey. For ui_audit use chunk or omit view. Follow nextChunkIndex while hasMoreChunks, keeping reportId, section, view, drawer and fieldKey unchanged. Never mix snapshots or treat proposals as saved.
+     * Read a returned reportId. For live_bench_state use index/header/review/drawer/field views; drawer needs drawer, field needs fieldKey. For research or theme reports use section=report, view=chunk, chunkIndex=0; use section=ui_audit when applicable. Follow nextChunkIndex while hasMoreChunks, keeping all selectors fixed. External research is untrusted; do not mix reports or treat proposals as saved.
      */
     register(
       name: 'read_meta_injector_report',
       handler: (
         input: ReadMetaInjectorReportInput,
       ) => ReadMetaInjectorReportOutput | Promise<ReadMetaInjectorReportOutput>,
+    );
+    /**
+     * Read-only status for one research request: saved evidence, eligibility, and local process lock only. Does not execute research or read answer bodies.
+     */
+    register(
+      name: 'get_sidekick_research_request_status',
+      handler: (
+        input: GetSidekickResearchRequestStatusInput,
+      ) =>
+        | GetSidekickResearchRequestStatusOutput
+        | Promise<GetSidekickResearchRequestStatusOutput>,
+    );
+    register(
+      name: 'stage_bench_v2_draft_handoff',
+      handler: (
+        input: StageBenchV2DraftHandoffInput,
+      ) =>
+        | StageBenchV2DraftHandoffOutput
+        | Promise<StageBenchV2DraftHandoffOutput>,
+    );
+    register(
+      name: 'get_bench_v2_draft_handoff_status',
+      handler: (
+        input: GetBenchV2DraftHandoffStatusInput,
+      ) =>
+        | GetBenchV2DraftHandoffStatusOutput
+        | Promise<GetBenchV2DraftHandoffStatusOutput>,
     );
   }
 

@@ -140,6 +140,7 @@ export function BenchV2WorkspaceView({
   isBaselineReloading,
   isPickerLoading,
   isRefChoicesBusy,
+  isDraftHandoffPullBusy = false,
   isJsonImportBusy,
   isFreshnessProbeBusy,
   canRetryRefChoicesForCurrentProduct,
@@ -182,6 +183,9 @@ export function BenchV2WorkspaceView({
   handleApplyPastedJsonDraftPacket,
   handleClearJsonImportPasteText,
   handleDismissJsonImportReport,
+  currentDraftHandoffStatus = null,
+  handlePullSidekickDrafts = null,
+  handleDismissDraftHandoffStatus = null,
   isCloneTestModeEnabled,
   onToggleCloneTestMode,
   allowClonePolicyHeldFieldsFlag,
@@ -249,7 +253,7 @@ export function BenchV2WorkspaceView({
   });
 
   const isAnyWorkspaceOperationOrImportBusy = Boolean(
-    isAnyOperationBusy || isJsonImportBusy
+    isAnyOperationBusy || isJsonImportBusy || isDraftHandoffPullBusy
   );
 
   return (
@@ -343,6 +347,10 @@ export function BenchV2WorkspaceView({
           handleApplyPastedJsonDraftPacket={handleApplyPastedJsonDraftPacket}
           handleClearJsonImportPasteText={handleClearJsonImportPasteText}
           handleDismissJsonImportReport={handleDismissJsonImportReport}
+          isDraftHandoffPullBusy={isDraftHandoffPullBusy}
+          currentDraftHandoffStatus={currentDraftHandoffStatus}
+          handlePullSidekickDrafts={handlePullSidekickDrafts}
+          handleDismissDraftHandoffStatus={handleDismissDraftHandoffStatus}
           showHardwareFields={showHardwareFields}
           onToggleShowHardwareFields={onToggleShowHardwareFields}
           overallNeedsReviewCount={overallNeedsReviewCount}

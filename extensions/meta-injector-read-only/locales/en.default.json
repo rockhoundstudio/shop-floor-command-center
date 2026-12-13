@@ -1,4 +1,4 @@
 {
-  "name": "Meta Injector Test Reports",
-  "description": "List and read captured temporary Command Center reports when available, including product/Bench snapshots, theme-editor readback, and grounded research reports. Read-only; does not run scans, generate reports, or modify store data."
+    "name":  "Meta Injector Test Reports",
+    "description":  "List and read captured Command Center reports (live Bench snapshots, theme-editor readback, grounded research), check research request status, and stage or inspect volatile Bench V2 JSON draft handoffs for operator pull. Never approves, saves, or modifies Shopify store data."
 }
