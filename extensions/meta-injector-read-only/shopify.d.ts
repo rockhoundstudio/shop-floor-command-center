@@ -41,23 +41,6 @@ declare module './src/index.js' {
     [k: string]: unknown;
   }
 
-  interface StageBenchV2DraftHandoffInput {
-    productId: string;
-    benchSessionId: string;
-    rawJsonText: string;
-    packetId?: string;
-    contractVersion?: string;
-    baselineLoadedAt?: string;
-    baselineRevisionToken?: string;
-    sourceLabel?: string;
-  }
-
-  interface StageBenchV2DraftHandoffOutput {
-    ok: boolean;
-    status: string;
-    [k: string]: unknown;
-  }
-
   interface GetBenchV2DraftHandoffStatusInput {
     op: 'status' | 'peek';
     handoffId?: string;
@@ -103,17 +86,6 @@ declare module './src/index.js' {
       ) =>
         | GetSidekickResearchRequestStatusOutput
         | Promise<GetSidekickResearchRequestStatusOutput>,
-    );
-    /**
-     * Stage one bench_v2_json_draft_packet_v1 JSON draft packet into volatile process RAM (5-min TTL) for operator Pull Sidekick Drafts in Bench V2. Never writes to Shopify, approves, or saves.
-     */
-    register(
-      name: 'stage_bench_v2_draft_handoff',
-      handler: (
-        input: StageBenchV2DraftHandoffInput,
-      ) =>
-        | StageBenchV2DraftHandoffOutput
-        | Promise<StageBenchV2DraftHandoffOutput>,
     );
     /**
      * Non-consuming status check for volatile Bench V2 draft handoffs. Use op=status with handoffId (optional packetId/productId) or op=peek with productId and benchSessionId. Missing RAM state is unknown, not proof nothing was staged.

@@ -32,10 +32,17 @@
     "outputSchema": {
       "type": "object",
       "properties": {
-        "ok": { "type": "boolean" },
-        "status": { "type": "string" }
+        "ok": {
+          "type": "boolean"
+        },
+        "status": {
+          "type": "string"
+        }
       },
-      "required": ["ok", "status"],
+      "required": [
+        "ok",
+        "status"
+      ],
       "additionalProperties": true
     }
   },
@@ -46,27 +53,65 @@
     "inputSchema": {
       "type": "object",
       "properties": {
-        "reportId": { "type": "string", "minLength": 1 },
-        "section": { "type": "string", "enum": ["report", "ui_audit"], "default": "report" },
+        "reportId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "section": {
+          "type": "string",
+          "enum": [
+            "report",
+            "ui_audit"
+          ],
+          "default": "report"
+        },
         "view": {
           "type": "string",
-          "enum": ["chunk", "index", "header", "review", "drawer", "field"],
+          "enum": [
+            "chunk",
+            "index",
+            "header",
+            "review",
+            "drawer",
+            "field"
+          ],
           "default": "chunk"
         },
-        "drawer": { "type": "string", "minLength": 1, "maxLength": 200 },
-        "fieldKey": { "type": "string", "minLength": 1, "maxLength": 200 },
-        "chunkIndex": { "type": "integer", "minimum": 0, "default": 0 }
+        "drawer": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "fieldKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "chunkIndex": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0
+        }
       },
-      "required": ["reportId"],
+      "required": [
+        "reportId"
+      ],
       "additionalProperties": false
     },
     "outputSchema": {
       "type": "object",
       "properties": {
-        "ok": { "type": "boolean" },
-        "status": { "type": "string" }
+        "ok": {
+          "type": "boolean"
+        },
+        "status": {
+          "type": "string"
+        }
       },
-      "required": ["ok", "status"],
+      "required": [
+        "ok",
+        "status"
+      ],
       "additionalProperties": true
     }
   },
@@ -77,48 +122,35 @@
     "inputSchema": {
       "type": "object",
       "properties": {
-        "metaobjectId": { "type": "string", "pattern": "^gid://shopify/Metaobject/\\d+$" },
-        "requestKey": { "type": "string", "minLength": 1, "maxLength": 160 }
+        "metaobjectId": {
+          "type": "string",
+          "pattern": "^gid://shopify/Metaobject/\\d+$"
+        },
+        "requestKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        }
       },
-      "required": ["metaobjectId"],
+      "required": [
+        "metaobjectId"
+      ],
       "additionalProperties": false
     },
     "outputSchema": {
       "type": "object",
       "properties": {
-        "ok": { "type": "boolean" },
-        "status": { "type": "string" }
+        "ok": {
+          "type": "boolean"
+        },
+        "status": {
+          "type": "string"
+        }
       },
-      "required": ["ok", "status"],
-      "additionalProperties": true
-    }
-  },
-  {
-    "$schema": "https://extensions.shopifycdn.com/shopifycloud/schemas/v1/tool.json",
-    "name": "stage_bench_v2_draft_handoff",
-    "description": "Stage one bench_v2_json_draft_packet_v1 JSON draft packet into volatile process RAM (5-min TTL) for operator Pull Sidekick Drafts in Bench V2. Never writes to Shopify, approves, or saves.",
-    "inputSchema": {
-      "type": "object",
-      "properties": {
-        "productId": { "type": "string", "pattern": "^gid://shopify/Product/\\d+$" },
-        "benchSessionId": { "type": "string", "minLength": 1, "maxLength": 96 },
-        "rawJsonText": { "type": "string", "minLength": 2 },
-        "packetId": { "type": "string", "minLength": 1, "maxLength": 160 },
-        "contractVersion": { "type": "string", "minLength": 1, "maxLength": 80 },
-        "baselineLoadedAt": { "type": "string", "minLength": 1, "maxLength": 64 },
-        "baselineRevisionToken": { "type": "string", "minLength": 1, "maxLength": 160 },
-        "sourceLabel": { "type": "string", "minLength": 1, "maxLength": 80 }
-      },
-      "required": ["productId", "benchSessionId", "rawJsonText"],
-      "additionalProperties": false
-    },
-    "outputSchema": {
-      "type": "object",
-      "properties": {
-        "ok": { "type": "boolean" },
-        "status": { "type": "string" }
-      },
-      "required": ["ok", "status"],
+      "required": [
+        "ok",
+        "status"
+      ],
       "additionalProperties": true
     }
   },
@@ -129,22 +161,52 @@
     "inputSchema": {
       "type": "object",
       "properties": {
-        "op": { "type": "string", "enum": ["status", "peek"] },
-        "handoffId": { "type": "string", "minLength": 1, "maxLength": 120 },
-        "packetId": { "type": "string", "minLength": 1, "maxLength": 160 },
-        "productId": { "type": "string", "pattern": "^gid://shopify/Product/\\d+$" },
-        "benchSessionId": { "type": "string", "minLength": 1, "maxLength": 96 }
+        "op": {
+          "type": "string",
+          "enum": [
+            "status",
+            "peek"
+          ]
+        },
+        "handoffId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "packetId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "productId": {
+          "type": "string",
+          "pattern": "^gid://shopify/Product/\\d+$"
+        },
+        "benchSessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 96
+        }
       },
-      "required": ["op"],
+      "required": [
+        "op"
+      ],
       "additionalProperties": false
     },
     "outputSchema": {
       "type": "object",
       "properties": {
-        "ok": { "type": "boolean" },
-        "status": { "type": "string" }
+        "ok": {
+          "type": "boolean"
+        },
+        "status": {
+          "type": "string"
+        }
       },
-      "required": ["ok", "status"],
+      "required": [
+        "ok",
+        "status"
+      ],
       "additionalProperties": true
     }
   }

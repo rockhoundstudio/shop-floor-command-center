@@ -3,14 +3,13 @@
 ## Scope
 - `list_meta_injector_reports` & `read_meta_injector_report`: read captured volatile reports; never load manifests/products, run scans/research, approve, repair/save, upload, or modify store data.
 - `get_sidekick_research_request_status`: read one `sidekick_research_request` record's metadata, eligibility, `localProcessLock` (`single_process_ram_only`), `answerAvailability`, and `observedAt` without running research, reading answer bodies, or mutating records.
-- `stage_bench_v2_draft_handoff` & `get_bench_v2_draft_handoff_status`: queue or inspect one volatile Bench V2 JSON draft packet (5-min RAM TTL, 256 KiB raw cap) for operator pull; never approve, save, or write to Shopify.
+- `get_bench_v2_draft_handoff_status`: read non-consuming status or peek metadata for volatile Bench V2 draft handoffs in 5-min process RAM; never stages, approves, saves, or writes to Shopify.
 - `gemini_grounded_research` reports come from `/app/sidekick-queue` runs in 30-min process RAM cache; tools never execute research or recover restarts. Working-tree code never proves deployment or callability.
 
 ## Tools
 - `list_meta_injector_reports`: optional `productId` (`gid://shopify/Product/<id>`), `mode` (`live_bench_state`, `channel_flow_inspection`, `bench_v2_browser_review`, `live_page_audit`, `theme_editor_readback`, `theme_preview_observation`, `gemini_grounded_research`), `limit` (1-5, default 3), `afterReportId`. Omit `productId` for product-free/non-product reports (`productId` excludes nulls). Follow `pagination.nextAfterReportId` while `hasNextPage=true`.
 - `read_meta_injector_report`: requires `reportId`; optional `section` (`report`|`ui_audit`), `view` (`chunk`|`index`|`header`|`review`|`drawer`|`field`), `drawer`, `fieldKey`, `chunkIndex` (>=0). Organized views apply only to `live_bench_state`; other modes/`ui_audit` use `view=chunk`.
 - `get_sidekick_research_request_status`: requires `metaobjectId` (`gid://shopify/Metaobject/<id>`); optional `requestKey`.
-- `stage_bench_v2_draft_handoff`: requires `productId`, `benchSessionId`, `rawJsonText` (`bench_v2_json_draft_packet_v1`); optional `packetId`, `contractVersion`, `baselineLoadedAt`, `baselineRevisionToken`, `sourceLabel`.
 - `get_bench_v2_draft_handoff_status`: requires `op` (`status` with `handoffId` + optional `packetId`/`productId`, or `peek` with `productId` + `benchSessionId`).
 
 ## Shared Rules
@@ -24,10 +23,9 @@
 - Keep `native_description` and `custom.generated_description` separate across baselines, proposals, approvals, conflicts, and saves. Inspect unchanged drawers too; empty `review` alone does not prove accuracy.
 - `rawStoredBaseline` is last loaded manifest (not live Shopify); `evaluatedBaseline` may have placeholders; `workingState` holds unsaved drafts/approvals. Proposed, approved, and saved are distinct; cache sync never writes to Shopify or proves storefront DOM.
 
-## Bench Draft Handoff
-- Bind exact `productId` and `benchSessionId` from `live_bench_state`. `accepted_for_bench_pull` means queued in process RAM for operator click on **Pull Sidekick Drafts** in Bench V2--never staged, approved, or saved.
-- `rawJsonText` contract: `{"schema":"bench_v2_json_draft_packet_v1","contractVersion":"2.0.0-batch-1","packetId":"<trimmed-id>","productId":"gid://shopify/Product/<id>","benchSessionId":"<session>","entries":[{"destinationKey":"<key>","owner":"PRODUCT|PRODUCTVARIANT|INVENTORYITEM|MEDIAIMAGE","proposedValue":"<string>"}]}`. Every `proposedValue` must be a string matching exact `owner` from `live_bench_state`.
-- `get_bench_v2_draft_handoff_status` is non-consuming and returns lifecycle plus `clientReceipt`. On `unavailable` or `claim_unconfirmed_expired`, state is unknown; do not blindly retry--re-read `live_bench_state` first.
+## Bench Draft Handoff Status
+- `get_bench_v2_draft_handoff_status` is read-only and non-consuming (`op="peek"` binds exact `productId` and `benchSessionId` from `live_bench_state`; `op="status"` checks `handoffId` and returns lifecycle plus `clientReceipt`).
+- `accepted_for_bench_pull` reflects a packet waiting in volatile process RAM for operator pull in Bench V2--never staged, approved, or saved. On `unavailable` or `claim_unconfirmed_expired`, RAM state is unknown; re-read `live_bench_state` rather than assuming state.
 
 ## Theme: theme_editor_readback
 - Point-in-time MAIN-theme snapshot (not live/Bench/unsaved Theme Customizer state). Match `capturedAt`, `reportId`, `theme`, `productId`, `runIdentity`, `selectedEditorFile`.
