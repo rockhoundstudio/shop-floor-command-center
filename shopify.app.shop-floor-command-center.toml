@@ -42,4 +42,4 @@ prefix = "apps"
 subpath = "rockhound-mt"
 
 [sidekick]
-extensions_summary = "List and read captured temporary Command Center reports when available, including product/Bench snapshots, theme-editor readback, and grounded research reports. Read-only; does not run scans, generate reports, or modify store data."
+extensions_summary = "Read Command Center reports (live Bench V2, channel flow, browser review, live page audit, theme readback/preview, grounded research), check research status, and stage or peek Bench V2 JSON draft handoffs for operator pull."

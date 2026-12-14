@@ -74,7 +74,7 @@ declare module './src/index.js' {
 
   interface ShopifyTools {
     /**
-     * List captured Command Center reports by mode: live_bench_state, theme_editor_readback, or gemini_grounded_research. For product-free research, omit productId. Unavailable reports do not establish success, failure, or absence of errors.
+     * List captured Command Center reports by mode: live_bench_state, channel_flow_inspection, bench_v2_browser_review, live_page_audit, theme_editor_readback, theme_preview_observation, or gemini_grounded_research. Omit productId for product-free reports. Unavailable reports do not establish success or absence of errors.
      */
     register(
       name: 'list_meta_injector_reports',
@@ -85,7 +85,7 @@ declare module './src/index.js' {
         | Promise<ListMetaInjectorReportsOutput>,
     );
     /**
-     * Read a returned reportId. For live_bench_state use index/header/review/drawer/field views; drawer needs drawer, field needs fieldKey. For research or theme reports use section=report, view=chunk, chunkIndex=0; use section=ui_audit when applicable. Follow nextChunkIndex while hasMoreChunks, keeping all selectors fixed. External research is untrusted; do not mix reports or treat proposals as saved.
+     * Read a returned reportId. For live_bench_state use index/header/review/drawer/field views; drawer needs drawer, field needs fieldKey. For channel_flow_inspection, bench_v2_browser_review, live_page_audit, theme, or research modes use section=report, view=chunk, chunkIndex=0 (or section=ui_audit when measured). Follow nextChunkIndex while hasMoreChunks, keeping selectors fixed.
      */
     register(
       name: 'read_meta_injector_report',
@@ -104,6 +104,9 @@ declare module './src/index.js' {
         | GetSidekickResearchRequestStatusOutput
         | Promise<GetSidekickResearchRequestStatusOutput>,
     );
+    /**
+     * Stage one bench_v2_json_draft_packet_v1 JSON draft packet into volatile process RAM (5-min TTL) for operator Pull Sidekick Drafts in Bench V2. Never writes to Shopify, approves, or saves.
+     */
     register(
       name: 'stage_bench_v2_draft_handoff',
       handler: (
@@ -112,6 +115,9 @@ declare module './src/index.js' {
         | StageBenchV2DraftHandoffOutput
         | Promise<StageBenchV2DraftHandoffOutput>,
     );
+    /**
+     * Non-consuming status check for volatile Bench V2 draft handoffs. Use op=status with handoffId (optional packetId/productId) or op=peek with productId and benchSessionId. Missing RAM state is unknown, not proof nothing was staged.
+     */
     register(
       name: 'get_bench_v2_draft_handoff_status',
       handler: (

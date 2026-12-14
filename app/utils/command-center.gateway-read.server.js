@@ -141,6 +141,11 @@ function validateArguments(definition, args) {
     if (key === "rawJsonText" || key === "auditJson") {
       if (typeof value !== "string" || value.trim().length < 2) return false;
       if (encoder.encode(value).length > LOCAL_RAW_DRAFT_PACKET_MAX_UTF8_BYTES) return false;
+      if (key === "auditJson") {
+        let parsedAudit;
+        try { parsedAudit = JSON.parse(value); } catch { return false; }
+        if (!plain(parsedAudit)) return false;
+      }
     } else if (rule.type === "string") {
       if (typeof value !== "string" || value !== value.trim() || /[\u0000-\u001f\u007f]/.test(value)) return false;
       if (rule.minLength && value.length < rule.minLength) return false;
@@ -215,19 +220,45 @@ export function createGatewayReadService({
             ...options,
             sourceLabel: options.sourceLabel || "Gemini Command Center Gateway",
           });
-        } else {
+        } else if (name === "get_bench_v2_draft_handoff_status") {
           data = options.op === "peek"
             ? await peekHandoff({ shop: principal.shop, productId: options.productId, benchSessionId: options.benchSessionId })
             : await handoffStatus({ shop: principal.shop, handoffId: options.handoffId, packetId: options.packetId ?? null, productId: options.productId ?? null });
+        } else if (name === "publish_live_page_audit") {
+          if (typeof storeReport !== "function") return failure("report_handler_failed");
+          const nowIso = new Date().toISOString();
+          const viewport = options.viewportMode || "current";
+          const srcLabel = (options.sourceLabel || "Audit Browser Sensor").slice(0, 80);
+          const titleText = (options.pageTitle || options.pageUrl).slice(0, 300);
+          const labelText = `LIVE PAGE AUDIT (${viewport}) | ${srcLabel} | ${options.pageUrl}`.slice(0, 200);
+          const runIdText = `live_page_audit:${viewport}:${options.pageUrl}`.slice(0, 240);
+          data = await storeReport({
+            shop: principal.shop,
+            packet: {
+              productId: options.productId ?? null,
+              productTitle: titleText,
+              mode: "live_page_audit",
+              sectionKey: "live_page_audit",
+              sectionLabel: labelText,
+              runIdentity: runIdText,
+              runTimestamp: nowIso,
+              capturedAt: nowIso,
+              fullText: options.auditJson,
+            },
+          });
+        } else {
+          return failure("unknown_tool");
         }
       } catch { return failure("report_handler_failed"); }
       if (!plain(data) || typeof data.ok !== "boolean" || typeof data.status !== "string") return failure("invalid_handler_response");
-      const isHandoffTool = name === "stage_bench_v2_draft_handoff" || name === "get_bench_v2_draft_handoff_status";
+      const provenanceKind = (name === "stage_bench_v2_draft_handoff" || name === "get_bench_v2_draft_handoff_status")
+        ? "volatile_draft_handoff"
+        : (name === "publish_live_page_audit" ? "volatile_live_page_audit" : "captured_report_read");
       const result = {
         ok: data.ok,
         status: data.status,
         provenance: {
-          kind: isHandoffTool ? "volatile_draft_handoff" : "captured_report_read",
+          kind: provenanceKind,
           gatewayReadAt: new Date().toISOString(),
           isIndependentCurrentStoreRead: false,
           reportContentIsUntrusted: true,

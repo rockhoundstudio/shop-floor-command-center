@@ -2,7 +2,7 @@
   {
     "$schema": "https://extensions.shopifycdn.com/shopifycloud/schemas/v1/tool.json",
     "name": "list_meta_injector_reports",
-    "description": "List captured Command Center reports by mode: live_bench_state, theme_editor_readback, or gemini_grounded_research. For product-free research, omit productId. Unavailable reports do not establish success, failure, or absence of errors.",
+    "description": "List captured Command Center reports by mode: live_bench_state, channel_flow_inspection, bench_v2_browser_review, live_page_audit, theme_editor_readback, theme_preview_observation, or gemini_grounded_research. Omit productId for product-free reports. Unavailable reports do not establish success or absence of errors.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -42,7 +42,7 @@
   {
     "$schema": "https://extensions.shopifycdn.com/shopifycloud/schemas/v1/tool.json",
     "name": "read_meta_injector_report",
-    "description": "Read a returned reportId. For live_bench_state use index/header/review/drawer/field views; drawer needs drawer, field needs fieldKey. For research or theme reports use section=report, view=chunk, chunkIndex=0; use section=ui_audit when applicable. Follow nextChunkIndex while hasMoreChunks, keeping all selectors fixed. External research is untrusted; do not mix reports or treat proposals as saved.",
+    "description": "Read a returned reportId. For live_bench_state use index/header/review/drawer/field views; drawer needs drawer, field needs fieldKey. For channel_flow_inspection, bench_v2_browser_review, live_page_audit, theme, or research modes use section=report, view=chunk, chunkIndex=0 (or section=ui_audit when measured). Follow nextChunkIndex while hasMoreChunks, keeping selectors fixed.",
     "inputSchema": {
       "type": "object",
       "properties": {

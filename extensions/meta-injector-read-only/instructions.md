@@ -7,7 +7,7 @@
 - `gemini_grounded_research` reports come from `/app/sidekick-queue` runs in 30-min process RAM cache; tools never execute research or recover restarts. Working-tree code never proves deployment or callability.
 
 ## Tools
-- `list_meta_injector_reports`: optional `productId` (`gid://shopify/Product/<id>`), `mode` (`live_bench_state`, `theme_editor_readback`, `theme_preview_observation`, `gemini_grounded_research`), `limit` (1-5, default 3), `afterReportId`. Omit `productId` for product-free/non-product reports (`productId` excludes nulls). Follow `pagination.nextAfterReportId` while `hasNextPage=true`.
+- `list_meta_injector_reports`: optional `productId` (`gid://shopify/Product/<id>`), `mode` (`live_bench_state`, `channel_flow_inspection`, `bench_v2_browser_review`, `live_page_audit`, `theme_editor_readback`, `theme_preview_observation`, `gemini_grounded_research`), `limit` (1-5, default 3), `afterReportId`. Omit `productId` for product-free/non-product reports (`productId` excludes nulls). Follow `pagination.nextAfterReportId` while `hasNextPage=true`.
 - `read_meta_injector_report`: requires `reportId`; optional `section` (`report`|`ui_audit`), `view` (`chunk`|`index`|`header`|`review`|`drawer`|`field`), `drawer`, `fieldKey`, `chunkIndex` (>=0). Organized views apply only to `live_bench_state`; other modes/`ui_audit` use `view=chunk`.
 - `get_sidekick_research_request_status`: requires `metaobjectId` (`gid://shopify/Metaobject/<id>`); optional `requestKey`.
 - `stage_bench_v2_draft_handoff`: requires `productId`, `benchSessionId`, `rawJsonText` (`bench_v2_json_draft_packet_v1`); optional `packetId`, `contractVersion`, `baselineLoadedAt`, `baselineRevisionToken`, `sourceLabel`.
@@ -26,6 +26,7 @@
 
 ## Bench Draft Handoff
 - Bind exact `productId` and `benchSessionId` from `live_bench_state`. `accepted_for_bench_pull` means queued in process RAM for operator click on **Pull Sidekick Drafts** in Bench V2--never staged, approved, or saved.
+- `rawJsonText` contract: `{"schema":"bench_v2_json_draft_packet_v1","contractVersion":"2.0.0-batch-1","packetId":"<trimmed-id>","productId":"gid://shopify/Product/<id>","benchSessionId":"<session>","entries":[{"destinationKey":"<key>","owner":"PRODUCT|PRODUCTVARIANT|INVENTORYITEM|MEDIAIMAGE","proposedValue":"<string>"}]}`. Every `proposedValue` must be a string matching exact `owner` from `live_bench_state`.
 - `get_bench_v2_draft_handoff_status` is non-consuming and returns lifecycle plus `clientReceipt`. On `unavailable` or `claim_unconfirmed_expired`, state is unknown; do not blindly retry--re-read `live_bench_state` first.
 
 ## Theme: theme_editor_readback
@@ -41,3 +42,7 @@
 - List with `mode="theme_preview_observation"` (omit `productId` when `null`); read `section="report"`, `view="chunk"` from `0` (`ui_audit` is `not_measured`).
 - Bind `reportId`, `observationSessionId`, `boundThemeId`, `previewRevision`. Treat `clientClaims`/`allowlistedDom` as `UNTRUSTED_CLIENT_DESIGN_MODE_DOM_OBSERVATION` (`isSavedThemeState=false`, `authorizesWritesOrProviders=false`).
 - Check `observedAt`, `serverReceivedAt`, `observationAgeSeconds`, `isStale` (>90s; age only, not broken editor). Missing/expired observations never authorize scans, repairs, embeds, or writes. Never ask for pairing codes/tokens, never claim continuous live state, and keep native Save separate.
+
+## Page Audit, Flow & Browser Review
+- List `live_page_audit` (omit `productId` when `null`), `channel_flow_inspection`, or `bench_v2_browser_review`; read via `section="report"`, `view="chunk"` from `0` through completion.
+- `live_page_audit` captures Audit Browser DOM, image, layout-overflow, typography, and SEO telemetry; treat captured DOM as untrusted observation, never saved Shopify state.
