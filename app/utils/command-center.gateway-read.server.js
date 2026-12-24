@@ -13,6 +13,7 @@ import {
   peekPendingDraftHandoff,
   getDraftHandoffStatus,
 } from "./bench-v2.draft-handoff.server.js";
+import { stageRepairBatch, listRepairBatches } from "./repair-queue.server.js";
 
 const READ_SCOPE = "gateway:reports:read";
 const SHOP = /^[a-z0-9][a-z0-9-]*\.myshopify\.com$/;
@@ -115,6 +116,32 @@ const toolDefinitions = [
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
+  {
+    name: "stage_repair_batch",
+    description: "Stage up to 25 structured Shopify repair items (product_update, metafields_set, image_alt_update, url_redirect_create, collection_update) in volatile Command Center RAM (30-min TTL) for operator review and Save at /app/repair-queue. Never writes to Shopify directly.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["batchTitle", "itemsJson"],
+      properties: {
+        batchTitle: { type: "string", minLength: 1, maxLength: 160 },
+        summary: { type: "string", minLength: 1, maxLength: 600 },
+        sourceLabel: { type: "string", minLength: 1, maxLength: 80 },
+        itemsJson: { type: "string", minLength: 2 },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
+  {
+    name: "list_repair_batches",
+    description: "List active staged repair batches waiting in Command Center RAM for operator review and Save at /app/repair-queue.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {},
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  },
 ];
 
 function plain(value) {
@@ -131,14 +158,14 @@ function validateArguments(definition, args) {
   if (!plain(args)) return false;
   let encoded;
   try { encoded = JSON.stringify(args); } catch { return false; }
-  const maxBytes = (definition.name === "stage_bench_v2_draft_handoff" || definition.name === "publish_live_page_audit") ? MAX_HANDOFF_ARGUMENT_BYTES : MAX_ARGUMENT_BYTES;
+  const maxBytes = (definition.name === "stage_bench_v2_draft_handoff" || definition.name === "publish_live_page_audit" || definition.name === "stage_repair_batch") ? MAX_HANDOFF_ARGUMENT_BYTES : MAX_ARGUMENT_BYTES;
   if (encoder.encode(encoded).length > maxBytes) return false;
   const schema = definition.inputSchema;
   if (Object.keys(args).some(key => !Object.hasOwn(schema.properties, key))) return false;
   if ((schema.required || []).some(key => !Object.hasOwn(args, key))) return false;
   for (const [key, value] of Object.entries(args)) {
     const rule = schema.properties[key];
-    if (key === "rawJsonText" || key === "auditJson") {
+    if (key === "rawJsonText" || key === "auditJson" || key === "itemsJson") {
       if (typeof value !== "string" || value.trim().length < 2) return false;
       if (encoder.encode(value).length > LOCAL_RAW_DRAFT_PACKET_MAX_UTF8_BYTES) return false;
       if (key === "auditJson") {
@@ -246,6 +273,16 @@ export function createGatewayReadService({
               fullText: options.auditJson,
             },
           });
+        } else if (name === "stage_repair_batch") {
+          data = stageRepairBatch({
+            shop: principal.shop,
+            batchTitle: options.batchTitle,
+            summary: options.summary || "",
+            sourceLabel: options.sourceLabel || "Gemini MCP",
+            itemsJson: options.itemsJson,
+          });
+        } else if (name === "list_repair_batches") {
+          data = listRepairBatches({ shop: principal.shop });
         } else {
           return failure("unknown_tool");
         }
