@@ -133,7 +133,7 @@ export const action = async ({ request }) => {
       const prompt = `You are an expert Shopify SEO copywriter specializing in premium handcrafted gemstone art. Write a highly optimized, descriptive alt text (under 100 characters) for a product image of: "${productTitle}". Follow this formula: [Visual Beauty/Color] + [Finished Art Type] + [OOAK Indicator] + [Material] + [Region hint]. Return ONLY the alt text, no quotes or explanations.`;
 
       const aiRes = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`,
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent?key=${apiKey}`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },

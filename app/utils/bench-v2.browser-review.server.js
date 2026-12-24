@@ -1428,7 +1428,7 @@ function validateAndNormalizeModelReviewOutput({
 function projectSafeTransportReceipt(rawReceipt) {
   if (!isPlainObject(rawReceipt)) {
     return Object.freeze({
-      model: "gemini-2.5-flash",
+      model: "gemini-4-hydrogen",
       providerModelVersion: null,
       attemptCount: 0,
       maxAttempts: 1,
@@ -1452,7 +1452,7 @@ function projectSafeTransportReceipt(rawReceipt) {
     model:
       typeof rawReceipt.model === "string"
         ? rawReceipt.model
-        : "gemini-2.5-flash",
+        : "gemini-4-hydrogen",
     providerModelVersion:
       typeof rawReceipt.providerModelVersion === "string"
         ? rawReceipt.providerModelVersion

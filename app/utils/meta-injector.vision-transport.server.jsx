@@ -10,9 +10,9 @@
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 
-const SINGLE_ATTEMPT_VISION_MODEL_ID = "gemini-2.5-flash";
+const SINGLE_ATTEMPT_VISION_MODEL_ID = "gemini-4-hydrogen";
 const SINGLE_ATTEMPT_VISION_ENDPOINT =
-  "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent";
+  "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent";
 
 const SINGLE_ATTEMPT_VISION_TIMEOUT_MS = 30000;
 const SINGLE_ATTEMPT_MAX_IMAGE_BYTES = 2 * 1024 * 1024;

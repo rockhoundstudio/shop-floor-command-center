@@ -1852,7 +1852,7 @@ export const action = async ({ request }) => {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 15000);
       try {
-        const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent?key=${apiKey}`, {
+        const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent?key=${apiKey}`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           signal: controller.signal,
@@ -1874,7 +1874,7 @@ export const action = async ({ request }) => {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 15000);
       try {
-        const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent?key=${apiKey}`, {
+        const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent?key=${apiKey}`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           signal: controller.signal,
@@ -3467,7 +3467,7 @@ export default function ThemeEditorTab() {
                       <BlockStack gap="400">
                         <Box background="bg-surface-secondary" padding="400" borderRadius="200">
                           <BlockStack gap="300">
-                            <Text variant="headingSm" as="h3">Gemini Assist (gemini-2.5-pro)</Text>
+                            <Text variant="headingSm" as="h3">Gemini Assist (gemini-4-hydrogen)</Text>
                             <InlineStack gap="300" wrap={false} blockAlign="center">
                               <Box width="100%">
                                 <div style={{ minHeight: "48px", display: "flex", width: "100%" }}>

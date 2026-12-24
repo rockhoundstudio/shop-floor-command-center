@@ -6,7 +6,7 @@
 // imports, zero network calls at module import).
 //
 // Official endpoint & contract:
-// - POST https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent
+// - POST https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent
 // - API key sent strictly in the "x-goog-api-key" HTTP header (never in URLs,
 //   error messages, logs, or returned payloads).
 // - Enables Google Search grounding via tools: [{ google_search: {} }], and
@@ -43,10 +43,10 @@ import { createHash } from "node:crypto";
 import { isIP } from "node:net";
 
 export const GEMINI_GROUNDED_RESEARCH_MODE = "gemini_grounded_research";
-export const GEMINI_GROUNDED_MODEL_ID = "gemini-2.5-flash";
+export const GEMINI_GROUNDED_MODEL_ID = "gemini-4-hydrogen";
 
 const GEMINI_GENERATE_CONTENT_ENDPOINT =
-  "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent";
+  "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent";
 
 export const DEFAULT_RESEARCH_TIMEOUT_MS = 45000;
 export const MIN_RESEARCH_TIMEOUT_MS = 5000;

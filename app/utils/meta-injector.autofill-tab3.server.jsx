@@ -547,7 +547,7 @@ export async function executeTab3FullRescanIntent({ intent, body, admin }) {
     );
   }
 
-  const geminiRes = await fetchWithRetry("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=" + process.env.GEMINI_API_KEY, {
+  const geminiRes = await fetchWithRetry("https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent?key=" + process.env.GEMINI_API_KEY, {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ contents: [{ parts: contents }], generationConfig: { responseMimeType: "application/json", temperature: 0.2 } })
   });
@@ -1265,7 +1265,7 @@ export async function executeGenerateDescriptionIntent({ intent, body, admin }) 
   console.log(`\n--- EXACT FINAL PROMPT SENT TO GEMINI ---\n${promptText}\n-----------------------------------------`);
   console.log(`========== [DIAGNOSTIC RUN END - Piece: ${diagPieceName}] ==========\n`);
 
-  const geminiRes = await fetchWithRetry("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=" + process.env.GEMINI_API_KEY, {
+  const geminiRes = await fetchWithRetry("https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent?key=" + process.env.GEMINI_API_KEY, {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ contents: [{ parts: [{ text: promptText }] }], generationConfig: { responseMimeType: "application/json", temperature: 0.2 } })
   });

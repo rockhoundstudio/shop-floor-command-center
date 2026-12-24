@@ -1025,7 +1025,7 @@ export default function BrowserReviewView({
             </button>
 
             <div style={{ fontSize: "14px", color: "#475569" }}>
-              Single-attempt call to <code>gemini-2.5-flash</code> (0 automatic
+              Single-attempt call to <code>gemini-4-hydrogen</code> (0 automatic
               retries). Publishes report to Command Center cache for Sidekick
               readback.
             </div>
