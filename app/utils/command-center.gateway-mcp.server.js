@@ -48,14 +48,14 @@ export function createGatewayMcpHandler({
     const header = request.headers.get("authorization") || "";
     if (!/^Bearer [\x21-\x7e]{16,4096}$/i.test(header)) {
       return jsonError(401, "invalid_token", {
-        "WWW-Authenticate": `Bearer resource_metadata="${metadataUrl}", scope="${READ_SCOPE}"`,
+        "WWW-Authenticate": `Bearer resource_metadata="${metadataUrl}", scope="${READ_SCOPE} ${WRITE_SCOPE}"`,
       });
     }
     let principal;
     try { principal = await authorizeRequest(request, { resource }); } catch { principal = null; }
     if (!principal || principal.authenticated !== true || typeof principal.shop !== "string" || !SHOP.test(principal.shop)) {
       return jsonError(401, "invalid_token", {
-        "WWW-Authenticate": `Bearer resource_metadata="${metadataUrl}", scope="${READ_SCOPE}"`,
+        "WWW-Authenticate": `Bearer resource_metadata="${metadataUrl}", scope="${READ_SCOPE} ${WRITE_SCOPE}"`,
       });
     }
     if (!Array.isArray(principal.scopes) || (!principal.scopes.includes(READ_SCOPE) && !principal.scopes.includes(WRITE_SCOPE))) {

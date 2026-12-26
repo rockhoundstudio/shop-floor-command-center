@@ -133,7 +133,7 @@ export function createGatewayDiscoveryHandlers({ origin } = {}) {
       const wrong = checkMethod(request, "POST");
       if (wrong) return wrong;
       return json({ error: "invalid_token" }, 401, {
-        "WWW-Authenticate": `Bearer resource_metadata="${resourceMetadataUrl}", scope="${READ_SCOPE}"`,
+        "WWW-Authenticate": `Bearer resource_metadata="${resourceMetadataUrl}", scope="${READ_SCOPE} ${WRITE_SCOPE}"`,
       });
     }); },
   });
@@ -174,7 +174,7 @@ export function createGatewayHttpHandlers({ origin, shop, registry, repository, 
     if (!embedded && [...url.searchParams.keys()].some(key => !OAUTH_KEYS.includes(key))) throw new InputError();
     if (OAUTH_KEYS.some(key => url.searchParams.getAll(key).length > 1)) throw new InputError();
     const p = Object.fromEntries(OAUTH_KEYS.map(key => [key, url.searchParams.get(key)]));
-    p.scope = normalizeGatewayScope(p.scope || READ_SCOPE);
+    p.scope = normalizeGatewayScope(p.scope || `${READ_SCOPE} ${WRITE_SCOPE}`);
     p.resource = p.resource || resource;
     if (p.response_type !== "code" || p.code_challenge_method !== "S256" || !/^[A-Za-z0-9_-]{43}$/.test(p.code_challenge || "") || !p.scope || p.resource !== resource || !p.state || p.state.length > 2048 || /[\u0000-\u001f\u007f]/.test(p.state) || !await registry.validateClientRedirect({ clientId: p.client_id, redirectUri: p.redirect_uri })) throw new InputError();
     return p;
