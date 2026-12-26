@@ -1,12 +1,15 @@
-// Proposed NEW app/utils/command-center.gateway-auth-repository.server.js
+// app/utils/command-center.gateway-auth-repository.server.js
 // Private durable OAuth state owner. NO public route or Shopify API call.
-// Requires the separately proposed GatewayOAuthGrant/Credential Prisma models.
+// Requires the GatewayOAuthGrant/Credential Prisma models.
 // HTTP callers MUST authenticate Shopify consent actions and OAuth clients;
 // merchant.shop/sessionId MUST come from authenticate.admin, never form fields.
 // validateClientRedirect MUST consult private registered-client configuration.
 import { webcrypto } from "node:crypto";
 
-const SCOPE = "gateway:reports:read";
+const READ_SCOPE = "gateway:reports:read";
+const WRITE_SCOPE = "gateway:admin:write";
+const CANONICAL_SCOPE_ORDER = [READ_SCOPE, WRITE_SCOPE];
+const ALLOWED_SCOPES = new Set(CANONICAL_SCOPE_ORDER);
 const SHOP = /^[a-z0-9][a-z0-9-]*\.myshopify\.com$/;
 const HEX_TOKEN = /^[a-f0-9]{64}$/;
 const CHALLENGE = /^[A-Za-z0-9_-]{43}$/;
@@ -18,6 +21,20 @@ const GRANT_MS = 30 * 24 * 60 * 60 * 1000;
 // Local Google-profile inactivity window; never extends the consent grant.
 const REFRESH_IDLE_MS = 24 * 60 * 60 * 1000;
 const encoder = new TextEncoder();
+
+export function normalizeGatewayScope(rawScope) {
+  if (typeof rawScope !== "string") return null;
+  const trimmed = rawScope.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  const parts = trimmed.split(/\s+/);
+  const seen = new Set();
+  for (const part of parts) {
+    if (!ALLOWED_SCOPES.has(part)) return null;
+    seen.add(part);
+  }
+  if (seen.size === 0) return null;
+  return CANONICAL_SCOPE_ORDER.filter(s => seen.has(s)).join(" ");
+}
 
 function fail(error = "invalid_grant") { return { ok: false, error }; }
 function short(value, max) {
@@ -65,7 +82,8 @@ export function createGatewayAuthRepository({
     } catch { return false; }
   }
   function grantValid(grant, at) {
-    return grant && grant.status === "ACTIVE" && grant.shop === shop && grant.resource === resource && grant.issuer === issuer && grant.scope === SCOPE && grant.revokedAt === null && grant.expiresAt instanceof Date && grant.expiresAt.getTime() > at;
+    const normalized = normalizeGatewayScope(grant?.scope);
+    return grant && grant.status === "ACTIVE" && grant.shop === shop && grant.resource === resource && grant.issuer === issuer && normalized !== null && grant.revokedAt === null && grant.expiresAt instanceof Date && grant.expiresAt.getTime() > at;
   }
   async function merchantKey(merchant) {
     if (!merchant || merchant.shop !== shop || !short(merchant.sessionId, 512)) return null;
@@ -86,6 +104,7 @@ export function createGatewayAuthRepository({
     return raw;
   }
   async function tokens(tx, grant, at, reusableRefreshToken = null) {
+    const canonicalScope = normalizeGatewayScope(grant.scope) || READ_SCOPE;
     const accessUntil = Math.min(at + ACCESS_MS, grant.expiresAt.getTime());
     const accessToken = await createCredential(tx, "ACCESS", grant.id, at, accessUntil);
     const refreshUntil = refreshTokenPolicy === "google_stable"
@@ -94,7 +113,7 @@ export function createGatewayAuthRepository({
     const refreshToken = reusableRefreshToken === null
       ? await createCredential(tx, "REFRESH", grant.id, at, refreshUntil)
       : reusableRefreshToken;
-    return { ok: true, access_token: accessToken, token_type: "Bearer", expires_in: Math.floor((accessUntil - at) / 1000), refresh_token: refreshToken, scope: SCOPE };
+    return { ok: true, access_token: accessToken, token_type: "Bearer", expires_in: Math.floor((accessUntil - at) / 1000), refresh_token: refreshToken, scope: canonicalScope };
   }
   async function consume(tx, record, at) {
     const changed = await tx.gatewayOAuthCredential.updateMany({
@@ -107,20 +126,19 @@ export function createGatewayAuthRepository({
   return Object.freeze({
     async createConsent({ merchant, clientId, redirectUri, codeChallenge, state, requestedResource, scope } = {}) {
       const sessionHash = await merchantKey(merchant);
-      if (!sessionHash || !CHALLENGE.test(codeChallenge || "") || !short(state, 2048) || requestedResource !== resource || scope !== SCOPE || !await clientAllowed(clientId, redirectUri)) return fail("invalid_request");
+      const canonicalScope = normalizeGatewayScope(scope);
+      if (!sessionHash || !CHALLENGE.test(codeChallenge || "") || !short(state, 2048) || requestedResource !== resource || !canonicalScope || !await clientAllowed(clientId, redirectUri)) return fail("invalid_request");
       const at = instant();
       return transaction(async tx => {
-        // Authenticated merchant admission only. Expired rows are not deleted
-        // here; cleanup/migration is a separate, explicit operation.
         const pending = await tx.gatewayOAuthGrant.count({ where: { shop, status: "PENDING", expiresAt: { gt: new Date(at) } } });
         if (pending >= 20) return fail("temporarily_unavailable");
         const grant = await tx.gatewayOAuthGrant.create({ data: {
-          issuer, resource, shop, clientId, redirectUri, scope: SCOPE,
+          issuer, resource, shop, clientId, redirectUri, scope: canonicalScope,
           state, codeChallenge, sessionHash, status: "PENDING",
           expiresAt: new Date(at + CONSENT_MS),
         } });
         const consentToken = await createCredential(tx, "CONSENT", grant.id, at, at + CONSENT_MS);
-        return { ok: true, consentToken, clientId, redirectUri, shop, scope: SCOPE, expiresAt: new Date(at + CONSENT_MS).toISOString() };
+        return { ok: true, consentToken, clientId, redirectUri, shop, scope: canonicalScope, expiresAt: new Date(at + CONSENT_MS).toISOString() };
       });
     },
 
@@ -132,21 +150,20 @@ export function createGatewayAuthRepository({
       return transaction(async tx => {
         const record = await tx.gatewayOAuthCredential.findUnique({ where: { tokenDigest: key }, include: { grant: true } });
         const grant = record?.grant;
-        if (!record || record.kind !== "CONSENT" || record.usedAt !== null || record.revokedAt !== null || record.expiresAt.getTime() <= at || !grant || grant.shop !== shop || grant.issuer !== issuer || grant.resource !== resource || grant.scope !== SCOPE || grant.status !== "PENDING" || grant.revokedAt !== null || grant.expiresAt.getTime() <= at || grant.sessionHash !== sessionHash || !await clientAllowed(grant.clientId, grant.redirectUri)) return fail();
+        const canonicalScope = normalizeGatewayScope(grant?.scope);
+        if (!record || record.kind !== "CONSENT" || record.usedAt !== null || record.revokedAt !== null || record.expiresAt.getTime() <= at || !grant || grant.shop !== shop || grant.issuer !== issuer || grant.resource !== resource || !canonicalScope || grant.status !== "PENDING" || grant.revokedAt !== null || grant.expiresAt.getTime() <= at || grant.sessionHash !== sessionHash || !await clientAllowed(grant.clientId, grant.redirectUri)) return fail();
         if (!await consume(tx, record, at)) return fail();
         if (!approved) {
           await tx.gatewayOAuthGrant.update({ where: { id: grant.id }, data: { status: "REVOKED", revokedAt: new Date(at) } });
-          return { ok: true, denied: true, redirectUri: grant.redirectUri, state: grant.state };
+          return { ok: true, denied: true, scope: canonicalScope, redirectUri: grant.redirectUri, state: grant.state };
         }
         await tx.gatewayOAuthGrant.update({ where: { id: grant.id }, data: { status: "ACTIVE", authorizedAt: new Date(at), expiresAt: new Date(at + GRANT_MS) } });
         const code = await createCredential(tx, "CODE", grant.id, at, at + CODE_MS);
-        return { ok: true, code, redirectUri: grant.redirectUri, state: grant.state };
+        return { ok: true, code, scope: canonicalScope, redirectUri: grant.redirectUri, state: grant.state };
       });
     },
 
     async exchangeCode({ code, clientId, redirectUri, codeVerifier, requestedResource } = {}) {
-      // OAuth HTTP layer MUST independently authenticate this client before
-      // invoking the private repository. PKCE is not client authentication.
       if (!HEX_TOKEN.test(code || "") || !VERIFIER.test(codeVerifier || "") || requestedResource !== resource || !await clientAllowed(clientId, redirectUri)) return fail();
       const key = await digest(code);
       const challenge = await challengeFor(codeVerifier);
@@ -160,8 +177,7 @@ export function createGatewayAuthRepository({
       });
     },
 
-    async refresh({ refreshToken, clientId, requestedResource } = {}) {
-      // Called only after successful client authentication by the OAuth layer.
+    async refresh({ refreshToken, clientId, requestedResource, requestedScope = null } = {}) {
       if (!HEX_TOKEN.test(refreshToken || "") || !short(clientId, 256) || requestedResource !== resource) return fail();
       const key = await digest(refreshToken);
       const at = instant();
@@ -169,9 +185,12 @@ export function createGatewayAuthRepository({
         const record = await tx.gatewayOAuthCredential.findUnique({ where: { tokenDigest: key }, include: { grant: true } });
         const grant = record?.grant;
         if (!record || record.kind !== "REFRESH" || record.revokedAt !== null || record.expiresAt.getTime() <= at || !grantValid(grant, at) || grant.clientId !== clientId || !await clientAllowed(clientId, grant.redirectUri)) return fail();
+        if (requestedScope !== null) {
+          const normalizedReq = normalizeGatewayScope(requestedScope);
+          const grantedSet = new Set((normalizeGatewayScope(grant.scope) || "").split(" ").filter(Boolean));
+          if (!normalizedReq || normalizedReq.split(" ").some(s => !grantedSet.has(s))) return fail("invalid_scope");
+        }
         if (refreshTokenPolicy === "google_stable") {
-          // Google Persistent Linking reuses the exact presented token.
-          // Its digest stays private; no plaintext credential is persisted.
           if (record.usedAt !== null) return fail();
           const renewed = await tx.gatewayOAuthCredential.updateMany({
             where: { tokenDigest: key, kind: "REFRESH", grantId: grant.id, usedAt: null, revokedAt: null, expiresAt: { gt: new Date(at) } },
@@ -181,8 +200,6 @@ export function createGatewayAuthRepository({
           return tokens(tx, grant, at, refreshToken);
         }
         if (record.usedAt !== null) {
-          // A reused refresh token revokes its entire grant, including any
-          // access tokens previously minted from it. Return commits revocation.
           await tx.gatewayOAuthGrant.update({ where: { id: grant.id }, data: { status: "REVOKED", revokedAt: new Date(at) } });
           return fail();
         }
@@ -192,8 +209,6 @@ export function createGatewayAuthRepository({
     },
 
     async revoke({ token, clientId } = {}) {
-      // Called only after successful OAuth client authentication. Unknown
-      // tokens return the same success as revoked tokens, without enumeration.
       if (!HEX_TOKEN.test(token || "") || !short(clientId, 256)) return { ok: true };
       const key = await digest(token);
       const at = instant();
@@ -214,10 +229,12 @@ export function createGatewayAuthRepository({
         const grant = record?.grant;
         if (!record || record.kind !== "ACCESS" || record.usedAt !== null || !grantValid(grant, at) || !await clientAllowed(grant.clientId, grant.redirectUri)) return null;
         if (record.revokedAt !== null || record.expiresAt.getTime() <= at) return null;
+        const canonicalScope = normalizeGatewayScope(grant.scope);
+        if (!canonicalScope) return null;
         return {
           kind: "access", tokenDigest: record.tokenDigest,
           issuer: grant.issuer, resource: grant.resource, shop: grant.shop,
-          scopes: [grant.scope], issuedAtMs: record.issuedAt.getTime(),
+          scopes: canonicalScope.split(" "), issuedAtMs: record.issuedAt.getTime(),
           expiresAtMs: Math.min(record.expiresAt.getTime(), grant.expiresAt.getTime()),
           revokedAtMs: null, grantRevokedAtMs: null, grantActive: true,
         };

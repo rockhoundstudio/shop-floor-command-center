@@ -44,8 +44,8 @@ model DwellRule {
 }
 
 model MenuSetting {
-  id         String   @id @default(cuid())
-  menuHandle String   @unique
+  id         String @id @default(cuid())
+  menuHandle String @unique
 }
 
 model StoneProfile {
@@ -130,4 +130,72 @@ model GatewayOAuthCredential {
 
   @@index([grantId, kind])
   @@index([expiresAt])
+}
+
+// Durable Command Center repair queue & execution receipts (Batch 1).
+enum RepairBatchStatus {
+  PENDING
+  RUNNING
+  PARTIAL
+  VERIFIED
+  FAILED
+  UNCONFIRMED
+  DISCARDED
+}
+
+enum RepairItemStatus {
+  PENDING
+  RUNNING
+  SUBMITTED
+  SAVED
+  VERIFIED
+  FAILED
+  UNCONFIRMED
+}
+
+model RepairBatch {
+  id          String            @id
+  shop        String
+  batchTitle  String
+  summary     String            @default("")
+  sourceLabel String            @default("Gemini MCP")
+  status      RepairBatchStatus @default(PENDING)
+  createdAt   DateTime          @default(now())
+  updatedAt   DateTime          @updatedAt
+  expiresAt   DateTime
+  items       RepairBatchItem[]
+
+  @@index([shop, createdAt])
+  @@index([shop, status, expiresAt])
+}
+
+model RepairBatchItem {
+  id                   String           @id
+  batchId              String
+  batch                RepairBatch      @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  sortIndex            Int
+  kind                 String
+  label                String
+  reason               String           @default("")
+  beforeSummary        String           @default("")
+  payloadJson          String
+  targetId             String           @default("")
+  status               RepairItemStatus @default(PENDING)
+  attemptCount         Int              @default(0)
+  lockToken            String?
+  lockedAt             DateTime?
+  resourceId           String?
+  configuredApiVersion String?
+  observedApiVersion   String?
+  submittedAt          DateTime?
+  savedAt              DateTime?
+  verifiedAt           DateTime?
+  readbackJson         String?
+  readbackMatched      Boolean?
+  error                String?
+  createdAt            DateTime         @default(now())
+  updatedAt            DateTime         @updatedAt
+
+  @@index([batchId, sortIndex])
+  @@index([batchId, status])
 }

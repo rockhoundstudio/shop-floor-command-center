@@ -1,10 +1,12 @@
-// Proposed NEW app/utils/command-center.gateway-bearer.server.js
+// app/utils/command-center.gateway-bearer.server.js
 // Verification ONLY. No token issuance, OAuth flow, database schema or route.
 // lookupTokenDigest must be a private, server-side durable repository adapter.
 // It must return null for a missing/deleted grant, or include its revocation.
 import { webcrypto } from "node:crypto";
 
 const READ_SCOPE = "gateway:reports:read";
+const WRITE_SCOPE = "gateway:admin:write";
+const ALLOWED_SCOPES = new Set([READ_SCOPE, WRITE_SCOPE]);
 const SHOP = /^[a-z0-9][a-z0-9-]*\.myshopify\.com$/;
 const BEARER = /^Bearer ([A-Za-z0-9._~+\/\-]{16,512}={0,2})$/i;
 const DEFAULT_MAX_LIFETIME_MS = 60 * 60 * 1000;
@@ -60,18 +62,19 @@ export function createGatewayBearerAuthorizer({
     // Opaque access-token and parent-grant revocation must both be represented
     // by this repository contract. Undefined is rejected, not treated as null.
     if (record.revokedAtMs !== null || record.grantRevokedAtMs !== null || record.grantActive !== true) return null;
-    if (!Array.isArray(record.scopes) || !record.scopes.includes(READ_SCOPE)) return null;
+    if (!Array.isArray(record.scopes) || record.scopes.length === 0) return null;
+    const validScopes = [...new Set(record.scopes.filter(s => typeof s === "string" && ALLOWED_SCOPES.has(s)))];
+    if (validScopes.length !== record.scopes.length || validScopes.length === 0) return null;
     const at = now();
     if (!Number.isSafeInteger(at) || !Number.isSafeInteger(record.issuedAtMs) || !Number.isSafeInteger(record.expiresAtMs)) return null;
     if (record.issuedAtMs < 0 || record.issuedAtMs > at + MAX_FUTURE_SKEW_MS) return null;
     if (record.expiresAtMs <= at || record.expiresAtMs <= record.issuedAtMs) return null;
     if (record.expiresAtMs - record.issuedAtMs > maxLifetimeMs) return null;
-    // Return only the narrow scope this read gateway consumes, never the raw
-    // token, its digest, Shopify credentials or other stored grant metadata.
+    // Return only the validated gateway scopes, never raw tokens or Shopify credentials.
     return Object.freeze({
       authenticated: true,
       shop,
-      scopes: Object.freeze([READ_SCOPE]),
+      scopes: Object.freeze(validScopes),
     });
   };
 }

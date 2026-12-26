@@ -1,8 +1,11 @@
 // app/utils/command-center.gateway-http.server.js
 // Framework-neutral handlers; route modules and consent UI are separate.
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { normalizeGatewayScope } from "./command-center.gateway-auth-repository.server.js";
 
-const SCOPE = "gateway:reports:read";
+const READ_SCOPE = "gateway:reports:read";
+const WRITE_SCOPE = "gateway:admin:write";
+const SUPPORTED_SCOPES = [READ_SCOPE, WRITE_SCOPE];
 const MAX_FORM_BYTES = 8192;
 const MAX_URL_CHARS = 8192;
 const OAUTH_KEYS = ["client_id", "redirect_uri", "response_type", "scope", "state", "resource", "code_challenge", "code_challenge_method"];
@@ -108,7 +111,7 @@ export function createGatewayDiscoveryHandlers({ origin } = {}) {
         revocation_endpoint: `${origin}/mcp/revoke`,
         response_types_supported: ["code"],
         grant_types_supported: ["authorization_code", "refresh_token"],
-        scopes_supported: [SCOPE],
+        scopes_supported: SUPPORTED_SCOPES,
         code_challenge_methods_supported: ["S256"],
         token_endpoint_auth_methods_supported: ["client_secret_basic", "client_secret_post"],
         revocation_endpoint_auth_methods_supported: ["client_secret_basic", "client_secret_post"],
@@ -120,7 +123,7 @@ export function createGatewayDiscoveryHandlers({ origin } = {}) {
       if (forbiddenOrigin) return forbiddenOrigin;
       const wrong = checkMethod(request, "GET");
       if (wrong) return wrong;
-      return json({ resource, authorization_servers: [origin], scopes_supported: [SCOPE], bearer_methods_supported: ["header"] });
+      return json({ resource, authorization_servers: [origin], scopes_supported: SUPPORTED_SCOPES, bearer_methods_supported: ["header"] });
     }); },
     mcpDiscoveryProbe(request) { return guarded(async () => {
       const url = validateRequestUrl(request, origin);
@@ -130,7 +133,7 @@ export function createGatewayDiscoveryHandlers({ origin } = {}) {
       const wrong = checkMethod(request, "POST");
       if (wrong) return wrong;
       return json({ error: "invalid_token" }, 401, {
-        "WWW-Authenticate": `Bearer resource_metadata="${resourceMetadataUrl}", scope="${SCOPE}"`,
+        "WWW-Authenticate": `Bearer resource_metadata="${resourceMetadataUrl}", scope="${READ_SCOPE}"`,
       });
     }); },
   });
@@ -171,9 +174,9 @@ export function createGatewayHttpHandlers({ origin, shop, registry, repository, 
     if (!embedded && [...url.searchParams.keys()].some(key => !OAUTH_KEYS.includes(key))) throw new InputError();
     if (OAUTH_KEYS.some(key => url.searchParams.getAll(key).length > 1)) throw new InputError();
     const p = Object.fromEntries(OAUTH_KEYS.map(key => [key, url.searchParams.get(key)]));
-    p.scope = p.scope || SCOPE;
+    p.scope = normalizeGatewayScope(p.scope || READ_SCOPE);
     p.resource = p.resource || resource;
-    if (p.response_type !== "code" || p.code_challenge_method !== "S256" || !/^[A-Za-z0-9_-]{43}$/.test(p.code_challenge || "") || p.scope !== SCOPE || p.resource !== resource || !p.state || p.state.length > 2048 || /[\u0000-\u001f\u007f]/.test(p.state) || !await registry.validateClientRedirect({ clientId: p.client_id, redirectUri: p.redirect_uri })) throw new InputError();
+    if (p.response_type !== "code" || p.code_challenge_method !== "S256" || !/^[A-Za-z0-9_-]{43}$/.test(p.code_challenge || "") || !p.scope || p.resource !== resource || !p.state || p.state.length > 2048 || /[\u0000-\u001f\u007f]/.test(p.state) || !await registry.validateClientRedirect({ clientId: p.client_id, redirectUri: p.redirect_uri })) throw new InputError();
     return p;
   }
   async function resolveConsentParameters(url) {
@@ -271,10 +274,8 @@ export function createGatewayHttpHandlers({ origin, shop, registry, repository, 
       if (!actor) return json({ error: "not_authorized" }, 403);
       const form = await formBody(request, ["consentToken", "decision"]);
       if (!["approve", "deny"].includes(form.get("decision")) || !/^[a-f0-9]{64}$/.test(form.get("consentToken") || "")) throw new InputError();
-      // The random, one-use consent token is a server-stored CSRF nonce bound
-      // to the authenticated Shopify session, exact client and redirect URI.
       const result = await repository.decideConsent({ merchant: actor, consentToken: form.get("consentToken"), approved: form.get("decision") === "approve" });
-      return result.ok ? json({ ok: true, denied: result.denied === true, returnTo: callback(result) }) : repoError(result);
+      return result.ok ? json({ ok: true, denied: result.denied === true, scope: result.scope, returnTo: callback(result) }) : repoError(result);
     }); },
     token(request) { return guarded(async () => {
       urlFor(request); const wrong = checkMethod(request, "POST"); if (wrong) return wrong;
@@ -282,7 +283,11 @@ export function createGatewayHttpHandlers({ origin, shop, registry, repository, 
       const form = await formBody(request, ["grant_type", "code", "redirect_uri", "code_verifier", "refresh_token", "scope", "resource", "client_id", "client_secret"]);
       const client = await registry.authenticateClient(request, form);
       if (!client) return clientError();
-      if (form.has("scope") && form.get("scope") !== SCOPE) return json({ error: "invalid_scope" }, 400);
+      let requestedScope = null;
+      if (form.has("scope")) {
+        requestedScope = normalizeGatewayScope(form.get("scope"));
+        if (!requestedScope) return json({ error: "invalid_scope" }, 400);
+      }
       const requestedResource = form.get("resource") || resource;
       if (requestedResource !== resource) return json({ error: "invalid_target" }, 400);
       let result;
@@ -291,7 +296,7 @@ export function createGatewayHttpHandlers({ origin, shop, registry, repository, 
         result = await repository.exchangeCode({ code: form.get("code"), clientId: client.clientId, redirectUri: form.get("redirect_uri"), codeVerifier: form.get("code_verifier"), requestedResource });
       } else if (form.get("grant_type") === "refresh_token") {
         if (["code", "code_verifier", "redirect_uri"].some(key => form.has(key))) throw new InputError();
-        result = await repository.refresh({ refreshToken: form.get("refresh_token"), clientId: client.clientId, requestedResource });
+        result = await repository.refresh({ refreshToken: form.get("refresh_token"), clientId: client.clientId, requestedResource, requestedScope });
       } else return json({ error: "unsupported_grant_type" }, 400);
       if (!result.ok) return repoError(result);
       const { ok, ...payload } = result;

@@ -13,9 +13,14 @@ import {
   peekPendingDraftHandoff,
   getDraftHandoffStatus,
 } from "./bench-v2.draft-handoff.server.js";
-import { stageRepairBatch, listRepairBatches } from "./repair-queue.server.js";
+import {
+  stageRepairBatch,
+  listRepairBatches,
+  executeRepairBatch,
+} from "./repair-queue.server.js";
 
 const READ_SCOPE = "gateway:reports:read";
+const WRITE_SCOPE = "gateway:admin:write";
 const SHOP = /^[a-z0-9][a-z0-9-]*\.myshopify\.com$/;
 const PRODUCT = /^gid:\/\/shopify\/Product\/\d+$/;
 const MODES = ["live_bench_state", "theme_editor_readback", "theme_preview_observation", "gemini_grounded_research", "bench_v2_browser_review", "channel_flow_inspection", "live_page_audit"];
@@ -24,7 +29,8 @@ const SECTIONS = ["report", "ui_audit"];
 const HANDOFF_OPS = ["status", "peek"];
 const MAX_ARGUMENT_BYTES = 4096;
 const MAX_HANDOFF_ARGUMENT_BYTES = LOCAL_HTTP_ENVELOPE_MAX_UTF8_BYTES;
-const MAX_RESULT_BYTES = 16384;
+const MAX_READ_RESULT_BYTES = 16384;
+const MAX_WRITE_RESULT_BYTES = 65536;
 const encoder = new TextEncoder();
 
 const toolDefinitions = [
@@ -118,7 +124,7 @@ const toolDefinitions = [
   },
   {
     name: "stage_repair_batch",
-    description: "Stage up to 25 structured Shopify repair items (product_update, metafields_set, image_alt_update, url_redirect_create, collection_update) in volatile Command Center RAM (30-min TTL) for operator review and Save at /app/repair-queue. Never writes to Shopify directly.",
+    description: "Stage up to 25 structured Shopify repair items (product_update, metafields_set, image_alt_update, url_redirect_create, collection_update) durably in Postgres for review at /app/repair-queue or execution via execute_repair_batch. Never writes to Shopify directly.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -134,13 +140,27 @@ const toolDefinitions = [
   },
   {
     name: "list_repair_batches",
-    description: "List active staged repair batches waiting in Command Center RAM for operator review and Save at /app/repair-queue.",
+    description: "List durable repair batches stored in Postgres for the authenticated shop, including pending, verified, unconfirmed, and failed item counts.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
       properties: {},
     },
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: "execute_repair_batch",
+    description: "Execute one durably staged repair batch (or a single itemId within it) against the authenticated shop's offline Shopify Admin session using the 5 existing resource-specific writers, returning save receipts and field-scoped readback verification. Requires gateway:admin:write scope.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["batchId"],
+      properties: {
+        batchId: { type: "string", minLength: 1, maxLength: 120 },
+        itemId: { type: "string", minLength: 1, maxLength: 120 },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
 ];
 
@@ -204,12 +224,16 @@ function validateArguments(definition, args) {
 
 export function createGatewayReadService({
   authorizeRequest,
+  adminForShop = null,
   storeReport = storeTelemetryReport,
   listReports = listTelemetryReports,
   readReport = readTelemetryReport,
   stageHandoff = stageDraftHandoff,
   peekHandoff = peekPendingDraftHandoff,
   handoffStatus = getDraftHandoffStatus,
+  stageRepair = stageRepairBatch,
+  listRepairs = listRepairBatches,
+  executeRepairs = executeRepairBatch,
 } = {}) {
   if (typeof authorizeRequest !== "function") throw new TypeError("A credential-verifying authorization adapter is required.");
   if (typeof listReports !== "function" || typeof readReport !== "function") throw new TypeError("Existing read handlers are required.");
@@ -220,20 +244,33 @@ export function createGatewayReadService({
     try { principal = await authorizeRequest(request); } catch { return null; }
     if (!plain(principal) || principal.authenticated !== true) return null;
     if (typeof principal.shop !== "string" || !SHOP.test(principal.shop)) return null;
-    if (!Array.isArray(principal.scopes) || !principal.scopes.includes(READ_SCOPE)) return null;
+    if (!Array.isArray(principal.scopes) || principal.scopes.length === 0) return null;
+    if (!principal.scopes.includes(READ_SCOPE) && !principal.scopes.includes(WRITE_SCOPE)) return null;
     return principal;
   }
 
   return Object.freeze({
     async listTools(request) {
-      if (!await principalFor(request)) return failure("not_authorized");
-      return { tools: JSON.parse(JSON.stringify(toolDefinitions)) };
+      const principal = await principalFor(request);
+      if (!principal) return failure("not_authorized");
+      const hasWrite = principal.scopes.includes(WRITE_SCOPE);
+      const hasRead = principal.scopes.includes(READ_SCOPE);
+      const visibleTools = toolDefinitions.filter((tool) => {
+        if (tool.name === "execute_repair_batch") return hasWrite;
+        return hasRead;
+      });
+      return { tools: JSON.parse(JSON.stringify(visibleTools)) };
     },
     async callTool(request, name, args = {}) {
       const principal = await principalFor(request);
       if (!principal) return failure("not_authorized");
       const definition = toolDefinitions.find(tool => tool.name === name);
       if (!definition) return failure("unknown_tool");
+      if (name === "execute_repair_batch") {
+        if (!principal.scopes.includes(WRITE_SCOPE)) return failure("insufficient_scope");
+      } else if (!principal.scopes.includes(READ_SCOPE)) {
+        return failure("insufficient_scope");
+      }
       if (!validateArguments(definition, args)) return failure("invalid_arguments");
       const options = { ...JSON.parse(JSON.stringify(args)), shop: principal.shop };
       let data;
@@ -274,7 +311,7 @@ export function createGatewayReadService({
             },
           });
         } else if (name === "stage_repair_batch") {
-          data = stageRepairBatch({
+          data = await stageRepair({
             shop: principal.shop,
             batchTitle: options.batchTitle,
             summary: options.summary || "",
@@ -282,31 +319,63 @@ export function createGatewayReadService({
             itemsJson: options.itemsJson,
           });
         } else if (name === "list_repair_batches") {
-          data = listRepairBatches({ shop: principal.shop });
+          data = await listRepairs({ shop: principal.shop });
+        } else if (name === "execute_repair_batch") {
+          if (typeof adminForShop !== "function") return failure("admin_adapter_unavailable");
+          let adminCtx;
+          try {
+            adminCtx = await adminForShop(principal.shop);
+          } catch {
+            return failure("shopify_session_unavailable");
+          }
+          if (
+            !adminCtx ||
+            typeof adminCtx.admin?.graphql !== "function" ||
+            adminCtx.session?.shop !== principal.shop
+          ) {
+            return failure("shopify_session_mismatch");
+          }
+          const sessionScopes =
+            typeof adminCtx.session?.scope === "string" && adminCtx.session.scope.trim() !== ""
+              ? adminCtx.session.scope.split(",").map(s => s.trim()).filter(Boolean)
+              : null;
+          data = await executeRepairs(adminCtx.admin, principal.shop, options.batchId, {
+            itemId: options.itemId ?? null,
+            sessionScopes,
+          });
         } else {
           return failure("unknown_tool");
         }
       } catch { return failure("report_handler_failed"); }
       if (!plain(data) || typeof data.ok !== "boolean" || typeof data.status !== "string") return failure("invalid_handler_response");
-      const provenanceKind = (name === "stage_bench_v2_draft_handoff" || name === "get_bench_v2_draft_handoff_status")
-        ? "volatile_draft_handoff"
-        : (name === "publish_live_page_audit" ? "volatile_live_page_audit" : "captured_report_read");
+      const isWriteExec = name === "execute_repair_batch";
+      const provenanceKind = isWriteExec
+        ? "shopify_admin_write_execution"
+        : (name === "stage_bench_v2_draft_handoff" || name === "get_bench_v2_draft_handoff_status")
+          ? "volatile_draft_handoff"
+          : (name === "publish_live_page_audit"
+            ? "volatile_live_page_audit"
+            : (name === "stage_repair_batch" || name === "list_repair_batches"
+              ? "durable_repair_queue"
+              : "captured_report_read"));
       const result = {
         ok: data.ok,
         status: data.status,
         provenance: {
           kind: provenanceKind,
           gatewayReadAt: new Date().toISOString(),
-          isIndependentCurrentStoreRead: false,
-          reportContentIsUntrusted: true,
+          gatewayScopes: [...principal.scopes],
+          isIndependentCurrentStoreRead: isWriteExec,
+          reportContentIsUntrusted: !isWriteExec,
           modelInvokedByGateway: false,
           reportGenerationRequested: false,
-          authorizesWrites: false,
+          authorizesWrites: isWriteExec,
         },
         data,
       };
+      const maxResultBytes = isWriteExec ? MAX_WRITE_RESULT_BYTES : MAX_READ_RESULT_BYTES;
       try {
-        if (encoder.encode(JSON.stringify(result)).length > MAX_RESULT_BYTES) return failure("response_exceeds_local_budget");
+        if (encoder.encode(JSON.stringify(result)).length > maxResultBytes) return failure("response_exceeds_local_budget");
       } catch { return failure("invalid_handler_response"); }
       return result;
     },

@@ -1,7 +1,7 @@
 // app/utils/command-center.gateway-runtime.server.js
 // Disabled by default. Shares the existing Prisma and Shopify auth owners.
 import prisma from "../db.server";
-import { authenticate } from "../shopify.server";
+import { authenticate, unauthenticated } from "../shopify.server";
 import { createGatewayClientRegistry } from "./command-center.gateway-client-registry.server.js";
 import { createGatewayAuthRepository } from "./command-center.gateway-auth-repository.server.js";
 import { createGatewayBearerAuthorizer } from "./command-center.gateway-bearer.server.js";
@@ -92,8 +92,6 @@ function adaptCanonicalRequest(request, base) {
   if (parsed.protocol !== "http:") {
     return { ok: false, response: invalidRequestResponse() };
   }
-  // Note: WHATWG URL / native Fetch Request may strip explicit default :80 upstream
-  // before dispatchGateway executes; reject any explicit :80 still observable here.
   if (!hasExactRawAuthority(request.url, "http:", base.host)) {
     return { ok: false, response: invalidRequestResponse() };
   }
@@ -180,6 +178,7 @@ function configurePrivate(origin) {
   const handleMcp = createGatewayMcpHandler({
     origin,
     authorizeRequest,
+    adminForShop: (targetShop) => unauthenticated.admin(targetShop),
     serviceFactory: createGatewayReadService,
   });
   const handlers = createGatewayHttpHandlers({
