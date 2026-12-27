@@ -1,4 +1,6 @@
 // app/routes/app.repair-queue.jsx
+import { useEffect, useRef, useState } from "react";
+import { EMPTY_REPAIR_DRAFT, fillRepairDraft } from "../utils/repair-queue-form.js";
 import { Form, useLoaderData, useActionData, useNavigation, useNavigate } from "react-router";
 import { Page, Layout, Card, BlockStack, InlineStack, Text, Button, Badge, Banner, Divider } from "@shopify/polaris";
 import { authenticate } from "../shopify.server";
@@ -35,7 +37,7 @@ export const action = async ({ request }) => {
         itemsJson: String(form.get("itemsJson") || ""),
       });
       return result.ok
-        ? { ok: true, message: "Staged batch " + result.batchId + " (" + result.itemCount + " items). No Shopify changes made." }
+        ? { ok: true, operation: "stage_batch", batchId: result.batchId, itemCount: result.itemCount, message: "Staged batch " + result.batchId + " (" + result.itemCount + " items). No Shopify changes made." }
         : { ok: false, message: "Import rejected: " + (result.message || result.status || "invalid batch") };
     } catch {
       return { ok: false, message: "Could not stage the batch. Check the application logs before retrying." };
@@ -89,6 +91,69 @@ export default function RepairQueuePage() {
   const navigation = useNavigation();
   const navigate = useNavigate();
   const busy = navigation.state !== "idle";
+  const [draft, setDraft] = useState(() => ({ ...EMPTY_REPAIR_DRAFT }));
+  const [bridgeError, setBridgeError] = useState("");
+  const draftRef = useRef(draft);
+  const dirtyRef = useRef(false);
+  const busyRef = useRef(busy);
+  const handledRequest = useRef(null);
+  const handledResult = useRef(null);
+  busyRef.current = busy;
+
+  const editDraft = (key, value) => {
+    const next = { ...draftRef.current, [key]: value };
+    draftRef.current = next;
+    dirtyRef.current = true;
+    setDraft(next);
+  };
+
+  useEffect(() => {
+    const api = window.shopify;
+    if (!api?.tools?.register) return;
+    const fill = (input) => {
+      const next = fillRepairDraft(draftRef.current, input, dirtyRef.current, busyRef.current);
+      draftRef.current = next;
+      setDraft(next);
+      setBridgeError("");
+      return { status: "draft_filled", imported: false, shopifySaved: false, draft: next };
+    };
+    const cleanups = [
+      api.tools.register("read_repair_draft", async () => ({
+        draft: { ...draftRef.current }, dirty: dirtyRef.current, busy: busyRef.current,
+        imported: false, shopifySaved: false,
+      })),
+      api.tools.register("fill_repair_draft", async (input) => fill(input)),
+    ];
+    const hydrate = (request) => {
+      if (!request || request === handledRequest.current ||
+          request.type?.toLowerCase() !== "application/optimization-plan" || request.action !== "create") return;
+      handledRequest.current = request;
+      const input = request.data || {};
+      if (!Object.keys(input).length) return;
+      try { fill(input); } catch (error) { setBridgeError(error.message); }
+    };
+    hydrate(api.intents?.request?.value);
+    const unsubscribe = api.intents?.request?.subscribe?.(hydrate);
+    return () => {
+      for (const cleanup of cleanups) if (typeof cleanup === "function") cleanup();
+      if (typeof unsubscribe === "function") unsubscribe();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!actionData?.ok || actionData.operation !== "stage_batch" ||
+        handledResult.current === actionData.batchId) return;
+    handledResult.current = actionData.batchId;
+    const api = window.shopify;
+    const request = api?.intents?.request?.value;
+    if (request?.type?.toLowerCase() !== "application/optimization-plan" || request.action !== "create") return;
+    if (typeof api.intents.response?.ok === "function") {
+      Promise.resolve(api.intents.response.ok({
+        batchId: actionData.batchId, itemCount: actionData.itemCount,
+        status: "plan_created", shopifySaved: false,
+      })).catch(() => setBridgeError("The plan was imported, but its return receipt could not be delivered. Do not import it again."));
+    }
+  }, [actionData]);
 
   return (
     <Page
@@ -104,6 +169,8 @@ export default function RepairQueuePage() {
               </Banner>
             ) : null}
 
+            {bridgeError ? <Banner tone="warning"><p>{bridgeError}</p></Banner> : null}
+
             <Card>
               <BlockStack gap="200">
                 <Text variant="headingMd" as="h2">Import repair batch</Text>
@@ -112,12 +179,21 @@ export default function RepairQueuePage() {
                   <input type="hidden" name="intent" value="stage_batch" />
                   <BlockStack gap="200">
                     <label htmlFor="repair-batch-title">Batch title</label>
-                    <input id="repair-batch-title" name="batchTitle" defaultValue="Imported repair batch" required disabled={busy} />
+                    <input id="repair-batch-title" name="batchTitle" value={draft.batchTitle} onChange={(event) => editDraft("batchTitle", event.target.value)} required disabled={busy} />
                     <label htmlFor="repair-batch-summary">Summary (optional)</label>
-                    <input id="repair-batch-summary" name="summary" disabled={busy} />
+                    <input id="repair-batch-summary" name="summary" value={draft.summary} onChange={(event) => editDraft("summary", event.target.value)} disabled={busy} />
                     <label htmlFor="repair-batch-items">Repair items JSON array</label>
-                    <textarea id="repair-batch-items" name="itemsJson" rows={10} required spellCheck={false} disabled={busy} style={{ width: "100%", fontFamily: "monospace" }} />
-                    <Button submit disabled={busy}>Import repair batch</Button>
+                    <textarea id="repair-batch-items" name="itemsJson" value={draft.itemsJson} onChange={(event) => editDraft("itemsJson", event.target.value)} rows={10} required spellCheck={false} disabled={busy} style={{ width: "100%", fontFamily: "monospace" }} />
+                    <InlineStack gap="200">
+                      <Button submit disabled={busy}>Import repair batch</Button>
+                      <Button disabled={busy} onClick={() => {
+                        const next = { ...EMPTY_REPAIR_DRAFT };
+                        draftRef.current = next;
+                        dirtyRef.current = false;
+                        setDraft(next);
+                        setBridgeError("");
+                      }}>Clear import draft</Button>
+                    </InlineStack>
                   </BlockStack>
                 </Form>
               </BlockStack>
@@ -143,7 +219,7 @@ export default function RepairQueuePage() {
                           <Badge tone={statusTone(batch.status)}>{batch.status}</Badge>
                         </InlineStack>
                         <Text as="p" tone="subdued">
-                          {batch.summary || "Staged via MCP"} — {batch.items.length} item(s) — {batch.batchId}
+                          {batch.summary || "Repair batch"} — {batch.items.length} item(s) — {batch.batchId}
                         </Text>
                       </BlockStack>
                       <InlineStack gap="200">

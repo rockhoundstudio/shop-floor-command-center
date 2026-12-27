@@ -1,0 +1,12 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { EMPTY_REPAIR_DRAFT, REPAIR_KINDS, fillRepairDraft, validateRepairDraftPatch } from "../app/utils/repair-queue-form.js";
+const itemsJson = JSON.stringify([{kind:"product_update",label:"Authorized correction",payload:{productId:"gid://shopify/Product/1",tags:["example"]}}]);
+test("accepts only existing repair kinds", () => { assert.equal(REPAIR_KINDS.length,5); for(const kind of REPAIR_KINDS) assert.equal(validateRepairDraftPatch({itemsJson:JSON.stringify([{kind,label:"Example",payload:{}}])}).itemsJson.includes(kind),true); });
+test("fills draft without mutating input", () => { const result=fillRepairDraft(EMPTY_REPAIR_DRAFT,{batchTitle:"Corrections",itemsJson},false,false); assert.equal(result.batchTitle,"Corrections"); assert.equal(EMPTY_REPAIR_DRAFT.itemsJson,""); });
+test("preserves omitted fields", () => { assert.equal(fillRepairDraft({...EMPTY_REPAIR_DRAFT,summary:"Keep"},{batchTitle:"New"},false,false).summary,"Keep"); });
+test("rejects overwriting dirty fields", () => { assert.throws(()=>fillRepairDraft(EMPTY_REPAIR_DRAFT,{itemsJson},true,false),/unsaved/); });
+test("allows identical dirty input without changes", () => { assert.deepEqual(fillRepairDraft(EMPTY_REPAIR_DRAFT,{summary:""},true,false),EMPTY_REPAIR_DRAFT); });
+test("rejects busy requests", () => { assert.throws(()=>fillRepairDraft(EMPTY_REPAIR_DRAFT,{},false,true),/current request/); });
+test("rejects malformed and unsupported items", () => { for(const value of ["broken","{}","[]",JSON.stringify(Array(26).fill({})),JSON.stringify([{kind:"agentic_update",label:"No",payload:{}}]),JSON.stringify([{kind:"product_update",label:"No",payload:[]}])]) assert.throws(()=>validateRepairDraftPatch({itemsJson:value})); });
+test("rejects unexpected fields and invalid titles", () => { assert.throws(()=>validateRepairDraftPatch({save:true})); assert.throws(()=>validateRepairDraftPatch({batchTitle:" "})); assert.throws(()=>validateRepairDraftPatch({summary:4})); });

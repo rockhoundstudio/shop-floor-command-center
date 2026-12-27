@@ -1,0 +1,17 @@
+uid = "b27e17a9-7b75-0ee0-b728-c63244f9d868d3b4eeb9"
+[[extensions]]
+name = "Command Center repair plans"
+description = "Prepare existing Command Center repair batches for merchant review and verified saving."
+handle = "command-center-repair-actions"
+type = "admin_link"
+
+[[extensions.targeting]]
+target = "admin.app.intent.link"
+url = "/app/repair-queue"
+tools = "./tools.json"
+instructions = "./instructions.md"
+
+[[extensions.targeting.intents]]
+type = "application/optimization-plan"
+action = "create"
+schema = "./plan-schema.json"

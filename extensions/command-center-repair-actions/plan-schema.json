@@ -1,0 +1,25 @@
+{
+  "$schema": "https://extensions.shopifycdn.com/shopifycloud/schemas/v1/intent.json",
+  "inputSchema": {
+    "$ref": "https://extensions.shopifycdn.com/shopifycloud/schemas/v1/application/optimization-plan.json",
+    "type": "object",
+    "properties": {
+      "batchTitle": {
+        "type": "string",
+        "description": "A concise title for the proposed repair plan.",
+        "minLength": 1,
+        "maxLength": 200
+      },
+      "summary": {
+        "type": "string",
+        "description": "Reason and scope of the proposed corrections.",
+        "maxLength": 4000
+      },
+      "itemsJson": {
+        "type": "string",
+        "description": "JSON array of 1–25 existing repair items, each with supported kind, label and payload. Uses existing server validation.",
+        "maxLength": 200000
+      }
+    }
+  }
+}

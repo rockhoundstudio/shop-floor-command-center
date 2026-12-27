@@ -37,4 +37,4 @@ redirect_urls = [
 ]
 
 [sidekick]
-extensions_summary = "Read captured Command Center reports (live Bench V2, channel flow, browser review, live page audit, theme readback/preview, grounded research), check research request status, and read Bench V2 draft handoff status. Read-only."
+extensions_summary = "Read captured Command Center reports and handoff status. Prepare proposed product, metafield, image-alt, redirect and collection corrections in the Repair Queue for merchant review, import and verified saving. Report tools remain read-only; repair actions fill the app form without saving Shopify changes."
