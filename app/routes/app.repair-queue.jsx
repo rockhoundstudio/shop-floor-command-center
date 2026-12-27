@@ -3,6 +3,7 @@ import { Form, useLoaderData, useActionData, useNavigation, useNavigate } from "
 import { Page, Layout, Card, BlockStack, InlineStack, Text, Button, Badge, Banner, Divider } from "@shopify/polaris";
 import { authenticate } from "../shopify.server";
 import {
+  stageRepairBatch,
   getShopRepairBatchesFull,
   executeRepairItem,
   executeRepairBatch,
@@ -23,6 +24,23 @@ export const action = async ({ request }) => {
   const intent = String(form.get("intent") || "");
   const batchId = String(form.get("batchId") || "");
   const itemId = String(form.get("itemId") || "");
+
+  if (intent === "stage_batch") {
+    try {
+      const result = await stageRepairBatch({
+        shop: session.shop,
+        batchTitle: String(form.get("batchTitle") || "Imported repair batch"),
+        summary: String(form.get("summary") || ""),
+        sourceLabel: "Command Center UI",
+        itemsJson: String(form.get("itemsJson") || ""),
+      });
+      return result.ok
+        ? { ok: true, message: "Staged batch " + result.batchId + " (" + result.itemCount + " items). No Shopify changes made." }
+        : { ok: false, message: "Import rejected: " + (result.message || result.status || "invalid batch") };
+    } catch {
+      return { ok: false, message: "Could not stage the batch. Check the application logs before retrying." };
+    }
+  }
 
   if (intent === "discard_batch") {
     const discarded = await discardRepairBatch(session.shop, batchId);
@@ -85,6 +103,25 @@ export default function RepairQueuePage() {
                 <p>{actionData.message}</p>
               </Banner>
             ) : null}
+
+            <Card>
+              <BlockStack gap="200">
+                <Text variant="headingMd" as="h2">Import repair batch</Text>
+                <Text as="p">Paste an array of repair items. Import stages the batch only; use the existing Save controls to execute it.</Text>
+                <Form method="post">
+                  <input type="hidden" name="intent" value="stage_batch" />
+                  <BlockStack gap="200">
+                    <label htmlFor="repair-batch-title">Batch title</label>
+                    <input id="repair-batch-title" name="batchTitle" defaultValue="Imported repair batch" required disabled={busy} />
+                    <label htmlFor="repair-batch-summary">Summary (optional)</label>
+                    <input id="repair-batch-summary" name="summary" disabled={busy} />
+                    <label htmlFor="repair-batch-items">Repair items JSON array</label>
+                    <textarea id="repair-batch-items" name="itemsJson" rows={10} required spellCheck={false} disabled={busy} style={{ width: "100%", fontFamily: "monospace" }} />
+                    <Button submit disabled={busy}>Import repair batch</Button>
+                  </BlockStack>
+                </Form>
+              </BlockStack>
+            </Card>
 
             {batches.length === 0 ? (
               <Card>
