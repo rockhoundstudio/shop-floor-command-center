@@ -42,4 +42,4 @@ prefix = "apps"
 subpath = "rockhound-mt"
 
 [sidekick]
-extensions_summary = "Read captured Command Center reports (live Bench V2, channel flow, browser review, live page audit, theme readback/preview, grounded research), check research request status, and read Bench V2 draft handoff status. Read-only."
+extensions_summary = "Read captured Command Center reports and prepare repair-plan drafts for merchant review. Importing a draft does not save Shopify changes."
