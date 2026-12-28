@@ -1,5 +1,6 @@
 // Tab 1 draft-only projection. Bench 2 owns definitions; this module owns no store writer.
 import {
+  ENGINE_ALLOWED_PROVENANCE_BARE_KEYS,
   BENCH_V2_DRAWER_GROUPS,
   BENCH_V2_FIELD_CONTRACTS,
   BENCH_V2_OPTIONS_BY_KEY,
@@ -15,7 +16,7 @@ export const PER_PIECE_KEYS = new Set([
   "primary_color", "secondary_colors", "color_pattern", "generated_description", "seo_title",
   "mm-google-shopping.age_group", "mm-google-shopping.condition", "mm-google-shopping.gender"
 ]);
-export const CONTEXT_KEYS = new Set(["primary_use", "origin_story", "honest_flaws_and_character"]);
+export const CONTEXT_KEYS = new Set(["primary_use", "origin_story", "origin_handle", "origin_page_handle", "honest_flaws_and_character"]);
 export function fieldKey(contract) {
   return contract.namespace === "custom" ? contract.key : contract.destinationKey;
 }
@@ -126,6 +127,12 @@ export function mergeDraftCandidates(previous, data, { stage = "titleParse", man
 export function mergeTitleParseIntoTab1State({ parsed = {}, sharedFields = {}, piece = {}, manualSharedEdits = {}, manualPieceEdits = null } = {}) {
   const shared = mergeDraftCandidates(sharedFields, parsed, { manualEdits: manualSharedEdits });
   const row = mergeDraftCandidates(piece, parsed, { manualEdits: manualPieceEdits || piece.manualPieceEdits || {}, perPiece: true });
+  // Carry routing/story context forward without turning it into a store write.
+  for (const key of ["origin_story", "origin_handle", "origin_page_handle"]) {
+    if (manualSharedEdits[key] || hasDraftValue(shared.next[key]) || typeof parsed[key] !== "string" || !parsed[key].trim()) continue;
+    shared.next[key] = parsed[key];
+    shared.sourceUpdates.push({ key, source: "Resolved source context (review required)", stage: "titleParse" });
+  }
   // The operator's three-part seed already supplies native title and human identifier.
   // Do not replace it with a model-generated title or synthesize material from stone family.
   return { nextSharedFields: shared.next, nextPiece: row.next, sharedSourceUpdates: shared.sourceUpdates };
@@ -162,7 +169,9 @@ function scanContext(piece, shared) {
   context.piece_name = piece.piece_name || "";
   context.canonical_title = piece.native_title || piece.canonical_title || "";
   context.primary_use = shared.primary_use || "";
-  context.origin_story = shared.origin_story || "";
+  context.origin_story = piece.origin_story || shared.origin_story || "";
+  context.origin_handle = piece.origin_handle || shared.origin_handle || "";
+  context.origin_page_handle = piece.origin_page_handle || shared.origin_page_handle || "";
   context.honest_flaws_and_character = piece.honest_flaws_and_character || "";
   return context;
 }
@@ -171,7 +180,7 @@ export function handleScanPhoto({ piece, sharedFields = {}, visionFetcher, setEr
   const file = piece.photoFiles?.[0];
   const context = scanContext(piece, sharedFields);
   const submit = (base64, mime) => visionFetcher.submit({
-    ...context, intent, pieceId: piece.id, pieceName: context.canonical_title || piece.piece_name || "",
+    ...context, tab1IntakeRequest: "true", intent, pieceId: piece.id, pieceName: context.canonical_title || piece.piece_name || "",
     ...(context.canonical_title ? { productTitle: context.canonical_title } : {}),
     humanPieceId: piece.piece_name || "", imageBase64: base64, imageMimeType: mime || "image/jpeg"
   }, { method: "post", action: "/app/meta-injector-autofill" });
@@ -189,12 +198,33 @@ export function handleScanPhoto({ piece, sharedFields = {}, visionFetcher, setEr
     submit(raw.includes(",") ? raw.slice(raw.indexOf(",") + 1) : raw, piece.imageMimeType);
   } else setErrorMessage("Choose a photo before scanning.");
 }
+// Pure request/error decisions, exercised by the connected tests.
+export function intakeRequestContext(piece, shared = {}, manualSharedEdits = {}) {
+  const context = scanContext(piece, shared);
+  const allowed = new Set(ENGINE_ALLOWED_PROVENANCE_BARE_KEYS);
+  const locks = { ...manualSharedEdits, ...(piece.manualPieceEdits || {}) };
+  const supplied = Object.keys(context).filter(key => allowed.has(key) && hasDraftValue(context[key]));
+  return {
+    ...context, tab1IntakeRequest: "true",
+    operator_locked_fields: JSON.stringify(supplied.filter(key => locks[key])),
+    passive_stored_fields: JSON.stringify(supplied.filter(key => !locks[key]))
+  };
+}
+export function titleParseResponseDecision(data, pending, revision, pieces = []) {
+  if (!pending || pending.draftRevision !== revision || !pieces.some(piece => piece.id === pending.pieceId)) return "ignore";
+  if (data.intent !== "titleParse" && data.intent !== "unknown") return "ignore";
+  if (data.requestId !== pending.requestId || String(data.draftRevision) !== String(pending.draftRevision)) return "ignore";
+  if (data.pieceId && data.pieceId !== pending.pieceId) return "ignore";
+  if (data.success !== true || !data.titleParse || typeof data.titleParse !== "object" || Array.isArray(data.titleParse) || !Object.keys(data.titleParse).length) return "error";
+  return "success";
+}
+
 export function handleGenerateDescription({ sharedFields = {}, pieces = [], descFetcher }) {
   const piece = pieces[0];
   if (!piece) return;
   const context = scanContext(piece, sharedFields);
   descFetcher.submit({
-    intent: "generateDescription", pieceId: piece.id,
+    intent: "generateDescription", tab1IntakeRequest: "true", pieceId: piece.id,
     sharedFields: JSON.stringify({ ...sharedFields }),
     pieceData: JSON.stringify(context)
   }, { method: "post", action: "/app/meta-injector-autofill" });

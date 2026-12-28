@@ -59,6 +59,13 @@ import {
 
 export async function executeAutofill(intent, body, admin) {
   let activeRequestId = null;
+  let activeStage = "request preparation";
+  const isTab1Intake = body?.get?.("tab1IntakeRequest") === "true";
+  const respond = (payload, init) => Response.json(isTab1Intake ? {
+    ...payload, intent: payload.intent === "unknown" ? intent : payload.intent,
+    pieceId: payload.pieceId || body.get("pieceId") || "",
+    requestId: activeRequestId, draftRevision: body.get("draftRevision") || null
+  } : payload, init);
   try {
     const rawReqId = body?.get?.("requestId");
     activeRequestId =
@@ -67,15 +74,19 @@ export async function executeAutofill(intent, body, admin) {
     if (intent === "geoLookup") {
       const stoneFamily = body.get("stoneFamily") || "";
       const geoFields = await getGeoData(admin, stoneFamily);
-      return Response.json({ success: true, intent: "geoLookup", geoFields: sanitizeObject(geoFields) });
+      return respond({ success: true, intent: "geoLookup", geoFields: sanitizeObject(geoFields) });
     }
 
     if (intent === "titleParse") {
+      if (isTab1Intake && !process.env.GEMINI_API_KEY) {
+        return respond({ success: false, intent, error: "Gemini is not configured for this running app (API key missing). Your title was preserved. No product was saved." }, { status: 503 });
+      }
+      activeStage = "title input validation";
       const pieceNameInput = normalizeTitleMojibakeEmDashes(body.get("pieceName") || "");
       const segments = splitSegmentedTitle(pieceNameInput);
 
       if (segments.length < 3) {
-        return Response.json({
+        return respond({
           success: false,
           intent: "titleParse",
           pieceId: body.get("pieceId"),
@@ -100,6 +111,7 @@ export async function executeAutofill(intent, body, admin) {
           : resolveEvidencedOriginLocation(explicitOriginLocation || segments[1] || "");
       const segment3 = segments[segments.length - 1] || "";
 
+      activeStage = "live story and collection directory";
       const { pagesList, collectionsList } = await getLiveStoreDirectory(admin);
       const resolvedHandle = isPurchasedProvenance
         ? resolveOriginHandle(segment2, pagesList, (body.get("origin_handle") || body.get("origin_page_handle") || "").trim())
@@ -141,6 +153,7 @@ ${provenanceInstruction}
 Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_location, collection_name, collection_location, seo_title.
       `.trim();
 
+      activeStage = "Gemini response";
       const geminiRes = await fetchWithRetry("https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent?key=" + process.env.GEMINI_API_KEY, {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ contents: [{ parts: [{ text: promptText }] }], generationConfig: { responseMimeType: "application/json", temperature: 0.1 } })
@@ -153,13 +166,15 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
         try {
           parsed = JSON.parse(cleanJson.slice(cleanJson.indexOf("{"), cleanJson.lastIndexOf("}") + 1));
         } catch (parseErr) {
-          return Response.json({ success: false, intent: "titleParse", pieceId: body.get("pieceId"), error: "Invalid JSON from titleParse model." }, { status: 500 });
+          return respond({ success: false, intent: "titleParse", pieceId: body.get("pieceId"), error: "Invalid JSON from titleParse model." }, { status: 500 });
         }
 
         const verifiedFamily = resolvePicklistStoneFamily(parsed.stone_family || segment1) || segment1;
+        activeStage = "geology lookup";
         const dbGeoData = await getGeoData(
           admin,
-          [rawSegment1Stone, verifiedFamily].filter(Boolean)
+          [rawSegment1Stone, verifiedFamily].filter(Boolean),
+          isTab1Intake ? { requireAuthoritativeDbOnly: true, exactCandidatesOnly: true } : {}
         );
         const correctedOriginLoc = isOriginLocked
           ? explicitOriginLocation
@@ -231,9 +246,9 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
         delete finalParse.verified_color_pattern_choices;
         stripRetiredParkedProducerEntries(finalParse, "PRODUCT");
 
-        return Response.json({ success: true, intent: "titleParse", pieceId: body.get("pieceId"), titleParse: finalParse });
+        return respond({ success: true, intent: "titleParse", pieceId: body.get("pieceId"), titleParse: finalParse });
       }
-      return Response.json({ success: false, intent: "titleParse", pieceId: body.get("pieceId"), error: `Title parse error: ${geminiRes.status}` }, { status: 500 });
+      return respond({ success: false, intent: "titleParse", pieceId: body.get("pieceId"), error: `Title parse error: ${geminiRes.status}` }, { status: 500 });
     }
 
     if (intent === "visionScan" || intent === "fullRescan" || intent === "tab2AutoFill") {
@@ -250,6 +265,7 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
           ? parsedVerifiedColorChoices.labels
           : null;
 
+      activeStage = "live story and collection directory";
       const { pagesList, collectionsList } = await getLiveStoreDirectory(admin);
       const defaultOriginSlug = resolveOriginHandle(idOrigin.originSegment, pagesList, idOrigin.explicitOriginHandle);
       const defaultCollection = resolveCollectionData(
@@ -296,12 +312,12 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
       if (!imageBase64 && body.get("imageUrl")) {
         const imageRes = await fetch(body.get("imageUrl"));
         if (!imageRes.ok) {
-          return Response.json({ success: false, intent, pieceId, error: `Failed to fetch image (${imageRes.status})` }, { status: 400 });
+          return respond({ success: false, intent, pieceId, error: `Failed to fetch image (${imageRes.status})` }, { status: 400 });
         }
         imageBase64 = Buffer.from(await imageRes.arrayBuffer()).toString("base64");
       }
       if (!imageBase64) {
-        return Response.json({ success: false, intent, pieceId, error: "No image data supplied for Vision scan." }, { status: 400 });
+        return respond({ success: false, intent, pieceId, error: "No image data supplied for Vision scan." }, { status: 400 });
       }
 
       const currentInputFacts = { ...rawInputFacts };
@@ -351,6 +367,7 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
         requireVerifiedColorPatternChoices: false
       });
 
+      activeStage = "Gemini response";
       const geminiRes = await fetchWithRetry("https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent?key=" + process.env.GEMINI_API_KEY, {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ contents: [{ parts: [{ text: promptText }, { inlineData: { mimeType: imageMimeType, data: imageBase64 } }] }], generationConfig: { responseMimeType: "application/json", temperature: 0.2 } })
@@ -363,7 +380,7 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
         try {
           parsedVision = JSON.parse(cleanJson.slice(cleanJson.indexOf("{"), cleanJson.lastIndexOf("}") + 1));
         } catch (parseErr) {
-          return Response.json({ success: false, intent, pieceId, error: "Vision response failed JSON parsing." }, { status: 500 });
+          return respond({ success: false, intent, pieceId, error: "Vision response failed JSON parsing." }, { status: 500 });
         }
 
         delete parsedVision.verified_color_pattern_choices;
@@ -578,7 +595,7 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
           payload.review_proposals = reviewProposals;
         }
 
-        return Response.json({
+        return respond({
           success: true,
           intent,
           pieceId,
@@ -587,7 +604,7 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
           ...(Object.keys(reviewProposals).length > 0 ? { review_proposals: reviewProposals } : {})
         });
       }
-      return Response.json({ success: false, intent, pieceId, error: `Vision API Failure (${geminiRes.status})` }, { status: 500 });
+      return respond({ success: false, intent, pieceId, error: `Vision API Failure (${geminiRes.status})` }, { status: 500 });
     }
 
     if (intent === "tab3FullRescan") {
@@ -598,8 +615,8 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
       return await executeGenerateDescriptionIntent({ intent, body, admin });
     }
 
-    return Response.json({ success: false, intent, ...(activeRequestId ? { requestId: activeRequestId } : {}), error: "Unhandled Autofill Intent" }, { status: 400 });
+    return respond({ success: false, intent, ...(activeRequestId ? { requestId: activeRequestId } : {}), error: "Unhandled Autofill Intent" }, { status: 400 });
   } catch (error) {
-    return Response.json({ success: false, intent: "unknown", ...(activeRequestId ? { requestId: activeRequestId } : {}), error: error.message }, { status: 500 });
+    return respond({ success: false, intent: "unknown", ...(activeRequestId ? { requestId: activeRequestId } : {}), error: isTab1Intake ? `Intake failed during ${activeStage}. Your draft was preserved; nothing was saved. Retry is available.` : error.message }, { status: 500 });
   }
 }

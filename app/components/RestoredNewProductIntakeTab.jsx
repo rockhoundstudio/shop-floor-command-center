@@ -23,7 +23,7 @@ import {
   FIELD_GROUPS, PER_PIECE_KEYS, CONTEXT_KEYS, contractForKey, isDraftEditable,
   initialSharedFields, initialPieceFields, draftValue, draftOptions, updateDraftField,
   mergeDraftCandidates, mergeTitleParseIntoTab1State, fieldSummary, fieldReport,
-  handleScanPhoto, handleGenerateDescription
+  handleScanPhoto, handleGenerateDescription, intakeRequestContext, titleParseResponseDecision
 } from "../utils/meta-injector.tab1-bench-fields.jsx";
 
 const PROTECTED_MANUAL_STORY_TITLES = [
@@ -73,7 +73,7 @@ export function NewProductIntakeTab({ fetcher }) {
   const manualSharedEditsRef = useRef({});
   const latestPieces = useRef(pieces);
   const latestShared = useRef(sharedFields);
-  const lastAutofilledTitle = useRef("");
+  const lastAutofilledTitle = useRef({});
   const titleParseRevisionRef = useRef(0);
   const pendingTitleParseRef = useRef(null);
   const lastProcessedTitleParseDataRef = useRef(null);
@@ -181,63 +181,37 @@ export function NewProductIntakeTab({ fetcher }) {
   }, [visionFetcher]);
 
   const handlePieceNameBlur = useCallback((id, value) => {
-    const evalResult = evaluateThreePartSeedBlur(value, lastAutofilledTitle.current);
+    const evalResult = evaluateThreePartSeedBlur(value, lastAutofilledTitle.current[id] || "");
     if (!evalResult.shouldTrigger) return;
-
+    if (pendingTitleParseRef.current?.pieceId === id && pendingTitleParseRef.current?.seedString === evalResult.normalizedSeed) return;
+    const currentPiece = latestPieces.current.find(piece => piece.id === id);
+    if (!currentPiece) return;
     const { normalizedSeed, extractedPieceId } = evalResult;
-    titleParseRevisionRef.current += 1;
-    const nextRevision = titleParseRevisionRef.current;
+    const nextRevision = ++titleParseRevisionRef.current;
     const requestId = `t1parse_${Date.now()}_${nextRevision}`;
-
-    pendingTitleParseRef.current = {
-      requestId,
-      draftRevision: nextRevision,
-      pieceId: id,
-      seedString: normalizedSeed,
-      extractedPieceId
-    };
-
-    setPieces(prev => prev.map(p => {
-      if (p.id !== id) return p;
-      const manualEdits = p.manualPieceEdits || {};
-      const hasExplicitTitleLock = Boolean(manualEdits.canonical_title || manualEdits.native_title);
-      const nextCanonical = hasExplicitTitleLock
-        ? (p.canonical_title || p.native_title || normalizedSeed)
-        : normalizedSeed;
-      const nextNative = hasExplicitTitleLock
-        ? (p.native_title || p.canonical_title || normalizedSeed)
-        : normalizedSeed;
-      const nextSources = {
-        ...(p.recordedSources || {}),
-        piece_name: { source: "Derived (3-Part Seed)", stage: "handlePieceNameBlur" }
-      };
-      if (!hasExplicitTitleLock) {
-        nextSources.canonical_title = { source: "Derived (3-Part Seed)", stage: "handlePieceNameBlur" };
-        nextSources.native_title = { source: "Derived (3-Part Seed)", stage: "handlePieceNameBlur" };
-      }
+    pendingTitleParseRef.current = { requestId, draftRevision: nextRevision, pieceId: id, seedString: normalizedSeed, extractedPieceId };
+    setErrorMessage("");
+    // Keep the complete seed visible until success. A failed request can be retried by blur.
+    setPieces(previous => previous.map(piece => {
+      if (piece.id !== id) return piece;
+      const locked = piece.manualPieceEdits?.canonical_title || piece.manualPieceEdits?.native_title;
+      if (locked) return piece;
       return {
-        ...p,
-        canonical_title: nextCanonical,
-        native_title: nextNative,
-        piece_name: extractedPieceId || p.piece_name,
-        recordedSources: nextSources
+        ...piece, canonical_title: normalizedSeed, native_title: normalizedSeed,
+        recordedSources: {
+          ...(piece.recordedSources || {}),
+          canonical_title: { source: "Derived (3-Part Seed)", stage: "handlePieceNameBlur" },
+          native_title: { source: "Derived (3-Part Seed)", stage: "handlePieceNameBlur" }
+        }
       };
     }));
-
     setLastScannedPieceId(id);
-    lastAutofilledTitle.current = normalizedSeed;
-
-    const formData = buildTitleParseFormData({
-      pieceId: id,
-      seedString: normalizedSeed,
-      requestId,
-      draftRevision: nextRevision
+    const formData = buildTitleParseFormData({ pieceId: id, seedString: normalizedSeed, requestId, draftRevision: nextRevision });
+    const context = intakeRequestContext(currentPiece, latestShared.current, manualSharedEditsRef.current);
+    Object.entries(context).forEach(([key, fieldValue]) => {
+      if (!["intent", "pieceId", "pieceName", "requestId", "draftRevision"].includes(key)) formData.set(key, String(fieldValue));
     });
-
-    autoFillFetcher.submit(
-      formData,
-      { method: "post", action: "/app/meta-injector-autofill" }
-    );
+    autoFillFetcher.submit(formData, { method: "post", action: "/app/meta-injector-autofill" });
   }, [autoFillFetcher]);
 
   const handleTopDropZoneDrop = useCallback((dropFiles) => {
@@ -363,7 +337,7 @@ export function NewProductIntakeTab({ fetcher }) {
     setGeneratedDescription("");
     descriptionTargetRef.current = null;
     setLastScannedPieceId(null);
-    lastAutofilledTitle.current = ""; 
+    lastAutofilledTitle.current = {};
   }, []);
 
   useEffect(() => {
@@ -444,89 +418,49 @@ export function NewProductIntakeTab({ fetcher }) {
   }, [autoFillFetcher.state, autoFillFetcher.data, recordSharedSource]);
 
   useEffect(() => {
-    if (autoFillFetcher.state !== "idle" || !autoFillFetcher.data?.titleParse) return;
-    if (lastProcessedTitleParseDataRef.current === autoFillFetcher.data) return;
-    lastProcessedTitleParseDataRef.current = autoFillFetcher.data;
-
-    const pendingReq = pendingTitleParseRef.current;
-    // Reject stale responses if batch was reset, piece was removed, or piece_name was edited after blur
-    if (!pendingReq || pendingReq.draftRevision !== titleParseRevisionRef.current) {
+    if (autoFillFetcher.state !== "idle" || !autoFillFetcher.data) return;
+    const data = autoFillFetcher.data;
+    if (lastProcessedTitleParseDataRef.current === data) return;
+    const pending = pendingTitleParseRef.current;
+    const decision = titleParseResponseDecision(data, pending, titleParseRevisionRef.current, latestPieces.current);
+    if (decision === "ignore") return;
+    lastProcessedTitleParseDataRef.current = data;
+    pendingTitleParseRef.current = null;
+    if (decision === "error") {
+      setErrorMessage(data.error || data.message || "Title parsing returned no usable result. Your full title is still here; leave the field again to retry. Nothing was saved.");
       return;
     }
-
-    const parsed = autoFillFetcher.data.titleParse;
-    const responsePieceId =
-      autoFillFetcher.data.pieceId ||
-      pendingReq.pieceId ||
-      lastScannedPieceId;
-
-    if (responsePieceId && pendingReq.pieceId && responsePieceId !== pendingReq.pieceId) {
-      return;
-    }
-
-    const currentTargetPiece =
-      latestPieces.current.find((p, i) => (responsePieceId ? p.id === responsePieceId : i === 0)) ||
-      null;
-    if (!currentTargetPiece) {
-      return;
-    }
-
-    const currentPieceManualEdits = currentTargetPiece.manualPieceEdits || {};
-    const explicitTitleOverride =
-      currentPieceManualEdits.canonical_title || currentPieceManualEdits.native_title
-        ? (currentTargetPiece.canonical_title || currentTargetPiece.native_title || "")
-        : "";
-
-    const { nextSharedFields, sharedSourceUpdates } = mergeTitleParseIntoTab1State({
-      parsed,
-      sharedFields: latestShared.current,
-      piece: currentTargetPiece,
+    const currentPiece = latestPieces.current.find(piece => piece.id === pending.pieceId);
+    const parsed = data.titleParse;
+    const merged = mergeTitleParseIntoTab1State({
+      parsed, sharedFields: latestShared.current, piece: currentPiece,
       manualSharedEdits: manualSharedEditsRef.current,
-      manualPieceEdits: currentPieceManualEdits,
-      explicitTitleOverride
+      manualPieceEdits: currentPiece.manualPieceEdits || {}
     });
-
-    sharedSourceUpdates.forEach(({ key, source, stage }) => {
-      recordSharedSource(key, source, stage);
-    });
-
-    setSharedFields(nextSharedFields);
-
-    if (parsed.canonical_title || parsed.product_title || parsed.seo_title || parsed.piece_name) {
-      setPieces(prev => prev.map((p, i) => {
-        const isTargetRow = responsePieceId ? p.id === responsePieceId : i === 0;
-        if (!isTargetRow) return p;
-
-        const rowManualEdits = p.manualPieceEdits || {};
-        const rowExplicitTitleOverride =
-          rowManualEdits.canonical_title || rowManualEdits.native_title
-            ? (p.canonical_title || p.native_title || "")
-            : "";
-
-        const mergedForRow = mergeTitleParseIntoTab1State({
-          parsed,
-          sharedFields: nextSharedFields,
-          piece: p,
-          manualSharedEdits: manualSharedEditsRef.current,
-          manualPieceEdits: rowManualEdits,
-          explicitTitleOverride: rowExplicitTitleOverride
-        });
-
-        return mergedForRow.nextPiece;
-      }));
-    }
-
-    if (parsed.needs_new_origin_page) {
-      setTitleToastMsg("⚠️ No origin page found — create one for: " + parsed.origin_name);
-      setTitleToastError(true);
-      setTitleToastActive(true); setTimeout(() => setTitleToastActive(false), 3000);
-    } else {
-      setTitleToastMsg("Title parsed — fields pre-filled");
-      setTitleToastError(false);
-      setTitleToastActive(true); setTimeout(() => setTitleToastActive(false), 3000);
-    }
-
-  }, [autoFillFetcher.state, autoFillFetcher.data, lastScannedPieceId, recordSharedSource]);
+    merged.sharedSourceUpdates.forEach(({ key, source, stage }) => recordSharedSource(key, source, stage));
+    setSharedFields(merged.nextSharedFields);
+    setPieces(previous => previous.map(piece => {
+      if (piece.id !== pending.pieceId) return piece;
+      const row = mergeTitleParseIntoTab1State({
+        parsed, sharedFields: merged.nextSharedFields, piece,
+        manualSharedEdits: manualSharedEditsRef.current,
+        manualPieceEdits: piece.manualPieceEdits || {}
+      }).nextPiece;
+      return {
+        ...row, piece_name: pending.extractedPieceId || piece.piece_name,
+        recordedSources: {
+          ...(row.recordedSources || {}),
+          piece_name: { source: "Derived (3-Part Seed)", stage: "titleParseSuccess" }
+        }
+      };
+    }));
+    lastAutofilledTitle.current[pending.pieceId] = pending.seedString;
+    setErrorMessage("");
+    setTitleToastMsg("Title parsed, proposals ready for review. Nothing saved.");
+    setTitleToastError(false);
+    setTitleToastActive(true);
+    setTimeout(() => setTitleToastActive(false), 3000);
+  }, [autoFillFetcher.state, autoFillFetcher.data, recordSharedSource]);
 
   useEffect(() => {
     if (descriptionFetcher.state !== "idle" || !descriptionFetcher.data) return;
