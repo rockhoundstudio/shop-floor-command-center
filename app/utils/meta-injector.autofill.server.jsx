@@ -132,7 +132,7 @@ export async function executeAutofill(intent, body, admin) {
         : `2. Origin ("${segment2}") is the AUTHORITY. Set 'origin_location' to the clean geographic name. Match 'collection_name' and 'collection_location' to the live store entry when evidenced; do not invent collection names or handles.`;
 
       const promptText = `
-${getSharedFactualContract()}
+${getSharedFactualContract({ excludeCancelledSolidLength: isTab1Intake })}
 
 Analyze these segments:
 - Family: "${segment1}"
@@ -363,6 +363,7 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
         collectionUrlPath: defaultCollection.slug ? `/collections/${defaultCollection.slug}` : "",
         pagesList,
         operatorFacts: promptOperatorFacts,
+        tab1IntakeRequest: isTab1Intake,
         verifiedColorPatternChoices: validVerifiedColorPatternChoices,
         requireVerifiedColorPatternChoices: false
       });

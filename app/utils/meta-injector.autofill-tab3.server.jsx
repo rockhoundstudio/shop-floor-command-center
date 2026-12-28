@@ -1240,7 +1240,8 @@ export async function executeGenerateDescriptionIntent({ intent, body, admin }) 
         extractedStory,
         canonicalCollectionName,
         mergedPieceForPrompt,
-        collectionStory
+        collectionStory,
+        { tab1IntakeRequest: body.get("tab1IntakeRequest") === "true" }
       );
     } catch (e) {
       return Response.json({ success: false, intent, pieceId, error: "Description context could not be prepared. Rebuild the product manifest and review its facts before generating a description." });

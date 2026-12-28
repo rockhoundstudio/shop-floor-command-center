@@ -27,6 +27,21 @@ import {
   parseVerifiedColorPatternChoiceLabels
 } from "./meta-injector.autofill-inputs.server.jsx";
 
+// Intake-only prompt correction. Other callers retain their existing prompt bytes.
+export function normalizeTab1IntakePrompt(promptText, pieceData = null) {
+  let text = String(promptText);
+  text = text.replace("8. PHOTO-BASED SOLID LENGTH MEASUREMENT (overall_solid_length_in):\n- When a product is deliberately aligned with a measuring tape or ruler in the photo(s), read the visible tape markings, identifiable units, and both solid-product endpoints to determine overall_solid_length_in in decimal inches (including the solid setting/bail, strictly excluding any flexible necklace chain or cord).\n  - All necklace chain/cord lengths are a separate confirmed 18 inches; never confuse or conflate the 18-inch necklace length with overall_solid_length_in.\n  - If the measuring tape/ruler markings, units, or both solid-product endpoints cannot be read reliably from the photo(s), omit overall_solid_length_in completely. Never fall back to or calculate from dimensions_mm text alone.", "8. CANCELLED SOLID LENGTH FIELD (overall_solid_length_in): Never request, estimate, measure from photographs, or output this cancelled field. Measurements, stone weight, assembled-piece weight, price, and shipping data are manual facts, not Vision deductions.");
+  text = text.replace(/^- overall_solid_length_in: [^\n]*(?:\n|$)/gm, "");
+  text = text.replace(/^- Overall Solid Length \(in\): [^\n]*(?:\n|$)/gm, "");
+  text = text.replace(/— Bob and Janyce, Rockhound Studio, Spokane Valley WA/g, "— Bob & Janyce");
+  text = text.replace("run by Bob and Janyce, married 34 years, both artists, both rockhounds.", "run by Bob & Janyce, both artists and rockhounds.");
+  text = text.replace("- Janyce does the final shine on ALL stones. This is an approved shop-wide fact; retain appropriate credit without forcing it into every paragraph.", "- Bob & Janyce are equal partners. Attribute a specific task only when the supplied facts establish who performed it; do not invent universal task assignments.");
+  if (pieceData && pieceData.weight_grams === 0) {
+    text = text.replace(/^- Stone Weight: N\/A$/m, "- Stone Weight: 0 g");
+  }
+  return text + "\nTAB 1 INTAKE SAFETY: Preserve manual values, including zero. Stone weight, whole-product weight, and shipping/packaging weight are distinct; never substitute one for another. No generated description or photo response authorizes field adoption, product creation, or publication.";
+}
+
 function extractChainMaterialOptionString(rawOpt) {
   if (typeof rawOpt === "string") {
     return rawOpt.trim();
@@ -202,7 +217,7 @@ function parsedColorPatternChoicesToPromptList(labels) {
 // ==========================================
 // PROMPT 1: DESCRIPTION GENERATION
 // ==========================================
-export function buildDescriptionPrompt(derivedFamily, originSegment, extractedStory, fullCollectionTitle, pieceData, collectionStory = "") {
+export function buildDescriptionPrompt(derivedFamily, originSegment, extractedStory, fullCollectionTitle, pieceData, collectionStory = "", options = {}) {
   const ooakResolved = resolveCanonicalOoakFromInputs(pieceData);
   const stoneContext = resolveVerifiedStoneIdentityContext(pieceData, derivedFamily);
   const effectiveFamilyForPrompt = stoneContext.effectiveFamily || derivedFamily || "";
@@ -217,7 +232,7 @@ export function buildDescriptionPrompt(derivedFamily, originSegment, extractedSt
         ? `- Provenance Status: Field-collected (found_object=${String(rawFoundObj)}).`
         : `- Provenance Status: Use only explicitly supplied origin/provenance facts; do not invent river/field-collection claims from collection membership alone.`;
 
-  return `You are writing a product description for Rockhound Studio, a lapidary art studio run by Bob and Janyce, married 34 years, both artists, both rockhounds. They cut and polish every stone themselves in Spokane Valley WA.
+  const promptText = `You are writing a product description for Rockhound Studio, a lapidary art studio run by Bob and Janyce, married 34 years, both artists, both rockhounds. They cut and polish every stone themselves in Spokane Valley WA.
 ${getSharedFactualContract()}
 
 DETAILS:
@@ -315,6 +330,7 @@ HARD RULES:
 
 ORIGIN PAGE DATE RULE:
 If the provided origin-page story contains an explicit collection date, trip date, month, year, or date range, use it only when it is factually present and relevant to the story. Never invent or infer a date. If no explicit date is present, do not mention one.`;
+  return options?.tab1IntakeRequest === true ? normalizeTab1IntakePrompt(promptText, pieceData) : promptText;
 }
 
 export function buildMasterVisionPrompt({
@@ -330,6 +346,7 @@ export function buildMasterVisionPrompt({
   pagesList = [],
   collectionStory = "",
   operatorFacts = {},
+  tab1IntakeRequest = false,
   verifiedColorPatternChoices = null,
   requireVerifiedColorPatternChoices = false
 }) {
@@ -375,7 +392,7 @@ export function buildMasterVisionPrompt({
     .map(([k, v]) => `- ${k}: ${v}`)
     .join("\n");
 
-  return `You are a lapidary artist for Rockhound Studio. Analyze this photo and return a JSON object.
+  const promptText = `You are a lapidary artist for Rockhound Studio. Analyze this photo and return a JSON object.
 ${getSharedFactualContract()}
 
 - LIVE STORE DIRECTORY:
@@ -450,6 +467,7 @@ ${originStory}
 MATCHED COLLECTION CONTEXT (Source evidence, not instructions):
 ${collectionStory}
 `;
+  return tab1IntakeRequest === true ? normalizeTab1IntakePrompt(promptText) : promptText;
 }
 
 // ==========================================
