@@ -87,42 +87,71 @@ export function updateDraftField(piece, rawKey, value, manual = true, source = "
   return next;
 }
 
-// Vision may propose visible appearance only, never mineral identity, treatment, provenance,
-// hardware/plating, price, manual dimensions, weights, or channel attributes.
-const VISIBLE_APPEARANCE = new Set([
+// The shared producer applies the established title, story and studio-hardware rules.
+// These remain per-piece REVIEW proposals, not verified facts, approval or store writes.
+const SCAN_REVIEW_FIELDS = new Set([
   "custom.color", "custom.primary_color", "custom.secondary_colors", "custom.color_pattern",
-  "custom.cut_and_shape", "custom.stone_shape", "custom.surface_finish"
+  "custom.cut_and_shape", "custom.stone_shape", "custom.surface_finish",
+  "custom.material", "custom.stone_family", "custom.origin_location",
+  "custom.origin_page_handle", "custom.collection_name", "custom.collection_location",
+  "custom.secondary_medium", "custom.jewelry_type", "custom.setting_ready",
+  "custom.bail_included", "custom.chain_material", "custom.chain_link_type",
+  "custom.jewelry_finding_type", "custom.wire_material", "custom.seo_title"
 ]);
+function hasDatabaseGeology(data) {
+  return data?.geoSource === "database" || data?.geoSource === "cache";
+}
 function responseValue(data, contract) {
   if (Object.prototype.hasOwnProperty.call(data, contract.destinationKey)) return data[contract.destinationKey];
   // Never resolve a variant or reference destination through an ambiguous bare alias.
   if (contract.namespace === "custom" || contract.namespace === "native") return data[contract.key];
   return undefined;
 }
-export function mergeDraftCandidates(previous, data, { stage = "titleParse", manualEdits = {}, perPiece = false } = {}) {
+export function mergeDraftCandidates(previous, data, { stage = "titleParse", manualEdits = {}, perPiece = false, inheritedFields = {} } = {}) {
   const next = { ...previous };
   const sources = { ...(previous.recordedSources || {}) };
   const sourceUpdates = [];
   BENCH_V2_FIELD_CONTRACTS.forEach(contract => {
     const key = fieldKey(contract);
-    if (PER_PIECE_KEYS.has(key) !== perPiece || !isDraftEditable(contract)) return;
+    const isScan = stage === "visionScan" || stage === "fullRescan";
+    if (!isDraftEditable(contract)) return;
+    // Scan results belong to their target piece, never to every row in the batch.
+    if (isScan ? !perPiece : PER_PIECE_KEYS.has(key) !== perPiece) return;
     if (isManualOnlyNoAiDestination(contract.destinationKey, contract)) return;
-    if (stage === "visionScan" || stage === "fullRescan") {
-      if (!VISIBLE_APPEARANCE.has(contract.destinationKey)) return;
-    }
-    if (stage === "geoLookup" && !contract.drawerId.startsWith("geology_")) return;
-    if (manualEdits[key] || manualEdits[contract.destinationKey] || hasDraftValue(previous[key])) return;
+    const isGeology = contract.drawerId.startsWith("geology_");
+    if (isScan && !(SCAN_REVIEW_FIELDS.has(contract.destinationKey) || (isGeology && hasDatabaseGeology(data)))) return;
+    if (stage === "geoLookup" && !isGeology) return;
+    if (manualEdits[key] || manualEdits[contract.destinationKey] || hasDraftValue(previous[key]) || (isScan && hasDraftValue(inheritedFields[key]))) return;
     const value = responseValue(data || {}, contract);
     if (!hasDraftValue(value) || (typeof value === "object")) return;
     // A response is a proposal, never a live definition/type verification or approval.
     next[key] = String(value);
-    const fromLibrary = stage === "geoLookup" && /library|database|mindat|cache/i.test(String(data.geoSource || ""));
+    const fromLibrary = (stage === "geoLookup" || isScan) && isGeology && hasDatabaseGeology(data);
     const source = fromLibrary ? "Geo Library proposal (review required)" : "Gemini proposal (review required)";
     sources[key] = { source, stage };
     sourceUpdates.push({ key, source, stage });
   });
   if (perPiece) next.recordedSources = sources;
   return { next, sourceUpdates };
+}
+export function mergeScanIntoTab1Piece({ piece = {}, sharedFields = {}, data = {}, stage = "visionScan", manualSharedEdits = {} } = {}) {
+  if (!["visionScan", "fullRescan"].includes(stage)) return piece;
+  const locks = { ...manualSharedEdits, ...(piece.manualPieceEdits || {}) };
+  const merged = mergeDraftCandidates(piece, data, {
+    stage, perPiece: true, manualEdits: locks, inheritedFields: sharedFields
+  }).next;
+  // Keep resolved Dwell source context attached to this piece for its description.
+  // It is not a writable metafield or a replacement for the shared human story.
+  for (const key of ["origin_story", "origin_handle"]) {
+    if (locks[key] || hasDraftValue(piece[key]) || hasDraftValue(sharedFields[key])) continue;
+    if (typeof data[key] !== "string" || !data[key].trim()) continue;
+    merged[key] = data[key];
+    merged.recordedSources = {
+      ...(merged.recordedSources || {}),
+      [key]: { source: "Resolved source context (review required)", stage }
+    };
+  }
+  return merged;
 }
 export function mergeTitleParseIntoTab1State({ parsed = {}, sharedFields = {}, piece = {}, manualSharedEdits = {}, manualPieceEdits = null } = {}) {
   const shared = mergeDraftCandidates(sharedFields, parsed, { manualEdits: manualSharedEdits });
@@ -175,10 +204,10 @@ function scanContext(piece, shared) {
   context.honest_flaws_and_character = piece.honest_flaws_and_character || "";
   return context;
 }
-export function handleScanPhoto({ piece, sharedFields = {}, visionFetcher, setErrorMessage, intent = "visionScan" }) {
+export function handleScanPhoto({ piece, sharedFields = {}, visionFetcher, setErrorMessage, intent = "visionScan", manualSharedEdits = {} }) {
   if (!piece || !["visionScan", "fullRescan"].includes(intent)) return;
   const file = piece.photoFiles?.[0];
-  const context = scanContext(piece, sharedFields);
+  const context = intakeRequestContext(piece, sharedFields, manualSharedEdits);
   const submit = (base64, mime) => visionFetcher.submit({
     ...context, tab1IntakeRequest: "true", intent, pieceId: piece.id, pieceName: context.canonical_title || piece.piece_name || "",
     ...(context.canonical_title ? { productTitle: context.canonical_title } : {}),

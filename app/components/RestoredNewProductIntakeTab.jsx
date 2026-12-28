@@ -22,7 +22,7 @@ import {
 import {
   FIELD_GROUPS, PER_PIECE_KEYS, CONTEXT_KEYS, contractForKey, isDraftEditable,
   initialSharedFields, initialPieceFields, draftValue, draftOptions, updateDraftField,
-  mergeDraftCandidates, mergeTitleParseIntoTab1State, fieldSummary, fieldReport,
+  mergeDraftCandidates, mergeScanIntoTab1Piece, mergeTitleParseIntoTab1State, fieldSummary, fieldReport,
   handleScanPhoto, handleGenerateDescription, intakeRequestContext, titleParseResponseDecision
 } from "../utils/meta-injector.tab1-bench-fields.jsx";
 
@@ -172,12 +172,13 @@ export function NewProductIntakeTab({ fetcher }) {
       updatePiece: (pid, key, value) => handlePieceChange(pid, key, value, false, "Gemini / Vision", "visionScan"),
       visionFetcher,
       setErrorMessage,
-      sharedFields: latestShared.current
+      sharedFields: latestShared.current,
+      manualSharedEdits: manualSharedEditsRef.current
     });
   }, [visionFetcher, handlePieceChange]);
 
   const handleFullRescan = useCallback((piece) => {
-    handleScanPhoto({ piece, sharedFields: latestShared.current, visionFetcher, setErrorMessage, intent: "fullRescan" });
+    handleScanPhoto({ piece, sharedFields: latestShared.current, visionFetcher, setErrorMessage, intent: "fullRescan", manualSharedEdits: manualSharedEditsRef.current });
   }, [visionFetcher]);
 
   const handlePieceNameBlur = useCallback((id, value) => {
@@ -206,12 +207,20 @@ export function NewProductIntakeTab({ fetcher }) {
       };
     }));
     setLastScannedPieceId(id);
-    const formData = buildTitleParseFormData({ pieceId: id, seedString: normalizedSeed, requestId, draftRevision: nextRevision });
-    const context = intakeRequestContext(currentPiece, latestShared.current, manualSharedEditsRef.current);
-    Object.entries(context).forEach(([key, fieldValue]) => {
-      if (!["intent", "pieceId", "pieceName", "requestId", "draftRevision"].includes(key)) formData.set(key, String(fieldValue));
-    });
-    autoFillFetcher.submit(formData, { method: "post", action: "/app/meta-injector-autofill" });
+    try {
+      const formData = buildTitleParseFormData({ pieceId: id, seedString: normalizedSeed, requestId, draftRevision: nextRevision });
+      const context = intakeRequestContext(currentPiece, latestShared.current, manualSharedEditsRef.current);
+      Object.entries(context).forEach(([key, fieldValue]) => {
+        if (!["intent", "pieceId", "pieceName", "requestId", "draftRevision"].includes(key)) formData.set(key, String(fieldValue));
+      });
+      autoFillFetcher.submit(formData, { method: "post", action: "/app/meta-injector-autofill" });
+      setTitleToastMsg("Title parse requested. Nothing saved.");
+      setTitleToastError(false);
+      setTitleToastActive(true);
+    } catch {
+      pendingTitleParseRef.current = null;
+      setErrorMessage("The title request could not be submitted. Your full title was preserved. Nothing was saved.");
+    }
   }, [autoFillFetcher]);
 
   const handleTopDropZoneDrop = useCallback((dropFiles) => {
@@ -397,9 +406,10 @@ export function NewProductIntakeTab({ fetcher }) {
     const fields = { ...data, ...(data.tab2Data || {}) };
     setPieces(previous => previous.map(piece => {
       if (piece.id !== pieceId) return piece;
-      const merged = mergeDraftCandidates(piece, fields, {
-        stage: data.intent, perPiece: true, manualEdits: piece.manualPieceEdits || {}
-      }).next;
+      const merged = mergeScanIntoTab1Piece({
+        piece, sharedFields: latestShared.current, data: fields,
+        stage: data.intent, manualSharedEdits: manualSharedEditsRef.current
+      });
       return { ...merged, scanError: "", descriptionSuggestion: fields.generated_description || fields.description || piece.descriptionSuggestion || "" };
     }));
   }, [visionFetcher.state, visionFetcher.data]);
@@ -562,6 +572,7 @@ export function NewProductIntakeTab({ fetcher }) {
     return <div key={descriptorKey} style={{ minHeight: "54px", background: "#ffffff", padding: "10px", borderRadius: "6px" }}>
       {editable && field.optionsKey ? <Select label={field.label} value={value} options={draftOptions(field, value)} onChange={onChange} /> :
         <TextField label={field.label} value={value} onChange={onChange} readOnly={!editable}
+          onBlur={field.key === "piece_name" && editable ? event => handlePieceNameBlur(selectedPieceForTemplate.id, event?.target?.value ?? value) : undefined}
           multiline={field.control === "multiline" || field.expectedType === "multi_line_text_field" ? 3 : false} autoComplete="off" />}
       <Text as="p" variant="bodySm" tone="subdued">{detail}</Text>
       {DEV_SHOW_ALL_TEMPLATE_FIELDS && <Text as="p" variant="bodySm" tone="subdued">{field.owner}: {field.destinationKey} ({field.expectedType})</Text>}
@@ -696,7 +707,7 @@ export function NewProductIntakeTab({ fetcher }) {
                           label={renderLabel("Piece Name (Human Identifier or 3-Part Title Seed)", "piece_name", piece.piece_name)}
                           value={piece.piece_name}
                           onChange={(v) => handlePieceChange(piece.id, "piece_name", v, true)}
-                          onBlur={() => handlePieceNameBlur(piece.id, piece.piece_name)}
+                          onBlur={event => handlePieceNameBlur(piece.id, event?.target?.value ?? piece.piece_name)}
                           autoComplete="off"
                         />
                         <div style={{ marginTop: "4px" }}>

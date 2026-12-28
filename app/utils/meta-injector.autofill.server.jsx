@@ -301,7 +301,8 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
       });
       const geoFields = await getGeoData(
         admin,
-        geoLookupCandidates.length > 0 ? geoLookupCandidates : effectiveStoneFamilyForScan
+        geoLookupCandidates.length > 0 ? geoLookupCandidates : effectiveStoneFamilyForScan,
+        isTab1Intake ? { requireAuthoritativeDbOnly: true, exactCandidatesOnly: true } : {}
       );
 
       let imageBase64 = (body.get("imageBase64") || "").trim();
