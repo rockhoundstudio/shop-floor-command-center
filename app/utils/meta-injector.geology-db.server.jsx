@@ -1,6 +1,11 @@
 // ==========================================================================
 // ROCKHOUND STUDIO — DB GEOLOGY, CACHE/PROFILE PRECEDENCE & VARIETY RELOOKUP
 // File: app/utils/meta-injector.geology-db.server.jsx
+// Wiring: Direct Render Postgres (pg.Pool) StoneCache -> StoneProfile reader.
+//         Verified callers: meta-injector.autofill.server.jsx and
+//         meta-injector.autofill-tab3.server.jsx.
+//         requireAuthoritativeDbOnly blocks geoLibrary.jsx/Mindat fallbacks;
+//         geological_age and geological_era remain strictly separate.
 // ==========================================================================
 
 import {
@@ -300,13 +305,13 @@ export async function getGeoData(admin, stoneFamily, options = {}) {
         cleavage: cleanGeoDisplayString(s.cleavage || "", "cleavage"),
         specific_gravity: cleanGeoDisplayString(s.specific_gravity || "", "specific_gravity"),
         diaphaneity: cleanGeoDisplayString(s.diaphaneity || "", "diaphaneity"),
-        tenacity: "",
+        tenacity: cleanGeoDisplayString(s.tenacity || "", "tenacity"),
         crystal_system: cleanGeoDisplayString(s.crystal_system || "", "crystal_system"),
         geological_era: cleanGeoDisplayString(s.geological_era || "", "geological_era"),
         mineral_class: cleanGeoDisplayString(s.mineral_class || "", "mineral_class"),
         rock_composition: cleanGeoDisplayString(s.rock_composition || "", "rock_composition"),
         rock_formation: cleanGeoDisplayString(s.rock_formation || "", "rock_formation"),
-        geological_age: "",
+        geological_age: cleanGeoDisplayString(s.geological_age || "", "geological_age"),
         geoSource: "database"
       };
       stoneProfileCache.set(

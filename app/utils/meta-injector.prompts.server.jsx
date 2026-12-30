@@ -1,6 +1,12 @@
 // ==========================================================================
 // ROCKHOUND STUDIO — PRODUCER GEMINI PROMPT BUILDERS
 // File: app/utils/meta-injector.prompts.server.jsx
+// Wiring: Sequestered stateless Gemini instruction authority.
+//         Verified callers: meta-injector.autofill.server.jsx
+//         (getSharedFactualContract, buildMasterVisionPrompt) and
+//         meta-injector.autofill-tab3.server.jsx (buildDescriptionPrompt,
+//         buildTab3VisionPrompt). normalizeTab1IntakePrompt applies only
+//         when tab1IntakeRequest === true.
 // Pure stateless prompt construction module: zero DB, zero GraphQL/network,
 // zero model calls.
 // ==========================================================================
@@ -233,7 +239,7 @@ export function buildDescriptionPrompt(derivedFamily, originSegment, extractedSt
         : `- Provenance Status: Use only explicitly supplied origin/provenance facts; do not invent river/field-collection claims from collection membership alone.`;
 
   const promptText = `You are writing a product description for Rockhound Studio, a lapidary art studio run by Bob and Janyce, married 34 years, both artists, both rockhounds. They cut and polish every stone themselves in Spokane Valley WA.
-${getSharedFactualContract()}
+${getSharedFactualContract({ excludeCancelledSolidLength: options?.tab1IntakeRequest === true })}
 
 DETAILS:
 - Stone Family: ${effectiveFamilyForPrompt}
@@ -393,7 +399,7 @@ export function buildMasterVisionPrompt({
     .join("\n");
 
   const promptText = `You are a lapidary artist for Rockhound Studio. Analyze this photo and return a JSON object.
-${getSharedFactualContract()}
+${getSharedFactualContract({ excludeCancelledSolidLength: tab1IntakeRequest === true })}
 
 - LIVE STORE DIRECTORY:
   VALID PAGES IN STORE: ${pagesMenu || "No live pages"}
@@ -423,12 +429,17 @@ PHYSICAL FORM, HARDWARE & SETTING INFERENCE RULES:
   - Select exact "${chainMaterialPromptCtx.canonicalCordChoice}" whenever studio cord necklace hardware is clearly identifiable in the photo, irrespective of cord color (do NOT classify cord color, do NOT output "<Color> Cord" labels, do NOT omit an identifiable studio cord merely because its color is uncertain, and do NOT mistake an end clasp or bail metal for chain_material).
   - Distinguish hardware TYPE uncertainty from cord COLOR uncertainty: missing hardware in a single photo or cropped view is unknown, NOT positive proof of no hardware. If chain-vs-cord presence or hardware type is ambiguous, cropped, or unidentified, OMIT chain_material completely (never force "${chainMaterialPromptCtx.canonicalCordChoice}" without visible cord evidence). Output "None" ONLY when affirmative evidence establishes a loose/unmounted piece with no chain or cord included.
 
-REQUIRED JSON KEYS:
+REQUIRED JSON KEYS:${tab1IntakeRequest ? `
+- stone_family: Base mineral family from the supported studio picklist ONLY when clearly supported by photo evidence or supplied facts (never metal, plating, wire, or setting hardware; omit if uncertain).
+- material: Specific stone/mineral variety identity ONLY when evidenced (keep variety distinct from base stone_family; never hardware/metal; omit if uncertain).
+- cut_and_shape: Detailed lapidary cut and shape description distinct from broader stone_shape. Do NOT append "cabochon" / "Cabochon" merely because a stone is polished, mounted, or freeform unless explicitly confirmed; omit if uncertain.
+- stone_shape: Broader stone shape classification (e.g., "Freeform", "Oval", "Teardrop", "Round"${derivedShape ? `; title shape context: "${derivedShape}"` : ""}); do not invent "cabochon" qualifiers; omit if uncertain.
+- color: General overall color descriptor of the piece, distinct from primary_color and secondary_colors; omit if uncertain.` : ""}
 - primary_color
 - secondary_colors: Visible secondary or accent colors in the stone (plain text, e.g., "Cream, Rust Red, Charcoal"); omit if monochromatic or if image evidence does not clearly show secondary colors. Never invent colors.
 - color_pattern: Select EXACTLY one: Green, Black, Blue flash, Red, White, Multicolor, Gold, Pink, Yellow, Silver, Purple, Striped, Clear, Yellow veins, None
-- surface_finish
-- overall_solid_length_in: Photo-based measurement in decimal inches (number only, e.g. 1.75) read directly from a measuring tape or ruler deliberately aligned with the product in the photo. Require readable tape/ruler markings, identifiable units, and both solid-product endpoints visible (from the bottom tip of the stone/piece to the top of the solid setting or bail, strictly excluding any flexible necklace chain or cord; necklace chain/cord is a separate confirmed 18 inches). Omit completely if no tape/ruler is visible or if markings, units, or endpoints cannot be read reliably. Never calculate from dimensions_mm alone.
+- surface_finish${tab1IntakeRequest ? "" : `
+- overall_solid_length_in: Photo-based measurement in decimal inches (number only, e.g. 1.75) read directly from a measuring tape or ruler deliberately aligned with the product in the photo. Require readable tape/ruler markings, identifiable units, and both solid-product endpoints visible (from the bottom tip of the stone/piece to the top of the solid setting or bail, strictly excluding any flexible necklace chain or cord; necklace chain/cord is a separate confirmed 18 inches). Omit completely if no tape/ruler is visible or if markings, units, or endpoints cannot be read reliably. Never calculate from dimensions_mm alone.`}
 - honest_flaws_and_character
 - secondary_medium: Metal/setting hardware medium only when explicitly supplied in bench facts or unambiguously known; do not guess alloy or plating from a photo.
 - wire_material: Plain text description of wire material if visibly wire-wrapped or supplied in bench facts; omit if not applicable.

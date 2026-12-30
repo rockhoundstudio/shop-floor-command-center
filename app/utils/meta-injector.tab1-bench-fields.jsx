@@ -1,4 +1,11 @@
-// Tab 1 draft-only projection. Bench 2 owns definitions; this module owns no store writer.
+// ==========================================================================
+// ROCKHOUND STUDIO — TAB 1 DRAFT-ONLY BENCH PROJECTION & CORRELATION HELPERS
+// File: app/utils/meta-injector.tab1-bench-fields.jsx
+// Wiring: Verified caller: app/components/RestoredNewProductIntakeTab.jsx.
+//         Imports browser-safe Bench 2 contracts and 18-inch hardware helpers
+//         from ./bench-v2.registry.jsx; submits to /app/meta-injector-autofill.
+//         Bench 2 owns definitions; this module owns no store writer.
+// ==========================================================================
 import {
   ENGINE_ALLOWED_PROVENANCE_BARE_KEYS,
   BENCH_V2_DRAWER_GROUPS,
@@ -73,7 +80,9 @@ export function hasDraftValue(value) {
 export function draftValue(piece, shared, contract) {
   const key = fieldKey(contract);
   if (PER_PIECE_KEYS.has(key)) return piece?.[key] ?? "";
-  return hasDraftValue(piece?.[key]) ? piece[key] : (shared?.[key] ?? "");
+  if (hasDraftValue(piece?.[key])) return piece[key];
+  if (piece?.manualPieceEdits?.[key] || piece?.manualPieceEdits?.[contract.destinationKey]) return piece?.[key] ?? "";
+  return shared?.[key] ?? "";
 }
 
 export function draftOptions(contract, currentValue = "") {
@@ -142,6 +151,8 @@ export function mergeDraftCandidates(previous, data, { stage = "titleParse", man
   const next = { ...previous };
   const sources = { ...(previous.recordedSources || {}) };
   const sourceUpdates = [];
+  const acceptedKeys = [];
+  const heldKeys = [];
   BENCH_V2_FIELD_CONTRACTS.forEach(contract => {
     const key = fieldKey(contract);
     const isScan = stage === "visionScan" || stage === "fullRescan";
@@ -154,18 +165,22 @@ export function mergeDraftCandidates(previous, data, { stage = "titleParse", man
     if (isGeology && !hasDatabaseGeology(data)) return;
     if (isScan && !(SCAN_REVIEW_FIELDS.has(contract.destinationKey) || isGeology)) return;
     if (stage === "geoLookup" && !isGeology) return;
-    if (isKeyLocked(manualEdits, key, contract.destinationKey) || hasDraftValue(previous[key]) || (isScan && hasDraftValue(inheritedFields[key]))) return;
     const value = responseValue(data || {}, contract);
     if (!hasDraftValue(value) || (typeof value === "object")) return;
+    if (isKeyLocked(manualEdits, key, contract.destinationKey) || hasDraftValue(previous[key]) || (isScan && hasDraftValue(inheritedFields[key]))) {
+      heldKeys.push(key);
+      return;
+    }
     // A response is a proposal, never a live definition/type verification or approval.
     next[key] = String(value);
     const fromLibrary = isGeology && hasDatabaseGeology(data);
     const source = fromLibrary ? "Geo Library proposal (review required)" : "Gemini proposal (review required)";
     sources[key] = { source, stage };
     sourceUpdates.push({ key, source, stage });
+    acceptedKeys.push(key);
   });
   if (perPiece) next.recordedSources = sources;
-  return { next, sourceUpdates };
+  return { next, sourceUpdates, acceptedKeys, heldKeys };
 }
 
 export function mergeScanIntoTab1Piece({ piece = {}, sharedFields = {}, data = {}, stage = "visionScan", manualSharedEdits = {} } = {}) {
@@ -252,7 +267,47 @@ export function mergeTitleParseIntoTab1State({ parsed = {}, sharedFields = {}, p
   }
   // The operator's three-part seed already supplies native title and human identifier.
   // Do not replace it with a model-generated title or synthesize material from stone family.
-  return { nextSharedFields: shared.next, nextPiece: row.next, sharedSourceUpdates: shared.sourceUpdates };
+  return {
+    nextSharedFields: shared.next,
+    nextPiece: row.next,
+    sharedSourceUpdates: shared.sourceUpdates,
+    sharedAcceptedKeys: shared.acceptedKeys,
+    sharedHeldKeys: shared.heldKeys,
+    pieceAcceptedKeys: row.acceptedKeys,
+    pieceHeldKeys: row.heldKeys
+  };
+}
+
+export function summarizeScanOutcome({ piece = {}, sharedFields = {}, data = {}, stage = "visionScan", manualSharedEdits = {} } = {}) {
+  if (!["visionScan", "fullRescan"].includes(stage)) {
+    return { acceptedKeys: [], heldKeys: [], geologyAcceptedCount: 0, geologyHeldCount: 0, hasDbGeology: false };
+  }
+  const locks = { ...manualSharedEdits, ...(piece.manualPieceEdits || {}) };
+  const mergedMeta = mergeDraftCandidates(piece, data, {
+    stage, perPiece: true, manualEdits: locks, inheritedFields: sharedFields
+  });
+  const acceptedKeys = [...mergedMeta.acceptedKeys];
+  const heldKeys = [...mergedMeta.heldKeys];
+  const rawProposedLength = data?.chain_cord_length_in ?? data?.["custom.chain_cord_length_in"];
+  const proposedLength = String(rawProposedLength ?? "").trim();
+  if (proposedLength === KNOWN_STUDIO_HARDWARE_LENGTH_IN) {
+    const afterPiece = mergeScanIntoTab1Piece({ piece, sharedFields, data, stage, manualSharedEdits });
+    if (!hasDraftValue(piece.chain_cord_length_in) && hasDraftValue(afterPiece.chain_cord_length_in)) {
+      acceptedKeys.push("chain_cord_length_in");
+    } else {
+      heldKeys.push("chain_cord_length_in");
+    }
+  }
+  const geoKeySet = new Set(BENCH_V2_FIELD_CONTRACTS.filter(c => c.drawerId.startsWith("geology_")).map(c => fieldKey(c)));
+  const geologyAcceptedCount = acceptedKeys.filter(k => geoKeySet.has(k)).length;
+  const geologyHeldCount = heldKeys.filter(k => geoKeySet.has(k)).length;
+  return {
+    acceptedKeys,
+    heldKeys,
+    geologyAcceptedCount,
+    geologyHeldCount,
+    hasDbGeology: hasDatabaseGeology(data)
+  };
 }
 
 export function fieldSummary(groups) {
@@ -378,18 +433,35 @@ export function intakeRequestContext(piece, shared = {}, manualSharedEdits = {})
   };
 }
 
-function hasValidPendingCorrelation(data, pending, revision) {
+function hasActivePendingRequest(data, pending, revision) {
   if (!data || typeof data !== "object" || Array.isArray(data) || !pending || typeof pending !== "object") return false;
   if (pending.draftRevision === null || pending.draftRevision === undefined || String(pending.draftRevision).trim() === "") return false;
   if (String(pending.draftRevision) !== String(revision)) return false;
   if (!hasDraftValue(pending.requestId)) return false;
+  return true;
+}
+
+function isActivePreCorrelationError(data, pending, revision) {
+  if (!hasActivePendingRequest(data, pending, revision)) return false;
+  return Boolean(
+    data.success === false &&
+    data.intent === "unknown" &&
+    data.preCorrelationError === true &&
+    data.requestId === undefined &&
+    data.draftRevision === undefined
+  );
+}
+
+function hasValidPendingCorrelation(data, pending, revision) {
+  if (!hasActivePendingRequest(data, pending, revision)) return false;
   if (data.requestId !== pending.requestId || String(data.draftRevision) !== String(pending.draftRevision)) return false;
   return true;
 }
 
 export function titleParseResponseDecision(data, pending, revision, pieces = []) {
+  if (!Array.isArray(pieces) || !pending || !pieces.some(piece => piece && piece.id === pending.pieceId)) return "ignore";
+  if (isActivePreCorrelationError(data, pending, revision)) return "error";
   if (!hasValidPendingCorrelation(data, pending, revision)) return "ignore";
-  if (!Array.isArray(pieces) || !pieces.some(piece => piece && piece.id === pending.pieceId)) return "ignore";
   if (data.intent !== "titleParse" && data.intent !== "unknown") return "ignore";
   if (hasDraftValue(data.pieceId) && String(data.pieceId) !== String(pending.pieceId)) return "ignore";
   if (data.success !== true || !data.titleParse || typeof data.titleParse !== "object" || Array.isArray(data.titleParse) || !Object.keys(data.titleParse).length) return "error";
@@ -397,8 +469,9 @@ export function titleParseResponseDecision(data, pending, revision, pieces = [])
 }
 
 export function scanResponseDecision(data, pending, revision, pieces = []) {
+  if (!Array.isArray(pieces) || !pending || !pieces.some(piece => piece && piece.id === pending.pieceId)) return "ignore";
+  if (isActivePreCorrelationError(data, pending, revision)) return "error";
   if (!hasValidPendingCorrelation(data, pending, revision)) return "ignore";
-  if (!Array.isArray(pieces) || !pieces.some(piece => piece && piece.id === pending.pieceId)) return "ignore";
   const expectedIntent = pending.intent;
   const intentMatches = expectedIntent
     ? (data.intent === expectedIntent || data.intent === "unknown")
@@ -411,6 +484,7 @@ export function scanResponseDecision(data, pending, revision, pieces = []) {
 }
 
 export function geoLookupResponseDecision(data, pending, revision) {
+  if (isActivePreCorrelationError(data, pending, revision)) return "error";
   if (!hasValidPendingCorrelation(data, pending, revision)) return "ignore";
   if (data.intent !== "geoLookup" && data.intent !== "unknown") return "ignore";
   if (hasDraftValue(pending.pieceId) && hasDraftValue(data.pieceId) && String(data.pieceId) !== String(pending.pieceId)) return "ignore";
@@ -420,8 +494,9 @@ export function geoLookupResponseDecision(data, pending, revision) {
 }
 
 export function descriptionResponseDecision(data, pending, revision, pieces = []) {
+  if (!Array.isArray(pieces) || !pending || !pieces.some(piece => piece && piece.id === pending.pieceId)) return "ignore";
+  if (isActivePreCorrelationError(data, pending, revision)) return "error";
   if (!hasValidPendingCorrelation(data, pending, revision)) return "ignore";
-  if (!Array.isArray(pieces) || !pieces.some(piece => piece && piece.id === pending.pieceId)) return "ignore";
   if (data.intent !== "generateDescription" && data.intent !== "unknown") return "ignore";
   if (hasDraftValue(data.pieceId) && String(data.pieceId) !== String(pending.pieceId)) return "ignore";
   if (data.success !== true || typeof data.generated_description !== "string" || !data.generated_description.trim()) return "error";

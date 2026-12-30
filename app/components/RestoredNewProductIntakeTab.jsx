@@ -1,7 +1,10 @@
 // ==========================================================================
 // ROCKHOUND STUDIO — TAB 1: NEW PRODUCT INTAKE BENCH
 // File: app/components/RestoredNewProductIntakeTab.jsx
-// (Universal 62-Capability Registry Alignment & Source-Context Workflow)
+// Wiring: Mounted by app/routes/app.meta-injector.jsx (<NewProductIntakeTab fetcher={intakeFetcher} />).
+//         Uses meta-injector.tab1-bench-fields.jsx, meta-injector.tab1-intake-draft.jsx,
+//         meta-injector.constants.jsx, and /app/meta-injector-autofill via 4 dedicated fetchers.
+//         Create, Publish, staged upload, and per-photo media alt remain disabled.
 // ==========================================================================
 
 import React, { useState, useEffect, useCallback, useRef } from "react";
@@ -20,7 +23,8 @@ import {
 } from "../utils/meta-injector.tab1-intake-draft.jsx";
 import {
   FIELD_GROUPS, PER_PIECE_KEYS, CONTEXT_KEYS, contractForKey, isDraftEditable,
-  initialSharedFields, initialPieceFields, hasDraftValue, draftValue, draftOptions, updateDraftField,
+  initialSharedFields, initialPieceFields, hasDraftValue, hasDatabaseGeology, draftValue, draftOptions, updateDraftField,
+  summarizeScanOutcome,
   mergeDraftCandidates, mergeScanIntoTab1Piece, mergeTitleParseIntoTab1State, fieldSummary, fieldReport,
   handleScanPhoto, handleGeoLookup, handleGenerateDescription, intakeRequestContext,
   titleParseResponseDecision, scanResponseDecision, geoLookupResponseDecision, descriptionResponseDecision
@@ -51,6 +55,23 @@ const SHARED_TITLE_PARSE_IMPACT_KEYS = new Set([
   "collection_name",
   "collection_location",
   "found_object"
+]);
+
+const VISION_CONTEXT_INVALIDATING_KEYS = new Set([
+  "piece_name", "native_title", "canonical_title", "stone_family", "material",
+  "origin_location", "origin_page_handle", "origin_handle",
+  "collection_name", "collection_location", "found_object", "origin_story"
+]);
+
+const VISION_DESCRIPTION_SUPPRESSING_KEYS = new Set([
+  "treated", "treatment_status", "honest_flaws_and_character",
+  "secondary_medium", "jewelry_type", "setting_ready", "bail_included",
+  "chain_material", "chain_link_type", "jewelry_finding_type", "wire_material",
+  "chain_cord_length_in", "dimensions_mm", "weight_grams", "whole_product_weight_grams",
+  "accessory_dimensions_mm", "fitting_opening_mm", "surface_finish",
+  "color", "primary_color", "secondary_colors", "color_pattern",
+  "cut_and_shape", "stone_shape", "primary_use", "is_one_of_a_kind", "is_ooak",
+  "native_description", "generated_description"
 ]);
 
 const GEOLOGY_FIELD_KEYS = Object.freeze(
@@ -136,6 +157,7 @@ export function NewProductIntakeTab({ fetcher }) {
 
   const [searchQuery, setSearchQuery] = useState("");
   const [statusMessage, setStatusMessage] = useState("");
+  const [intakeNotice, setIntakeNotice] = useState("");
   const [errorMessage, setErrorMessage] = useState("");
   const [generatedDescription, setGeneratedDescription] = useState("");
   const [geoToast, setGeoToast] = useState(false);
@@ -185,6 +207,12 @@ export function NewProductIntakeTab({ fetcher }) {
     }
   }, []);
 
+  const markPendingVisionDescriptionSuperseded = useCallback((pieceId) => {
+    if (pendingVisionRef.current && (!pieceId || pendingVisionRef.current.pieceId === pieceId)) {
+      pendingVisionRef.current = { ...pendingVisionRef.current, suppressDescriptionSuggestion: true };
+    }
+  }, []);
+
   const invalidatePendingDescForPiece = useCallback((pieceId) => {
     if (pendingDescRef.current && (!pieceId || pendingDescRef.current.pieceId === pieceId)) {
       descRevisionRef.current += 1;
@@ -231,14 +259,18 @@ export function NewProductIntakeTab({ fetcher }) {
       if (["piece_name", "native_title", "canonical_title"].includes(key)) {
         invalidatePendingTitleParseForPiece(id);
       }
-      invalidatePendingVisionForPiece(id);
+      if (VISION_CONTEXT_INVALIDATING_KEYS.has(key)) {
+        invalidatePendingVisionForPiece(id);
+      } else if (VISION_DESCRIPTION_SUPPRESSING_KEYS.has(key)) {
+        markPendingVisionDescriptionSuperseded(id);
+      }
       invalidatePendingDescForPiece(id);
     }
     setPieces(previous => previous.map(piece => piece.id !== id ? piece : updateDraftField(
       piece, key, value, isManual, sourceOverride || (isManual ? "Manual" : "System"),
       stageOverride || (isManual ? "Tab1BenchEdit" : "Tab1Intake")
     )));
-  }, [invalidatePendingTitleParseForPiece, invalidatePendingVisionForPiece, invalidatePendingDescForPiece]);
+  }, [invalidatePendingTitleParseForPiece, invalidatePendingVisionForPiece, markPendingVisionDescriptionSuperseded, invalidatePendingDescForPiece]);
 
   const handleSharedFieldChange = useCallback((key, value, source = "Manual", stage = "Tab1SharedBatchEdit") => {
     const contract = contractForKey(key);
@@ -247,7 +279,11 @@ export function NewProductIntakeTab({ fetcher }) {
     if (source === "Manual") {
       recordManualSharedEdit(normalizedKey);
       invalidatePendingDescForPiece(null);
-      invalidatePendingVisionForPiece(null);
+      if (VISION_CONTEXT_INVALIDATING_KEYS.has(normalizedKey)) {
+        invalidatePendingVisionForPiece(null);
+      } else if (VISION_DESCRIPTION_SUPPRESSING_KEYS.has(normalizedKey)) {
+        markPendingVisionDescriptionSuperseded(null);
+      }
       if (SHARED_TITLE_PARSE_IMPACT_KEYS.has(normalizedKey)) {
         invalidatePendingTitleParseForPiece(null);
       }
@@ -276,6 +312,7 @@ export function NewProductIntakeTab({ fetcher }) {
     recordSharedSource,
     invalidatePendingDescForPiece,
     invalidatePendingVisionForPiece,
+    markPendingVisionDescriptionSuperseded,
     invalidatePendingTitleParseForPiece,
     invalidatePendingGeo
   ]);
@@ -588,6 +625,7 @@ export function NewProductIntakeTab({ fetcher }) {
 
   const handleStartNewBatch = useCallback(() => {
     setStatusMessage("");
+    setIntakeNotice("");
     setErrorMessage("");
     titleParseRevisionRef.current += 1;
     pendingTitleParseRef.current = null;
@@ -667,16 +705,40 @@ export function NewProductIntakeTab({ fetcher }) {
       return;
     }
     const fields = { ...data, ...(data.tab2Data || {}) };
+    const scanStage = pending.intent || data.intent;
+    const targetBefore = latestPieces.current.find(p => p.id === pieceId);
+    const incomingSuggestion = hasDraftValue(fields.generated_description)
+      ? String(fields.generated_description)
+      : (hasDraftValue(fields.description) ? String(fields.description) : "");
+    const suppressDesc = Boolean(pending.suppressDescriptionSuggestion);
+    if (targetBefore) {
+      const scanSummary = summarizeScanOutcome({
+        piece: targetBefore, sharedFields: latestShared.current, data: fields,
+        stage: scanStage, manualSharedEdits: manualSharedEditsRef.current
+      });
+      const returnedCount = scanSummary.acceptedKeys.length + scanSummary.heldKeys.length;
+      const alreadyHadSuggestion = Boolean(targetBefore.manualPieceEdits?.descriptionSuggestion || hasDraftValue(targetBefore.descriptionSuggestion));
+      const descNote = !hasDraftValue(incomingSuggestion)
+        ? "description suggestion: none returned"
+        : suppressDesc
+          ? "description suggestion held (facts edited during scan; use Write Description to regenerate)"
+          : alreadyHadSuggestion
+            ? "existing description suggestion preserved"
+            : "description suggestion staged in Section C";
+      const geoNote = scanSummary.hasDbGeology
+        ? `Render DB geology: ${scanSummary.geologyAcceptedCount} accepted, ${scanSummary.geologyHeldCount} held`
+        : "Render DB geology: unresolved";
+      const pieceLabel = hasDraftValue(targetBefore.piece_name) ? String(targetBefore.piece_name) : String(pieceId);
+      setIntakeNotice(`Photo scan complete for "${pieceLabel}": ${returnedCount} proposal(s) returned (${scanSummary.acceptedKeys.length} accepted, ${scanSummary.heldKeys.length} held) | ${geoNote} | ${descNote}. Review required; nothing saved.`);
+    }
     setPieces(previous => previous.map(piece => {
       if (piece.id !== pieceId) return piece;
       const merged = mergeScanIntoTab1Piece({
         piece, sharedFields: latestShared.current, data: fields,
-        stage: pending.intent || data.intent, manualSharedEdits: manualSharedEditsRef.current
+        stage: scanStage, manualSharedEdits: manualSharedEditsRef.current
       });
-      const incomingSuggestion = hasDraftValue(fields.generated_description)
-        ? String(fields.generated_description)
-        : (hasDraftValue(fields.description) ? String(fields.description) : "");
       const preserveCurrentSuggestion = Boolean(
+        suppressDesc ||
         piece.manualPieceEdits?.descriptionSuggestion ||
         hasDraftValue(piece.descriptionSuggestion)
       );
@@ -701,14 +763,24 @@ export function NewProductIntakeTab({ fetcher }) {
       return;
     }
     const geo = data.geoFields;
-    if (geo.geoSource === "none") return;
+    if (!hasDatabaseGeology(geo)) {
+      setIntakeNotice(`No authoritative Render DB geology record matched "${pending.stoneFamily}". Existing manual/locked values preserved; unmatched geology fields remain unresolved.`);
+      return;
+    }
     const fields = { ...geo, mohs_hardness: geo.mohs_hardness ?? geo.hardness, fracture_pattern: geo.fracture_pattern ?? geo.fracture };
+    const previewMerge = mergeDraftCandidates(latestShared.current, fields, { stage: "geoLookup", manualEdits: manualSharedEditsRef.current });
+    const returnedCount = previewMerge.acceptedKeys.length + previewMerge.heldKeys.length;
     setSharedFields(previous => {
       const merged = mergeDraftCandidates(previous, fields, { stage: "geoLookup", manualEdits: manualSharedEditsRef.current });
       merged.sourceUpdates.forEach(({ key, source, stage }) => recordSharedSource(key, source, stage));
       return merged.next;
     });
-    setGeoToast(true);
+    if (returnedCount === 0) {
+      setIntakeNotice(`Render DB record matched "${pending.stoneFamily}" with 0 usable geology values; existing draft values preserved. Nothing saved.`);
+    } else {
+      setIntakeNotice(`Render DB geology for "${pending.stoneFamily}": ${returnedCount} returned, ${previewMerge.acceptedKeys.length} accepted into Drawers 11-12, ${previewMerge.heldKeys.length} held (locked/existing preserved). Review required; nothing saved.`);
+      if (previewMerge.acceptedKeys.length > 0) setGeoToast(true);
+    }
   }, [geoFetcher.state, geoFetcher.data, recordSharedSource]);
 
   useEffect(() => {
@@ -754,6 +826,23 @@ export function NewProductIntakeTab({ fetcher }) {
     }));
     lastAutofilledTitle.current[pending.pieceId] = pending.seedString;
     setErrorMessage("");
+    const tpPieceLabel = hasDraftValue(pending.extractedPieceId)
+      ? String(pending.extractedPieceId)
+      : (hasDraftValue(currentPiece.piece_name) ? String(currentPiece.piece_name) : String(pending.pieceId));
+    const tpAcceptedCount = merged.sharedAcceptedKeys.length + merged.pieceAcceptedKeys.length;
+    const tpHeldCount = merged.sharedHeldKeys.length + merged.pieceHeldKeys.length;
+    const geoKeySet = new Set(GEOLOGY_FIELD_KEYS);
+    const tpGeoAccepted = merged.sharedAcceptedKeys.filter(k => geoKeySet.has(k)).length;
+    const tpGeoHeld = merged.sharedHeldKeys.filter(k => geoKeySet.has(k)).length;
+    const tpNotes = [
+      hasDraftValue(parsed.stone_family) ? `Family: ${parsed.stone_family}` : "Stone Family: unresolved",
+      hasDraftValue(parsed.origin_location) ? `Origin: ${parsed.origin_location}` : "Origin: unresolved",
+      `Proposals: ${tpAcceptedCount + tpHeldCount} returned (${tpAcceptedCount} accepted, ${tpHeldCount} held)`,
+      hasDatabaseGeology(parsed)
+        ? `Render DB geology: ${tpGeoAccepted} accepted, ${tpGeoHeld} held`
+        : "Render DB geology: unresolved"
+    ];
+    setIntakeNotice(`Title parsed for "${tpPieceLabel}" — ${tpNotes.join(" | ")}. Review Drawers 4-12 below; nothing saved.`);
     showTimedTitleToast("Title parsed, proposals ready for review. Nothing saved.", false);
   }, [autoFillFetcher.state, autoFillFetcher.data, recordSharedSource, showTimedTitleToast]);
 
@@ -1381,6 +1470,14 @@ export function NewProductIntakeTab({ fetcher }) {
             )}
           </BlockStack>
         </Card>
+
+        {intakeNotice !== "" && (
+          <div style={{ minHeight: "54px" }}>
+            <Banner tone="info" title="Intake Proposal Status (Review Only)" onDismiss={() => setIntakeNotice("")}>
+              <Text as="p" style={{ fontSize: "14px" }}>{intakeNotice}</Text>
+            </Banner>
+          </div>
+        )}
 
         {statusMessage !== "" && (
           <div style={{ minHeight: "54px" }}>

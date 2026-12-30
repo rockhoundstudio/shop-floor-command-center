@@ -1,6 +1,11 @@
 // ==========================================================================
 // ROCKHOUND STUDIO — AI AUTOFILL, VISION SCAN & DB GEOLOGY PRODUCER ENGINE
 // File: app/utils/meta-injector.autofill.server.jsx
+// Wiring: Coordinating server engine (executeAutofill).
+//         Verified caller: app/routes/app.meta-injector-autofill.jsx.
+//         Delegates to autofill-inputs.server.jsx, prompts.server.jsx,
+//         geology-db.server.jsx, autofill-tab3.server.jsx, standardized.jsx,
+//         and bench-v2.contract.jsx.
 // ==========================================================================
 
 import {
@@ -41,7 +46,10 @@ import {
   cleanStoneFamilyShape,
   mapCollectionLocation,
   getDerivedMaterial,
-  parseValidPhotoSolidLengthInches
+  parseValidPhotoSolidLengthInches,
+  extractValidatedInclusionFreeStoneStem,
+  isSupportedPicklistStoneFamily,
+  resolveBenchV2ProducedMaterialCandidate
 } from "./meta-injector.autofill-inputs.server.jsx";
 import {
   getSharedFactualContract,
@@ -49,7 +57,8 @@ import {
 } from "./meta-injector.prompts.server.jsx";
 import {
   cleanProducerNonBlankVisionStr,
-  getGeoData
+  getGeoData,
+  resolvePostVisionBenchV2GeoFields
 } from "./meta-injector.geology-db.server.jsx";
 import {
   stripRetiredParkedProducerEntries,
@@ -81,6 +90,53 @@ const TAB1_EXCLUDED_RAW_INPUT_META_KEYS = new Set([
   "verified_color_pattern_choices"
 ]);
 
+function createEmptyTab1GeoResult() {
+  return {
+    mohs_hardness: "",
+    luster: "",
+    fracture_pattern: "",
+    cleavage: "",
+    specific_gravity: "",
+    diaphaneity: "",
+    tenacity: "",
+    crystal_system: "",
+    geological_era: "",
+    mineral_class: "",
+    rock_composition: "",
+    rock_formation: "",
+    geological_age: "",
+    geoSource: "none"
+  };
+}
+
+function buildTab1ExactGeoCandidates(rawStone, fallbackFamily = "") {
+  const cleanedRaw = cleanStoneFamilyShape(String(rawStone || "").trim());
+  const cleanedFallback = cleanStoneFamilyShape(String(fallbackFamily || "").trim());
+  const isUsable = (val) => Boolean(
+    val &&
+    val.toLowerCase() !== "unknown" &&
+    val.toLowerCase() !== "unknown stone" &&
+    !INVALID_CANDIDATE_FILLERS.has(val.toLowerCase()) &&
+    !isGenericBareStoneProposal(val) &&
+    !isSettingOrHardwareMediumValue(val)
+  );
+  const rawUsable = isUsable(cleanedRaw) ? cleanedRaw : "";
+  const fallbackUsable = isUsable(cleanedFallback) ? cleanedFallback : "";
+
+  if (rawUsable) {
+    const out = [rawUsable];
+    const stem = extractValidatedInclusionFreeStoneStem(rawUsable);
+    if (stem && isUsable(stem) && stem.toLowerCase() !== rawUsable.toLowerCase()) {
+      // Never allow an inclusion-free stem to degrade a distinct variety to a generic base family.
+      if (!fallbackUsable || stem.toLowerCase() !== fallbackUsable.toLowerCase()) {
+        out.push(stem);
+      }
+    }
+    return out;
+  }
+  return fallbackUsable ? [fallbackUsable] : [];
+}
+
 export async function executeAutofill(intent, body, admin) {
   let activeRequestId = null;
   let activeStage = "request preparation";
@@ -107,13 +163,15 @@ export async function executeAutofill(intent, body, admin) {
       const stoneFamily = String(body.get("stoneFamily") || body.get("stone_family") || "").trim();
       const verifiedLookupFamily = isTab1Intake ? resolvePicklistStoneFamily(stoneFamily) : "";
       const lookupCandidates = isTab1Intake
-        ? [stoneFamily, verifiedLookupFamily].filter(Boolean)
+        ? (verifiedLookupFamily ? buildTab1ExactGeoCandidates(stoneFamily, verifiedLookupFamily) : [])
         : stoneFamily;
-      const geoFields = await getGeoData(
-        admin,
-        lookupCandidates,
-        isTab1Intake ? { requireAuthoritativeDbOnly: true, exactCandidatesOnly: true } : {}
-      );
+      const geoFields = isTab1Intake && lookupCandidates.length === 0
+        ? createEmptyTab1GeoResult()
+        : await getGeoData(
+            admin,
+            lookupCandidates,
+            isTab1Intake ? { requireAuthoritativeDbOnly: true, exactCandidatesOnly: true } : {}
+          );
       return respond({
         success: true,
         intent: "geoLookup",
@@ -180,7 +238,8 @@ export async function executeAutofill(intent, body, admin) {
 ${getSharedFactualContract({ excludeCancelledSolidLength: isTab1Intake })}
 
 Analyze these segments:
-- Family: "${segment1}"
+- Raw Stone Segment: "${rawSegment1Stone}"
+- Verified Supported Family: "${segment1}"
 - Origin: "${segment2}"
 - Human Identifier (preserve exact, do not alter): "${segment3}"
 ${rawFoundObject !== null && rawFoundObject !== undefined && String(rawFoundObject).trim() !== "" ? `- Found Object: "${String(rawFoundObject).trim()}"` : ""}
@@ -216,11 +275,16 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
 
         const verifiedFamily = resolvePicklistStoneFamily(parsed.stone_family || segment1) || segment1;
         activeStage = "geology lookup";
-        const dbGeoData = await getGeoData(
-          admin,
-          [rawSegment1Stone, verifiedFamily].filter(Boolean),
-          isTab1Intake ? { requireAuthoritativeDbOnly: true, exactCandidatesOnly: true } : {}
-        );
+        const titleParseGeoCandidates = isTab1Intake
+          ? (verifiedFamily ? buildTab1ExactGeoCandidates(rawSegment1Stone, verifiedFamily) : [])
+          : [rawSegment1Stone, verifiedFamily].filter(Boolean);
+        const dbGeoData = isTab1Intake && titleParseGeoCandidates.length === 0
+          ? createEmptyTab1GeoResult()
+          : await getGeoData(
+              admin,
+              titleParseGeoCandidates,
+              isTab1Intake ? { requireAuthoritativeDbOnly: true, exactCandidatesOnly: true } : {}
+            );
         const correctedOriginLoc = isOriginLocked
           ? explicitOriginLocation
           : isPurchasedProvenance
@@ -230,13 +294,40 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
 
         const explicitOoak = resolveCanonicalOoakFromInputs(Object.fromEntries(body.entries()));
 
+        const rawSegment2Origin = String(segments[1] || "").trim();
+        const hasVerifiedOriginForSeo = Boolean(
+          isOriginLocked ||
+          resolvedHandle ||
+          finalCollectionName ||
+          (correctedOriginLoc && rawSegment2Origin && correctedOriginLoc.toLowerCase() !== rawSegment2Origin.toLowerCase())
+        );
+        const escapeRegexForSeo = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
         let resolvedSeoTitle = typeof parsed.seo_title === "string" ? parsed.seo_title.trim() : "";
+        if (isTab1Intake) {
+          if (!verifiedFamily) {
+            resolvedSeoTitle = "";
+          } else {
+            const cleanSeg3 = String(segment3 || "").trim();
+            if (resolvedSeoTitle && cleanSeg3 && resolvedSeoTitle.toLowerCase() === cleanSeg3.toLowerCase()) {
+              resolvedSeoTitle = "";
+            }
+            if (resolvedSeoTitle && !hasVerifiedOriginForSeo) {
+              const mentionsUnverifiedOrigin = Boolean(
+                correctedOriginLoc &&
+                new RegExp(`(^|[^a-z0-9])${escapeRegexForSeo(correctedOriginLoc)}([^a-z0-9]|$)`, "i").test(resolvedSeoTitle)
+              );
+              if (mentionsUnverifiedOrigin || hasRiverOrFieldCollectionClaim(resolvedSeoTitle)) {
+                resolvedSeoTitle = "";
+              }
+            }
+          }
+        }
         if (isPurchasedProvenance) {
           if (!resolvedSeoTitle || hasRiverOrFieldCollectionClaim(resolvedSeoTitle)) {
             resolvedSeoTitle = buildSafePurchasedSeoTitle(verifiedFamily);
           }
         } else if (!resolvedSeoTitle) {
-          resolvedSeoTitle = verifiedFamily && correctedOriginLoc
+          resolvedSeoTitle = verifiedFamily && correctedOriginLoc && (!isTab1Intake || hasVerifiedOriginForSeo)
             ? `${verifiedFamily} — Found at ${correctedOriginLoc} — Rockhound Studio`
             : "";
         }
@@ -348,11 +439,17 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
         provenance
       });
       activeStage = "geology lookup";
-      const geoFields = await getGeoData(
-        admin,
-        geoLookupCandidates.length > 0 ? geoLookupCandidates : effectiveStoneFamilyForScan,
-        isTab1Intake ? { requireAuthoritativeDbOnly: true, exactCandidatesOnly: true } : {}
-      );
+      const tab1PreVisionPrimary = geoLookupCandidates.length > 0 ? geoLookupCandidates[0] : effectiveStoneFamilyForScan;
+      const tab1PreVisionCandidates = isTab1Intake
+        ? (effectiveStoneFamilyForScan ? buildTab1ExactGeoCandidates(tab1PreVisionPrimary, effectiveStoneFamilyForScan) : [])
+        : (geoLookupCandidates.length > 0 ? geoLookupCandidates : effectiveStoneFamilyForScan);
+      let geoFields = isTab1Intake && tab1PreVisionCandidates.length === 0
+        ? createEmptyTab1GeoResult()
+        : await getGeoData(
+            admin,
+            tab1PreVisionCandidates,
+            isTab1Intake ? { requireAuthoritativeDbOnly: true, exactCandidatesOnly: true } : {}
+          );
 
       activeStage = "image preparation";
       let imageBase64 = (body.get("imageBase64") || "").trim();
@@ -526,6 +623,15 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
           }
         }
 
+        const rawVisionSnapshotForTab1 = {};
+        if (isTab1Intake && parsedVision && typeof parsedVision === "object" && !Array.isArray(parsedVision)) {
+          for (const [vk, vv] of Object.entries(parsedVision)) {
+            if (typeof vv === "string" || typeof vv === "boolean" || typeof vv === "number") {
+              rawVisionSnapshotForTab1[vk] = vv;
+            }
+          }
+        }
+
         const validatedCandidates = validateStandardizedCandidates(
           parsedVision.standardized_candidates,
           {
@@ -618,6 +724,104 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
           parsedVision.material ||
           parsedVision.primary_medium ||
           (!isTab1Intake && resolvedFamily ? getDerivedMaterial(resolvedFamily) : "");
+
+        if (isTab1Intake) {
+          activeStage = "post-vision geology verification";
+          geoFields = await resolvePostVisionBenchV2GeoFields({
+            isBenchV2OptIn: true,
+            provenance,
+            currentData: currentInputFacts,
+            geoLookupCandidates: tab1PreVisionCandidates,
+            effectiveFamily: effectiveStoneFamilyForScan,
+            idOrigin,
+            rawVisionSnapshot: rawVisionSnapshotForTab1,
+            admin,
+            geoFields
+          });
+
+          const hasValidProv = Boolean(provenance && provenance.hasValidProvenance);
+          const lockedSet = hasValidProv ? provenance.operatorLockedSet : new Set();
+          const passiveSet = hasValidProv ? provenance.passiveStoredSet : new Set();
+          const isLockedNonBlank = (k) =>
+            Boolean(hasValidProv && lockedSet.has(k) && currentInputFacts[k] !== undefined && String(currentInputFacts[k]).trim() !== "");
+          const isPassiveOnly = (k) =>
+            Boolean(hasValidProv && passiveSet.has(k) && !lockedSet.has(k));
+
+          const isMatLocked = isLockedNonBlank("material");
+          const isPmLocked = isLockedNonBlank("primary_medium");
+          const isFamLocked = isLockedNonBlank("stone_family");
+          const isFamLockedOnly = Boolean(isFamLocked && !isMatLocked && !isPmLocked && isSupportedPicklistStoneFamily(currentInputFacts.stone_family));
+
+          const lockedSpecific = isMatLocked
+            ? cleanStoneFamilyShape(String(currentInputFacts.material).trim())
+            : isPmLocked
+              ? cleanStoneFamilyShape(String(currentInputFacts.primary_medium).trim())
+              : "";
+          const producedMat = !isMatLocked && !isPmLocked
+            ? cleanStoneFamilyShape(String(resolveBenchV2ProducedMaterialCandidate({
+                idOrigin,
+                currentData: currentInputFacts,
+                rawVisionSnapshot: rawVisionSnapshotForTab1,
+                provenance
+              }) || "").trim())
+            : "";
+          const visFamilyPicklist = resolvePicklistStoneFamily(rawVisionSnapshotForTab1.stone_family);
+          const effectiveTargetFamily = isFamLocked
+            ? resolvePicklistStoneFamily(currentInputFacts.stone_family)
+            : (visFamilyPicklist ||
+                (lockedSpecific ? resolvePicklistStoneFamily(lockedSpecific) : "") ||
+                (producedMat ? resolvePicklistStoneFamily(producedMat) : "") ||
+                idOrigin.derivedFamily ||
+                (!isPassiveOnly("stone_family") ? effectiveStoneFamilyForScan : "") ||
+                effectiveStoneFamilyForScan ||
+                "");
+
+          const governingIdentity = lockedSpecific ||
+            (isFamLockedOnly ? cleanStoneFamilyShape(String(currentInputFacts.stone_family).trim()) : (producedMat || visFamilyPicklist || effectiveTargetFamily));
+          const hasConfirmedIdentity = Boolean(
+            effectiveTargetFamily &&
+            governingIdentity &&
+            !INVALID_CANDIDATE_FILLERS.has(governingIdentity.toLowerCase()) &&
+            !isGenericBareStoneProposal(governingIdentity) &&
+            !isSettingOrHardwareMediumValue(governingIdentity)
+          );
+
+          if (!hasConfirmedIdentity) {
+            geoFields = createEmptyTab1GeoResult();
+          } else {
+            const allowedExactCandidates = buildTab1ExactGeoCandidates(governingIdentity, effectiveTargetFamily);
+            const allowedExactLower = new Set(allowedExactCandidates.map((c) => c.toLowerCase()));
+            const matchedLower = typeof geoFields?._dbLookupMeta?.dbMatchedStoneName === "string"
+              ? geoFields._dbLookupMeta.dbMatchedStoneName.trim().toLowerCase()
+              : "";
+            const isMatchedExact = Boolean(
+              (geoFields?.geoSource === "database" || geoFields?.geoSource === "cache") &&
+              geoFields?._dbLookupMeta?.dbLookupComplete === true &&
+              !geoFields?._dbLookupMeta?.dbReadError &&
+              matchedLower &&
+              allowedExactLower.has(matchedLower)
+            );
+            if (!isMatchedExact) {
+              const triedLower = new Set(
+                Array.isArray(geoFields?._dbLookupMeta?.dbCandidatesTried)
+                  ? geoFields._dbLookupMeta.dbCandidatesTried.map((c) => String(c || "").trim().toLowerCase())
+                  : []
+              );
+              const untriedExact = allowedExactCandidates.filter((c) => !triedLower.has(c.toLowerCase()));
+              if (untriedExact.length > 0 && !geoFields?._dbLookupMeta?.dbReadError) {
+                const exactRelookup = await getGeoData(admin, untriedExact, { requireAuthoritativeDbOnly: true, exactCandidatesOnly: true });
+                const relookupMatched = typeof exactRelookup?._dbLookupMeta?.dbMatchedStoneName === "string"
+                  ? exactRelookup._dbLookupMeta.dbMatchedStoneName.trim().toLowerCase()
+                  : "";
+                geoFields = relookupMatched && allowedExactLower.has(relookupMatched)
+                  ? exactRelookup
+                  : createEmptyTab1GeoResult();
+              } else {
+                geoFields = createEmptyTab1GeoResult();
+              }
+            }
+          }
+        }
 
         const hasConfirmedStoneForScan = Boolean(
           !stoneIdentityContext.isIdentityUncertain ||
