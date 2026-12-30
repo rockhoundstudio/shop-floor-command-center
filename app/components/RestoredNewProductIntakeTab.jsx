@@ -2,9 +2,12 @@
 // ROCKHOUND STUDIO — TAB 1: NEW PRODUCT INTAKE BENCH
 // File: app/components/RestoredNewProductIntakeTab.jsx
 // Wiring: Mounted by app/routes/app.meta-injector.jsx (<NewProductIntakeTab fetcher={intakeFetcher} />).
-//         Uses meta-injector.tab1-bench-fields.jsx, meta-injector.tab1-intake-draft.jsx,
-//         meta-injector.constants.jsx, and /app/meta-injector-autofill via 4 dedicated fetchers.
-//         Create, Publish, staged upload, and per-photo media alt remain disabled.
+//         Uses meta-injector.tab1-bench-fields.jsx (multi-photo multipart Vision & correlation),
+//         meta-injector.tab1-intake-draft.jsx, meta-injector.constants.jsx,
+//         meta-injector.tab1-telemetry.jsx (Option A live_bench_state / unsaved_intake_draft,
+//         session/piece/revision-bound draft-correction import, and existing /app/repair-queue bridge),
+//         and /app/meta-injector-autofill via 4 dedicated fetchers.
+//         Create Product, Photo Upload, Per-Photo Alt Save, and Publish remain disabled (no existing Admin GraphQL writers).
 // ==========================================================================
 
 import React, { useState, useEffect, useCallback, useRef } from "react";
@@ -29,6 +32,12 @@ import {
   handleScanPhoto, handleGeoLookup, handleGenerateDescription, intakeRequestContext,
   titleParseResponseDecision, scanResponseDecision, geoLookupResponseDecision, descriptionResponseDecision
 } from "../utils/meta-injector.tab1-bench-fields.jsx";
+import {
+  generateTab1SessionId,
+  useTab1LiveTelemetryPublisher,
+  validateAndApplyTab1DraftCorrectionPacket,
+  buildTab1RepairQueueBatch
+} from "../utils/meta-injector.tab1-telemetry.jsx";
 
 const PROTECTED_MANUAL_STORY_TITLES = [
   "the creek find",
@@ -170,6 +179,21 @@ export function NewProductIntakeTab({ fetcher }) {
   const [lastScannedPieceId, setLastScannedPieceId] = useState(null);
 
   const statusFetcher = useFetcher();
+  const repairStageFetcher = useFetcher();
+
+  const tab1SessionIdRef = useRef(null);
+  if (!tab1SessionIdRef.current) {
+    tab1SessionIdRef.current = generateTab1SessionId();
+  }
+  const appliedCorrectionPacketIdsRef = useRef(new Set());
+  const lastProcessedRepairStageDataRef = useRef(null);
+  const lastStagedRepairFingerprintRef = useRef(null);
+
+  const [preparingScanPieceId, setPreparingScanPieceId] = useState(null);
+  const [isCorrectionPanelOpen, setIsCorrectionPanelOpen] = useState(false);
+  const [correctionJsonText, setCorrectionJsonText] = useState("");
+  const [correctionReceipt, setCorrectionReceipt] = useState(null);
+  const [repairStageReceipt, setRepairStageReceipt] = useState(null);
 
   const showTimedTitleToast = useCallback((msg, isError = false) => {
     if (titleToastTimerRef.current) {
@@ -205,6 +229,7 @@ export function NewProductIntakeTab({ fetcher }) {
       visionRevisionRef.current += 1;
       pendingVisionRef.current = null;
     }
+    setPreparingScanPieceId(prev => (!pieceId || prev === pieceId) ? null : prev);
   }, []);
 
   const markPendingVisionDescriptionSuperseded = useCallback((pieceId) => {
@@ -226,6 +251,16 @@ export function NewProductIntakeTab({ fetcher }) {
       pendingGeoRef.current = null;
     }
   }, []);
+
+  const handleSelectActivePiece = useCallback((nextId) => {
+    if (!nextId) return;
+    if (latestActivePieceIdRef.current && latestActivePieceIdRef.current !== nextId) {
+      invalidatePendingTitleParseForPiece(null);
+      invalidatePendingVisionForPiece(null);
+      invalidatePendingDescForPiece(null);
+    }
+    setActivePieceId(nextId);
+  }, [invalidatePendingTitleParseForPiece, invalidatePendingVisionForPiece, invalidatePendingDescForPiece]);
 
   const isCapabilityHeldReadOnly = field => !isDraftEditable(contractForKey(field?.key || ""));
 
@@ -402,6 +437,7 @@ export function NewProductIntakeTab({ fetcher }) {
     const prefix = intent === "fullRescan" ? "t1rescan" : "t1scan";
     const requestId = `${prefix}_${Date.now()}_${nextRevision}`;
     pendingVisionRef.current = { requestId, draftRevision: nextRevision, pieceId: currentPiece.id, intent };
+    setPreparingScanPieceId(currentPiece.id);
     setLastScannedPieceId(currentPiece.id);
     setErrorMessage("");
     setPieces(previous => previous.map(p => p.id !== currentPiece.id || !p.scanError ? p : { ...p, scanError: "" }));
@@ -418,11 +454,15 @@ export function NewProductIntakeTab({ fetcher }) {
         pendingVisionRef.current?.requestId === requestId &&
         visionRevisionRef.current === nextRevision &&
         latestPieces.current.some(p => p.id === currentPiece.id),
+      onBeforeSubmit: () => {
+        setPreparingScanPieceId(prev => prev === currentPiece.id ? null : prev);
+      },
       onReadError: () => {
         if (pendingVisionRef.current?.requestId === requestId) {
           visionRevisionRef.current += 1;
           pendingVisionRef.current = null;
         }
+        setPreparingScanPieceId(prev => prev === currentPiece.id ? null : prev);
       }
     });
   }, [visionFetcher]);
@@ -532,6 +572,9 @@ export function NewProductIntakeTab({ fetcher }) {
     photoReadSeqRef.current[id] = seq;
     const combined = [...(targetPiece.photoFiles || []), ...dropFiles];
     const capped = combined.slice(0, 5);
+    if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function" && Array.isArray(targetPiece.photoPreviewUrls)) {
+      targetPiece.photoPreviewUrls.forEach(u => { if (typeof u === "string" && u.startsWith("blob:")) { try { URL.revokeObjectURL(u); } catch {} } });
+    }
     const previewUrls = capped.map(f => URL.createObjectURL(f));
     const leadFile = capped[0] || null;
 
@@ -565,6 +608,9 @@ export function NewProductIntakeTab({ fetcher }) {
     const seq = (photoReadSeqRef.current[id] || 0) + 1;
     photoReadSeqRef.current[id] = seq;
     const filtered = (targetPiece.photoFiles || []).filter((_, i) => i !== index);
+    if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function" && Array.isArray(targetPiece.photoPreviewUrls)) {
+      targetPiece.photoPreviewUrls.forEach(u => { if (typeof u === "string" && u.startsWith("blob:")) { try { URL.revokeObjectURL(u); } catch {} } });
+    }
     const previewUrls = filtered.map(f => URL.createObjectURL(f));
     const leadFile = filtered[0] || null;
 
@@ -643,6 +689,10 @@ export function NewProductIntakeTab({ fetcher }) {
     setPhotoPreviewUrls([]);
     setGeneratedDescription("");
     setLastScannedPieceId(null);
+    setPreparingScanPieceId(null);
+    setCorrectionReceipt(null);
+    setRepairStageReceipt(null);
+    lastStagedRepairFingerprintRef.current = null;
     lastAutofilledTitle.current = {};
   }, [makeInitialPieceState]);
 
@@ -698,6 +748,7 @@ export function NewProductIntakeTab({ fetcher }) {
     lastProcessedVisionDataRef.current = data;
     pendingVisionRef.current = null;
     const pieceId = pending.pieceId;
+    setPreparingScanPieceId(prev => prev === pieceId ? null : prev);
     if (decision === "error") {
       setPieces(previous => previous.map(piece => piece.id !== pieceId ? piece : {
         ...piece, scanError: data.error || data.message || "Scan failed. Nothing was saved."
@@ -729,7 +780,8 @@ export function NewProductIntakeTab({ fetcher }) {
         ? `Render DB geology: ${scanSummary.geologyAcceptedCount} accepted, ${scanSummary.geologyHeldCount} held`
         : "Render DB geology: unresolved";
       const pieceLabel = hasDraftValue(targetBefore.piece_name) ? String(targetBefore.piece_name) : String(pieceId);
-      setIntakeNotice(`Photo scan complete for "${pieceLabel}": ${returnedCount} proposal(s) returned (${scanSummary.acceptedKeys.length} accepted, ${scanSummary.heldKeys.length} held) | ${geoNote} | ${descNote}. Review required; nothing saved.`);
+      const imgCountNote = typeof data.analyzedImageCount === "number" && data.analyzedImageCount > 0 ? ` (${data.analyzedImageCount} photo${data.analyzedImageCount === 1 ? "" : "s"} analyzed)` : "";
+      setIntakeNotice(`Photo scan complete for "${pieceLabel}"${imgCountNote}: ${returnedCount} proposal(s) returned (${scanSummary.acceptedKeys.length} accepted, ${scanSummary.heldKeys.length} held) | ${geoNote} | ${descNote}. Review required; nothing saved.`);
     }
     setPieces(previous => previous.map(piece => {
       if (piece.id !== pieceId) return piece;
@@ -989,6 +1041,161 @@ export function NewProductIntakeTab({ fetcher }) {
     ? String(selectedPieceForTemplate.piece_name)
     : selectedPieceForTemplate.id;
 
+  const isAnyIntakeFetcherBusy = Boolean(
+    preparingScanPieceId !== null ||
+    autoFillFetcher.state !== "idle" ||
+    geoFetcher.state !== "idle" ||
+    visionFetcher.state !== "idle" ||
+    descriptionFetcher.state !== "idle" ||
+    repairStageFetcher.state !== "idle"
+  );
+
+  const { telemetrySyncStatus, handleSyncForSidekick } = useTab1LiveTelemetryPublisher({
+    benchSessionId: tab1SessionIdRef.current,
+    pieces,
+    activePiece: validSelectedPiece,
+    sharedFields,
+    sharedRecordedSources: sharedRecordedSourcesRef.current,
+    manualSharedEdits: manualSharedEditsRef.current,
+    intakeNotice,
+    errorMessage,
+    statusMessage,
+    isBusy: isAnyIntakeFetcherBusy,
+    fetcherStates: {
+      titleParse: autoFillFetcher.state,
+      geoLookup: geoFetcher.state,
+      visionScan: preparingScanPieceId !== null ? "preparing_photo" : visionFetcher.state,
+      description: descriptionFetcher.state,
+      repairStage: repairStageFetcher.state
+    },
+    templateAuditSummary,
+    lastCorrectionReceipt: correctionReceipt,
+    lastRepairStageReceipt: repairStageReceipt
+  });
+
+  useEffect(() => {
+    if (repairStageFetcher.state !== "idle" || !repairStageFetcher.data) return;
+    const data = repairStageFetcher.data;
+    if (lastProcessedRepairStageDataRef.current === data) return;
+    lastProcessedRepairStageDataRef.current = data;
+    if (data.ok === true && data.operation === "stage_batch" && data.batchId) {
+      setRepairStageReceipt({
+        ok: true,
+        state: "staged_for_review_not_saved",
+        batchId: data.batchId,
+        itemCount: data.itemCount || 0,
+        shopifySaved: false,
+        reviewPath: "/app/repair-queue",
+        message: data.message || `Staged batch ${data.batchId} (${data.itemCount || 0} item(s)) in Durable Repair Queue. No Shopify changes saved yet.`,
+        completedAt: new Date().toISOString()
+      });
+    } else {
+      lastStagedRepairFingerprintRef.current = null;
+      setRepairStageReceipt({
+        ok: false,
+        state: "stage_rejected",
+        batchId: null,
+        itemCount: 0,
+        shopifySaved: false,
+        reviewPath: "/app/repair-queue",
+        message: data.message || "Repair Queue staging did not complete. No Shopify changes made.",
+        completedAt: new Date().toISOString()
+      });
+    }
+  }, [repairStageFetcher.state, repairStageFetcher.data]);
+
+  const handleApplyDraftCorrectionJson = useCallback(() => {
+    if (!hasValidSelectedPieceContext || !validSelectedPiece) {
+      setCorrectionReceipt({
+        ok: false,
+        status: "rejected",
+        shopifySaved: false,
+        reasons: ["Select an active piece before applying draft corrections."],
+        completedAt: new Date().toISOString()
+      });
+      return;
+    }
+    if (isAnyIntakeFetcherBusy) {
+      setCorrectionReceipt({
+        ok: false,
+        status: "rejected",
+        shopifySaved: false,
+        reasons: ["Wait for active AI/lookup/staging requests to finish before applying draft corrections."],
+        completedAt: new Date().toISOString()
+      });
+      return;
+    }
+    const result = validateAndApplyTab1DraftCorrectionPacket({
+      rawJsonText: correctionJsonText,
+      expectedSessionId: tab1SessionIdRef.current,
+      expectedPieceId: validSelectedPiece.id,
+      currentAcknowledgedRevision: telemetrySyncStatus.acknowledgedRevision,
+      currentObservedFingerprint: telemetrySyncStatus.observedFingerprint,
+      appliedPacketIds: appliedCorrectionPacketIdsRef.current,
+      piece: validSelectedPiece,
+      sharedFields: latestShared.current,
+      manualSharedEdits: manualSharedEditsRef.current
+    });
+    if (!result.ok) {
+      setCorrectionReceipt(result.receipt);
+      return;
+    }
+    appliedCorrectionPacketIdsRef.current.add(result.receipt.packetId);
+    if (result.didUpdateShared) {
+      result.sharedSourceUpdates.forEach(({ key, source, stage }) => recordSharedSource(key, source, stage));
+      setSharedFields(result.nextSharedFields);
+    }
+    if (result.didUpdatePiece) {
+      setPieces(previous => previous.map(p => p.id !== validSelectedPiece.id ? p : result.nextPiece));
+    }
+    setCorrectionReceipt(result.receipt);
+    setIntakeNotice(`Applied draft correction packet ${result.receipt.packetId} (${result.receipt.appliedKeys.length} applied, ${result.receipt.heldManualKeys.length} manual lock(s) preserved). Local draft only — not saved to Shopify.`);
+  }, [hasValidSelectedPieceContext, validSelectedPiece, isAnyIntakeFetcherBusy, correctionJsonText, telemetrySyncStatus.acknowledgedRevision, telemetrySyncStatus.observedFingerprint, recordSharedSource]);
+
+  const handleStageActivePieceToRepairQueue = useCallback(() => {
+    if (repairStageFetcher.state !== "idle") return;
+    if (!hasValidSelectedPieceContext || !validSelectedPiece) return;
+    const built = buildTab1RepairQueueBatch({
+      piece: validSelectedPiece,
+      sharedFields: latestShared.current,
+      benchSessionId: tab1SessionIdRef.current,
+      acknowledgedRevision: telemetrySyncStatus.acknowledgedRevision
+    });
+    if (!built.ok) {
+      setRepairStageReceipt({
+        ok: false,
+        state: "blocked_precheck",
+        batchId: null,
+        itemCount: 0,
+        shopifySaved: false,
+        reviewPath: "/app/repair-queue",
+        message: built.message,
+        completedAt: new Date().toISOString()
+      });
+      return;
+    }
+    if (lastStagedRepairFingerprintRef.current === built.batchFingerprint) {
+      setRepairStageReceipt({
+        ok: false,
+        state: "duplicate_blocked",
+        batchId: repairStageReceipt?.batchId || null,
+        itemCount: built.items.length,
+        shopifySaved: false,
+        reviewPath: "/app/repair-queue",
+        message: "Identical repair payload was already staged in this session; duplicate submission blocked. Open /app/repair-queue to review or save.",
+        completedAt: new Date().toISOString()
+      });
+      return;
+    }
+    lastStagedRepairFingerprintRef.current = built.batchFingerprint;
+    const formData = new FormData();
+    formData.set("intent", "stage_batch");
+    formData.set("batchTitle", built.batchTitle);
+    formData.set("summary", built.summary);
+    formData.set("itemsJson", JSON.stringify(built.items));
+    repairStageFetcher.submit(formData, { method: "post", action: "/app/repair-queue" });
+  }, [repairStageFetcher, hasValidSelectedPieceContext, validSelectedPiece, telemetrySyncStatus.acknowledgedRevision, repairStageReceipt?.batchId]);
+
   return (
     <Frame>
       <BlockStack gap="600">
@@ -1046,6 +1253,7 @@ export function NewProductIntakeTab({ fetcher }) {
                 (stageFetcher.state !== "idle" && stageFetcher.formData?.get("pieceId") === piece.id) && (isScanning = true);
                 (visionFetcher.state !== "idle" && pendingVisionRef.current?.pieceId === piece.id) && (isScanning = true);
                 (autoFillFetcher.state !== "idle" && pendingTitleParseRef.current?.pieceId === piece.id) && (isScanning = true);
+                (preparingScanPieceId === piece.id) && (isScanning = true);
                 (piece.isUploading) && (isScanning = true);
 
                 let hasScanError = false;
@@ -1054,7 +1262,7 @@ export function NewProductIntakeTab({ fetcher }) {
                 let hasPhotos = false;
                 (piece.photoFiles && piece.photoFiles.length > 0) && (hasPhotos = true);
 
-                let disableScan = !hasPhotos;
+                let disableScan = !hasPhotos || isScanning;
 
                 let rowTopDotColor = hasPhotos ? "#2E7D32" : "#C62828";
                 const rowDescDotColor = hasDraftValue(piece.native_description) ? "#2E7D32" : "#C62828";
@@ -1068,7 +1276,7 @@ export function NewProductIntakeTab({ fetcher }) {
                 return (
                   <div
                     key={piece.id}
-                    onClick={() => setActivePieceId(piece.id)}
+                    onClick={() => handleSelectActivePiece(piece.id)}
                     style={{
                       display: "flex",
                       flexDirection: "column",
@@ -1152,7 +1360,7 @@ export function NewProductIntakeTab({ fetcher }) {
                     </div>
 
                     <DropZone
-                      accept="image/jpeg, image/png, image/gif"
+                      accept="image/jpeg, image/png, image/webp, image/gif"
                       type="image"
                       allowMultiple
                       onDrop={(_dropFiles, acceptedFiles) => handleDropZoneDrop(piece.id, acceptedFiles)}
@@ -1494,6 +1702,97 @@ export function NewProductIntakeTab({ fetcher }) {
             </Banner>
           </div>
         )}
+
+        <Card padding="400">
+          <BlockStack gap="300">
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "8px" }}>
+              <Text variant="headingMd" as="h2" style={{ fontSize: "16px", fontWeight: "bold" }}>
+                Sidekick Observation &amp; Connected Write Bridge
+              </Text>
+              <Badge tone={telemetrySyncStatus.state === "stored" ? "success" : telemetrySyncStatus.state === "error" ? "critical" : telemetrySyncStatus.state === "syncing" ? "info" : "attention"}>
+                {telemetrySyncStatus.state === "stored"
+                  ? `Synced rev ${telemetrySyncStatus.acknowledgedRevision} (RAM)`
+                  : telemetrySyncStatus.state === "syncing"
+                    ? "Syncing..."
+                    : telemetrySyncStatus.state === "error"
+                      ? "Sync Error"
+                      : telemetrySyncStatus.state === "unsynced"
+                        ? "Unsynced Local Draft"
+                        : "Not Synced"}
+              </Badge>
+            </div>
+            <Text as="p" variant="bodySm" tone="subdued">
+              {telemetrySyncStatus.message} Session: {telemetrySyncStatus.benchSessionId}
+              {telemetrySyncStatus.reportId ? ` | Report: ${telemetrySyncStatus.reportId}` : ""}
+            </Text>
+            <Text as="p" variant="bodySm" tone="subdued">
+              Sidekick Visual Access: NO — local Tab 1 photos stay in browser RAM and are sent only to Gemini Vision when you click Scan. Image binaries are excluded from Sidekick telemetry.
+            </Text>
+            <div style={{ display: "flex", gap: "12px", flexWrap: "wrap", alignItems: "center" }}>
+              <Button
+                onClick={() => handleSyncForSidekick({ trigger: "manual" })}
+                loading={telemetrySyncStatus.isSyncInFlight}
+                disabled={!telemetrySyncStatus.canSyncCurrentPiece}
+              >
+                Sync for Sidekick
+              </Button>
+              <Button
+                onClick={() => setIsCorrectionPanelOpen(prev => !prev)}
+                disabled={!hasValidSelectedPieceContext}
+              >
+                {isCorrectionPanelOpen ? "Hide Draft Correction Import" : "Apply Draft Corrections (JSON)"}
+              </Button>
+              <Button
+                onClick={handleStageActivePieceToRepairQueue}
+                loading={repairStageFetcher.state !== "idle"}
+                disabled={!hasValidSelectedPieceContext || !validSelectedPiece?.productId || repairStageFetcher.state !== "idle"}
+              >
+                Stage to Durable Repair Queue
+              </Button>
+            </div>
+            {!validSelectedPiece?.productId && (
+              <Text as="p" variant="bodySm" tone="subdued">
+                Durable Repair Queue staging requires an existing Shopify productId (gid://shopify/Product/...). New Product Creation, Photo Upload, Per-Photo Alt Save, and Channel Publishing have no existing Admin GraphQL writers in this codebase and remain disabled.
+              </Text>
+            )}
+            {isCorrectionPanelOpen && (
+              <BlockStack gap="200">
+                <TextField
+                  label="Tab 1 Draft Correction Packet JSON (tab1_intake_draft_packet_v1 — Manual Import, Not an Assistant Auto-Write)"
+                  value={correctionJsonText}
+                  onChange={setCorrectionJsonText}
+                  multiline={5}
+                  autoComplete="off"
+                  helpText={`Bind packet to benchSessionId "${telemetrySyncStatus.benchSessionId}", pieceId "${validSelectedPiece?.id || ""}", and expectedRevision ${telemetrySyncStatus.acknowledgedRevision}. Manual locks, explicit blanks, and zeros are preserved; applying updates local draft only (never saves to Shopify).`}
+                />
+                <div style={{ display: "flex", gap: "12px", flexWrap: "wrap" }}>
+                  <Button variant="primary" onClick={handleApplyDraftCorrectionJson} disabled={isAnyIntakeFetcherBusy || !correctionJsonText.trim()}>
+                    Validate &amp; Apply to Active Draft
+                  </Button>
+                  <Button onClick={() => { setCorrectionJsonText(""); setCorrectionReceipt(null); }}>
+                    Clear
+                  </Button>
+                </div>
+              </BlockStack>
+            )}
+            {correctionReceipt && (
+              <Banner tone={correctionReceipt.ok ? "info" : "critical"} title={correctionReceipt.ok ? "Draft Correction Applied (Local Draft Only — Not Saved to Shopify)" : "Draft Correction Rejected"} onDismiss={() => setCorrectionReceipt(null)}>
+                <Text as="p" variant="bodySm">
+                  {correctionReceipt.ok
+                    ? `Packet ${correctionReceipt.packetId}: ${correctionReceipt.appliedKeys.length} field(s) applied, ${correctionReceipt.heldManualKeys.length} manual lock(s) preserved. shopifySaved: false.`
+                    : (correctionReceipt.reasons || []).join(" | ")}
+                </Text>
+              </Banner>
+            )}
+            {repairStageReceipt && (
+              <Banner tone={repairStageReceipt.ok ? "success" : "warning"} title={repairStageReceipt.ok ? "Staged in Durable Repair Queue (Not Yet Saved to Shopify)" : "Repair Queue Staging Notice"} onDismiss={() => setRepairStageReceipt(null)}>
+                <Text as="p" variant="bodySm">
+                  {repairStageReceipt.message}
+                </Text>
+              </Banner>
+            )}
+          </BlockStack>
+        </Card>
 
         <div style={{ minHeight: "54px", marginBottom: "16px" }}>
           <Button

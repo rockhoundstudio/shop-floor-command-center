@@ -651,6 +651,9 @@ export function listTelemetryReports(options = {}) {
     const hasUnselectedPreviewSession =
       liveSessions.length > 0 &&
       liveSessions.some((s) => s.selectionState === "unselected_preview");
+    const hasUnsavedIntakeSession =
+      liveSessions.length > 0 &&
+      liveSessions.some((s) => s.selectionState === "unsaved_intake_draft");
 
     let unavailableReason = hadPriorShopActivity
       ? "no_matching_active_reports_in_memory"
@@ -662,6 +665,14 @@ export function listTelemetryReports(options = {}) {
       unavailableReason = "bench_selection_cleared";
       unavailableMessage =
         'Active browser session has selectionState="none" (no product currently selected on the bench). Do not substitute a previous product.';
+    } else if (
+      normalizedProductId &&
+      hasUnsavedIntakeSession &&
+      !liveSessions.some((s) => s.selectionState === "selected")
+    ) {
+      unavailableReason = "unsaved_intake_draft_active_no_saved_product";
+      unavailableMessage =
+        'No matching report for the requested productId. Active browser session is an unsaved Tab 1 intake draft (selectionState="unsaved_intake_draft", productId=null); omit productId to inspect the unsaved draft and never substitute it for a saved product.';
     } else if (
       normalizedProductId &&
       hasUnselectedPreviewSession &&

@@ -1576,9 +1576,11 @@ export function formatRecordMetadata(record, nowMs = Date.now()) {
     base.baselineSource = record.baselineSource;
     base.workingState = record.workingState;
     base.freshnessNote =
-      record.selectionState === "unselected_preview"
-        ? "Snapshot reflects read-only unselected blank template preview at clientStateChangedAt (no product selected or loaded; productId is null). Server receipt time (serverReceivedAt) does not prove a Shopify GraphQL read or saved baseline."
-        : "Snapshot reflects browser working state at clientStateChangedAt over last-loaded baseline (baselineLoadedAt). Server receipt time (serverReceivedAt) does not prove a fresh Shopify GraphQL read or currently active screen.";
+      record.selectionState === "unsaved_intake_draft"
+        ? "Snapshot reflects unsaved Tab 1 intake browser draft at clientStateChangedAt (productId is null; not created or saved in Shopify). Volatile process RAM only; server receipt time (serverReceivedAt) does not prove saved store state."
+        : record.selectionState === "unselected_preview"
+          ? "Snapshot reflects read-only unselected blank template preview at clientStateChangedAt (no product selected or loaded; productId is null). Server receipt time (serverReceivedAt) does not prove a Shopify GraphQL read or saved baseline."
+          : "Snapshot reflects browser working state at clientStateChangedAt over last-loaded baseline (baselineLoadedAt). Server receipt time (serverReceivedAt) does not prove a fresh Shopify GraphQL read or currently active screen.";
   } else if (record.isPreviewObservation) {
     const ageSeconds = computePreviewObservationAgeSeconds(record, nowMs);
     base.observationSessionId = record.observationSessionId;

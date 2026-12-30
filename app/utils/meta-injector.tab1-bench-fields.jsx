@@ -183,10 +183,20 @@ export function mergeDraftCandidates(previous, data, { stage = "titleParse", man
   return { next, sourceUpdates, acceptedKeys, heldKeys };
 }
 
+function normalizeVisionGeoAliases(data) {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return {};
+  return {
+    ...data,
+    ...(data.mohs_hardness === undefined && data.hardness !== undefined ? { mohs_hardness: data.hardness } : {}),
+    ...(data.fracture_pattern === undefined && data.fracture !== undefined ? { fracture_pattern: data.fracture } : {})
+  };
+}
+
 export function mergeScanIntoTab1Piece({ piece = {}, sharedFields = {}, data = {}, stage = "visionScan", manualSharedEdits = {} } = {}) {
   if (!["visionScan", "fullRescan"].includes(stage)) return piece;
+  const normalizedData = normalizeVisionGeoAliases(data);
   const locks = { ...manualSharedEdits, ...(piece.manualPieceEdits || {}) };
-  const merged = mergeDraftCandidates(piece, data, {
+  const merged = mergeDraftCandidates(piece, normalizedData, {
     stage, perPiece: true, manualEdits: locks, inheritedFields: sharedFields
   }).next;
 
@@ -282,8 +292,9 @@ export function summarizeScanOutcome({ piece = {}, sharedFields = {}, data = {},
   if (!["visionScan", "fullRescan"].includes(stage)) {
     return { acceptedKeys: [], heldKeys: [], geologyAcceptedCount: 0, geologyHeldCount: 0, hasDbGeology: false };
   }
+  const normalizedData = normalizeVisionGeoAliases(data);
   const locks = { ...manualSharedEdits, ...(piece.manualPieceEdits || {}) };
-  const mergedMeta = mergeDraftCandidates(piece, data, {
+  const mergedMeta = mergeDraftCandidates(piece, normalizedData, {
     stage, perPiece: true, manualEdits: locks, inheritedFields: sharedFields
   });
   const acceptedKeys = [...mergedMeta.acceptedKeys];
@@ -356,6 +367,44 @@ function scanContext(piece, shared) {
   return context;
 }
 
+const ALLOWED_TAB1_IMAGE_MIMES = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
+
+function normalizeTab1ImageMime(rawMime) {
+  const cleaned = typeof rawMime === "string" ? rawMime.split(";")[0].trim().toLowerCase() : "";
+  const mapped = cleaned === "image/jpg" ? "image/jpeg" : cleaned;
+  return ALLOWED_TAB1_IMAGE_MIMES.has(mapped) ? mapped : "image/jpeg";
+}
+
+function stripDataUrlBase64(rawStr) {
+  const trimmed = typeof rawStr === "string" ? rawStr.trim() : "";
+  if (!trimmed) return "";
+  return trimmed.includes(",") ? trimmed.slice(trimmed.indexOf(",") + 1).trim() : trimmed;
+}
+
+function readSingleFileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    if (!file || typeof FileReader !== "function") {
+      reject(new Error("Photo reader unavailable."));
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const b64 = stripDataUrlBase64(String(reader.result || ""));
+      if (!b64) {
+        reject(new Error("Selected photo produced empty image data."));
+        return;
+      }
+      resolve({ base64: b64, mimeType: normalizeTab1ImageMime(file.type) });
+    };
+    reader.onerror = () => reject(new Error("Could not read the selected photo."));
+    try {
+      reader.readAsDataURL(file);
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
 export function handleScanPhoto({
   piece,
   sharedFields = {},
@@ -366,43 +415,67 @@ export function handleScanPhoto({
   requestId = "",
   draftRevision = null,
   isRequestActive = null,
+  onBeforeSubmit = null,
   onReadError = null
 }) {
   if (!piece || !visionFetcher || !["visionScan", "fullRescan"].includes(intent)) return false;
-  const file = piece.photoFiles?.[0];
+  const attachedFiles = Array.isArray(piece.photoFiles) ? piece.photoFiles.filter(Boolean).slice(0, 5) : [];
   const context = intakeRequestContext(piece, sharedFields, manualSharedEdits);
-  const submit = (base64, mime) => {
+  const failAndClean = (msg) => {
+    if (typeof onReadError === "function") onReadError();
+    if (typeof setErrorMessage === "function") setErrorMessage(msg);
+  };
+  const submitImages = (encodedImages) => {
     if (typeof isRequestActive === "function" && !isRequestActive()) return;
-    visionFetcher.submit({
-      ...context, tab1IntakeRequest: "true", intent, pieceId: piece.id,
+    if (!Array.isArray(encodedImages) || encodedImages.length === 0 || !encodedImages[0]?.base64) {
+      failAndClean("Could not read valid photo data before scanning. Nothing was saved.");
+      return;
+    }
+    const lead = encodedImages[0];
+    const fieldsMap = {
+      ...context,
+      tab1IntakeRequest: "true",
+      intent,
+      pieceId: String(piece.id),
       pieceName: hasDraftValue(context.canonical_title) ? String(context.canonical_title) : String(piece.piece_name ?? ""),
       ...(hasDraftValue(context.canonical_title) ? { productTitle: String(context.canonical_title) } : {}),
-      humanPieceId: String(piece.piece_name ?? ""), imageBase64: base64, imageMimeType: mime || "image/jpeg",
+      humanPieceId: String(piece.piece_name ?? ""),
+      imageBase64: lead.base64,
+      imageMimeType: normalizeTab1ImageMime(lead.mimeType),
+      mediaInputs: JSON.stringify(encodedImages.map((img) => ({ base64: img.base64, mimeType: normalizeTab1ImageMime(img.mimeType) }))),
       ...(hasDraftValue(requestId) ? { requestId: String(requestId) } : {}),
       ...(draftRevision !== null && draftRevision !== undefined && String(draftRevision).trim() !== "" ? { draftRevision: String(draftRevision) } : {})
-    }, { method: "post", action: "/app/meta-injector-autofill" });
+    };
+    let payloadToSubmit = fieldsMap;
+    let submitOptions = { method: "post", action: "/app/meta-injector-autofill" };
+    if (typeof FormData === "function") {
+      const fd = new FormData();
+      Object.entries(fieldsMap).forEach(([k, v]) => {
+        if (v !== undefined && v !== null) fd.set(k, String(v));
+      });
+      payloadToSubmit = fd;
+      submitOptions = { method: "post", action: "/app/meta-injector-autofill", encType: "multipart/form-data" };
+    }
+    try {
+      if (typeof onBeforeSubmit === "function") onBeforeSubmit();
+      visionFetcher.submit(payloadToSubmit, submitOptions);
+    } catch {
+      failAndClean("Could not submit the photo scan. Your draft was preserved. Nothing was saved.");
+    }
   };
-  // Read the current lead photo, not an earlier photo's asynchronous base64 cache.
-  if (file) {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const raw = String(reader.result || "");
-      submit(raw.includes(",") ? raw.slice(raw.indexOf(",") + 1) : raw, file.type);
-    };
-    reader.onerror = () => {
-      if (typeof onReadError === "function") onReadError();
-      if (typeof setErrorMessage === "function") setErrorMessage("Could not read the selected photo. Nothing was saved.");
-    };
-    reader.readAsDataURL(file);
+  // Read current attached photos (up to 5 angles) fresh rather than stale base64 cache.
+  if (attachedFiles.length > 0) {
+    Promise.all(attachedFiles.map((f) => readSingleFileAsBase64(f)))
+      .then((encodedList) => submitImages(encodedList))
+      .catch(() => failAndClean("Could not read the selected photo(s). Nothing was saved."));
     return true;
   }
-  if (piece.imageBase64) {
-    const raw = String(piece.imageBase64);
-    submit(raw.includes(",") ? raw.slice(raw.indexOf(",") + 1) : raw, piece.imageMimeType);
+  const fallbackB64 = stripDataUrlBase64(piece.imageBase64);
+  if (fallbackB64) {
+    submitImages([{ base64: fallbackB64, mimeType: normalizeTab1ImageMime(piece.imageMimeType) }]);
     return true;
   }
-  if (typeof onReadError === "function") onReadError();
-  if (typeof setErrorMessage === "function") setErrorMessage("Choose a photo before scanning.");
+  failAndClean("Choose a photo before scanning.");
   return false;
 }
 

@@ -102,13 +102,14 @@ export function validateAndExtractLiveBenchMetadata(packet, rawLiveState) {
   if (
     rawSelectionState !== "selected" &&
     rawSelectionState !== "none" &&
-    rawSelectionState !== "unselected_preview"
+    rawSelectionState !== "unselected_preview" &&
+    rawSelectionState !== "unsaved_intake_draft"
   ) {
     return {
       ok: false,
       code: "invalid_selection_state",
       message:
-        'selectionState must be "selected", "unselected_preview", or "none".',
+        'selectionState must be "selected", "unselected_preview", "unsaved_intake_draft", or "none".',
     };
   }
   const selectionState = rawSelectionState;
@@ -152,11 +153,12 @@ export function validateAndExtractLiveBenchMetadata(packet, rawLiveState) {
   const rawBaselineLoadedAt = pickField("baselineLoadedAt");
   let baselineLoadedAt = null;
   if (rawBaselineLoadedAt !== null && rawBaselineLoadedAt !== undefined && rawBaselineLoadedAt !== "") {
-    if (selectionState === "unselected_preview") {
+    if (selectionState === "unselected_preview" || selectionState === "unsaved_intake_draft") {
+      const isUnsavedDraft = selectionState === "unsaved_intake_draft";
       return {
         ok: false,
-        code: "inconsistent_preview_baseline_loaded_at",
-        message: 'When selectionState is "unselected_preview", baselineLoadedAt must be null.',
+        code: isUnsavedDraft ? "inconsistent_unsaved_draft_baseline_loaded_at" : "inconsistent_preview_baseline_loaded_at",
+        message: `When selectionState is "${selectionState}", baselineLoadedAt must be null.`,
       };
     }
     const parsedBaseline = parseStrictIsoTimestamp(rawBaselineLoadedAt);
@@ -383,7 +385,7 @@ export function storeLiveBenchStateInternal({
         ? state.recordsById.get(existingSession.activeReportId)
         : null;
       const incomingProdId =
-        selectionState === "unselected_preview"
+        selectionState === "unselected_preview" || selectionState === "unsaved_intake_draft"
           ? null
           : typeof packet?.productId === "string"
             ? packet.productId.trim()
@@ -525,6 +527,8 @@ export function storeLiveBenchStateInternal({
   }
 
   const isUnselectedPreview = selectionState === "unselected_preview";
+  const isUnsavedIntakeDraft = selectionState === "unsaved_intake_draft";
+  const isProductFreeLiveState = isUnselectedPreview || isUnsavedIntakeDraft;
 
   if (!isPlainObject(packet)) {
     return finalizeResponse({
@@ -536,13 +540,15 @@ export function storeLiveBenchStateInternal({
   }
 
   let productId = null;
-  if (isUnselectedPreview) {
+  if (isProductFreeLiveState) {
+    const nullProdCode = isUnsavedIntakeDraft ? "inconsistent_unsaved_draft_product_id" : "inconsistent_preview_product_id";
+    const nullManifestCode = isUnsavedIntakeDraft ? "inconsistent_unsaved_draft_manifest_loaded" : "inconsistent_preview_manifest_loaded";
     if (packet.productId !== null && packet.productId !== undefined) {
       return finalizeResponse({
         ok: false,
         status: "invalid_request",
-        code: "inconsistent_preview_product_id",
-        message: 'When selectionState is "unselected_preview", packet.productId must be null.',
+        code: nullProdCode,
+        message: `When selectionState is "${selectionState}", packet.productId must be null.`,
       });
     }
     if (
@@ -553,8 +559,8 @@ export function storeLiveBenchStateInternal({
       return finalizeResponse({
         ok: false,
         status: "invalid_request",
-        code: "inconsistent_preview_product_id",
-        message: 'When selectionState is "unselected_preview", liveState.productId must be null.',
+        code: nullProdCode,
+        message: `When selectionState is "${selectionState}", liveState.productId must be null.`,
       });
     }
     if (
@@ -565,9 +571,9 @@ export function storeLiveBenchStateInternal({
       return finalizeResponse({
         ok: false,
         status: "invalid_request",
-        code: "inconsistent_preview_product_id",
+        code: nullProdCode,
         message:
-          'When selectionState is "unselected_preview", productId inside serialized fullText JSON must be null.',
+          `When selectionState is "${selectionState}", productId inside serialized fullText JSON must be null.`,
       });
     }
     if (
@@ -579,16 +585,16 @@ export function storeLiveBenchStateInternal({
         ok: false,
         status: "invalid_request",
         code: "inconsistent_ui_audit_product_id",
-        message: 'When selectionState is "unselected_preview", uiAudit.productId must be null.',
+        message: `When selectionState is "${selectionState}", uiAudit.productId must be null.`,
       });
     }
     if (parsedFullTextObj && parsedFullTextObj.manifestLoaded === true) {
       return finalizeResponse({
         ok: false,
         status: "invalid_request",
-        code: "inconsistent_preview_manifest_loaded",
+        code: nullManifestCode,
         message:
-          'When selectionState is "unselected_preview", manifestLoaded inside serialized fullText JSON must be false.',
+          `When selectionState is "${selectionState}", manifestLoaded inside serialized fullText JSON must be false.`,
       });
     }
   } else {
@@ -687,9 +693,11 @@ export function storeLiveBenchStateInternal({
   );
   const sectionLabelCheck = sanitizeOptionalShortString(
     packet.sectionLabel ??
-      (isUnselectedPreview
-        ? "LIVE BENCH BLANK TEMPLATE PREVIEW (NO PRODUCT SELECTED)"
-        : "LIVE BENCH FIELD STATE"),
+      (isUnsavedIntakeDraft
+        ? "LIVE TAB 1 INTAKE DRAFT (UNSAVED — NO PRODUCT ID)"
+        : isUnselectedPreview
+          ? "LIVE BENCH BLANK TEMPLATE PREVIEW (NO PRODUCT SELECTED)"
+          : "LIVE BENCH FIELD STATE"),
     200
   );
   const productTitleCheck = sanitizeOptionalShortString(packet.productTitle, 300);
@@ -742,9 +750,11 @@ export function storeLiveBenchStateInternal({
   const sectionLabel =
     typeof sectionLabelCheck === "string" && sectionLabelCheck.trim()
       ? sectionLabelCheck.trim()
-      : isUnselectedPreview
-        ? "LIVE BENCH BLANK TEMPLATE PREVIEW (NO PRODUCT SELECTED)"
-        : "LIVE BENCH FIELD STATE";
+      : isUnsavedIntakeDraft
+        ? "LIVE TAB 1 INTAKE DRAFT (UNSAVED — NO PRODUCT ID)"
+        : isUnselectedPreview
+          ? "LIVE BENCH BLANK TEMPLATE PREVIEW (NO PRODUCT SELECTED)"
+          : "LIVE BENCH FIELD STATE";
   const productTitle =
     typeof productTitleCheck === "string" && productTitleCheck.trim()
       ? productTitleCheck.trim()
@@ -783,16 +793,20 @@ export function storeLiveBenchStateInternal({
   const expiresAtMs = capturedTime.ms + TTL_MS;
   const expiresAtIso = new Date(expiresAtMs).toISOString();
 
-  const effectiveBaselineSource = isUnselectedPreview
-    ? "unselected_blank_preview"
-    : parsedFullTextObj && parsedFullTextObj.manifestLoaded === false
-      ? "manifest_not_loaded"
-      : "last_loaded_manifest";
-  const effectiveWorkingState = isUnselectedPreview
-    ? "read_only_template_preview"
-    : parsedFullTextObj && parsedFullTextObj.manifestLoaded === false
-      ? "unavailable_not_loaded"
-      : "unsaved_browser_bench";
+  const effectiveBaselineSource = isUnsavedIntakeDraft
+    ? "unsaved_tab1_intake_draft"
+    : isUnselectedPreview
+      ? "unselected_blank_preview"
+      : parsedFullTextObj && parsedFullTextObj.manifestLoaded === false
+        ? "manifest_not_loaded"
+        : "last_loaded_manifest";
+  const effectiveWorkingState = isUnsavedIntakeDraft
+    ? "unsaved_tab1_intake_draft"
+    : isUnselectedPreview
+      ? "read_only_template_preview"
+      : parsedFullTextObj && parsedFullTextObj.manifestLoaded === false
+        ? "unavailable_not_loaded"
+        : "unsaved_browser_bench";
 
   const chunkPlan = planVerifiedRecordChunksAndEnvelopes({
     reportId,

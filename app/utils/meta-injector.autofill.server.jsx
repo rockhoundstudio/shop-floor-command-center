@@ -452,19 +452,54 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
           );
 
       activeStage = "image preparation";
-      let imageBase64 = (body.get("imageBase64") || "").trim();
-      let imageMimeType = body.get("imageMimeType") || "image/jpeg";
-      if (imageBase64.includes(",")) {
-        imageBase64 = imageBase64.slice(imageBase64.indexOf(",") + 1);
-      }
-      if (!imageBase64 && body.get("imageUrl")) {
-        const imageRes = await fetch(body.get("imageUrl"));
-        if (!imageRes.ok) {
-          return respond({ success: false, intent, pieceId, error: `Failed to fetch image (${imageRes.status})` }, { status: 400 });
+      const ALLOWED_INLINE_MIMES = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
+      const normalizeInlineMime = (rawMime) => {
+        const cleaned = typeof rawMime === "string" ? rawMime.split(";")[0].trim().toLowerCase() : "";
+        const mapped = cleaned === "image/jpg" ? "image/jpeg" : cleaned;
+        return ALLOWED_INLINE_MIMES.has(mapped) ? mapped : "image/jpeg";
+      };
+      const stripDataUrlPrefix = (rawStr) => {
+        const trimmed = typeof rawStr === "string" ? rawStr.trim() : "";
+        if (!trimmed) return "";
+        return trimmed.includes(",") ? trimmed.slice(trimmed.indexOf(",") + 1).trim() : trimmed;
+      };
+      const inlineImageParts = [];
+      const rawMediaInputs = body.get("mediaInputs");
+      if (typeof rawMediaInputs === "string" && rawMediaInputs.trim() !== "") {
+        try {
+          const parsedMedia = JSON.parse(rawMediaInputs);
+          if (Array.isArray(parsedMedia)) {
+            for (const item of parsedMedia.slice(0, 5)) {
+              const b64 = stripDataUrlPrefix(item?.base64 ?? item?.imageBase64 ?? "");
+              if (b64) {
+                inlineImageParts.push({
+                  inlineData: {
+                    mimeType: normalizeInlineMime(item?.mimeType ?? item?.imageMimeType),
+                    data: b64
+                  }
+                });
+              }
+            }
+          }
+        } catch {
+          // Fall back to single imageBase64/imageUrl below
         }
-        imageBase64 = Buffer.from(await imageRes.arrayBuffer()).toString("base64");
       }
-      if (!imageBase64) {
+      if (inlineImageParts.length === 0) {
+        let imageBase64 = stripDataUrlPrefix(body.get("imageBase64") || "");
+        let imageMimeType = normalizeInlineMime(body.get("imageMimeType") || "image/jpeg");
+        if (!imageBase64 && body.get("imageUrl")) {
+          const imageRes = await fetch(body.get("imageUrl"));
+          if (!imageRes.ok) {
+            return respond({ success: false, intent, pieceId, error: `Failed to fetch image (${imageRes.status})` }, { status: 400 });
+          }
+          imageBase64 = Buffer.from(await imageRes.arrayBuffer()).toString("base64");
+        }
+        if (imageBase64) {
+          inlineImageParts.push({ inlineData: { mimeType: imageMimeType, data: imageBase64 } });
+        }
+      }
+      if (inlineImageParts.length === 0) {
         return respond({ success: false, intent, pieceId, error: "No image data supplied for Vision scan." }, { status: 400 });
       }
 
@@ -519,7 +554,7 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
       activeStage = "Gemini response";
       const geminiRes = await fetchWithRetry("https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent?key=" + process.env.GEMINI_API_KEY, {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ contents: [{ parts: [{ text: promptText }, { inlineData: { mimeType: imageMimeType, data: imageBase64 } }] }], generationConfig: { responseMimeType: "application/json", temperature: 0.2 } })
+        body: JSON.stringify({ contents: [{ parts: [{ text: promptText }, ...inlineImageParts] }], generationConfig: { responseMimeType: "application/json", temperature: 0.2 } })
       });
 
       if (geminiRes.ok) {
@@ -932,6 +967,7 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
           success: true,
           intent,
           pieceId,
+          ...(isTab1Intake ? { analyzedImageCount: inlineImageParts.length } : {}),
           tab2Data: payload,
           ...(validatedCandidates ? { standardized_candidates: validatedCandidates } : {}),
           ...(Object.keys(reviewProposals).length > 0 ? { review_proposals: reviewProposals } : {})
