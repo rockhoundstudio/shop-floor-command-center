@@ -1,6 +1,6 @@
 // ==========================================================================
 // ROCKHOUND STUDIO — TAB 1: NEW PRODUCT INTAKE BENCH
-// File: app/routes/app.meta-injector.injector.jsx
+// File: app/components/RestoredNewProductIntakeTab.jsx
 // (Universal 62-Capability Registry Alignment & Source-Context Workflow)
 // ==========================================================================
 
@@ -16,14 +16,14 @@ import {
   isSegmentedMarketingTitle,
   resolveIdentifierToPreserve,
   evaluateThreePartSeedBlur,
-  buildTitleParseFormData,
-
+  buildTitleParseFormData
 } from "../utils/meta-injector.tab1-intake-draft.jsx";
 import {
   FIELD_GROUPS, PER_PIECE_KEYS, CONTEXT_KEYS, contractForKey, isDraftEditable,
-  initialSharedFields, initialPieceFields, draftValue, draftOptions, updateDraftField,
+  initialSharedFields, initialPieceFields, hasDraftValue, draftValue, draftOptions, updateDraftField,
   mergeDraftCandidates, mergeScanIntoTab1Piece, mergeTitleParseIntoTab1State, fieldSummary, fieldReport,
-  handleScanPhoto, handleGenerateDescription, intakeRequestContext, titleParseResponseDecision
+  handleScanPhoto, handleGeoLookup, handleGenerateDescription, intakeRequestContext,
+  titleParseResponseDecision, scanResponseDecision, geoLookupResponseDecision, descriptionResponseDecision
 } from "../utils/meta-injector.tab1-bench-fields.jsx";
 
 const PROTECTED_MANUAL_STORY_TITLES = [
@@ -33,7 +33,7 @@ const PROTECTED_MANUAL_STORY_TITLES = [
 ];
 
 function isManualStoryProtectedPiece(title, pieceName) {
-  const combined = `${title || ""} ${pieceName || ""}`.toLowerCase();
+  const combined = `${title ?? ""} ${pieceName ?? ""}`.toLowerCase();
   return PROTECTED_MANUAL_STORY_TITLES.some(protectedName => combined.includes(protectedName));
 }
 
@@ -42,6 +42,24 @@ const PER_PIECE_CANONICAL_KEYS = PER_PIECE_KEYS;
 const RETIRED_TAB1_KEYS = new Set([
   "artist_notes", "bench_notes", "handcrafted_by", "primary_use"
 ]);
+
+const SHARED_TITLE_PARSE_IMPACT_KEYS = new Set([
+  "stone_family",
+  "origin_location",
+  "origin_page_handle",
+  "origin_handle",
+  "collection_name",
+  "collection_location",
+  "found_object"
+]);
+
+const GEOLOGY_FIELD_KEYS = Object.freeze(
+  FIELD_GROUPS
+    .filter(group => typeof group.drawerId === "string" && group.drawerId.startsWith("geology_"))
+    .flatMap(group => group.fields)
+    .filter(field => isDraftEditable(field))
+    .map(field => field.key)
+);
 
 const EMPTY_DEV_PREVIEW_PIECE = Object.freeze({ ...initialPieceFields(), id: "" });
 
@@ -57,9 +75,9 @@ const formatCompactDiagPreview = (val, maxLen = 110) => {
 export function NewProductIntakeTab({ fetcher }) {
   const stageFetcher = useFetcher();
   const autoFillFetcher = useFetcher();
+  const geoFetcher = useFetcher();
   const visionFetcher = useFetcher();
   const descriptionFetcher = useFetcher();
-  const descriptionTargetRef = useRef(null);
 
   const initialSharedState = initialSharedFields();
 
@@ -73,13 +91,39 @@ export function NewProductIntakeTab({ fetcher }) {
   const manualSharedEditsRef = useRef({});
   const latestPieces = useRef(pieces);
   const latestShared = useRef(sharedFields);
+  const latestActivePieceIdRef = useRef(activePieceId);
   const lastAutofilledTitle = useRef({});
+  const photoReadSeqRef = useRef({});
+  const titleToastTimerRef = useRef(null);
+
   const titleParseRevisionRef = useRef(0);
   const pendingTitleParseRef = useRef(null);
   const lastProcessedTitleParseDataRef = useRef(null);
 
+  const visionRevisionRef = useRef(0);
+  const pendingVisionRef = useRef(null);
+  const lastProcessedVisionDataRef = useRef(null);
+
+  const geoRevisionRef = useRef(0);
+  const pendingGeoRef = useRef(null);
+  const lastProcessedGeoDataRef = useRef(null);
+
+  const descRevisionRef = useRef(0);
+  const pendingDescRef = useRef(null);
+  const lastProcessedDescDataRef = useRef(null);
+
   useEffect(() => { latestPieces.current = pieces; }, [pieces]);
   useEffect(() => { latestShared.current = sharedFields; }, [sharedFields]);
+  useEffect(() => { latestActivePieceIdRef.current = activePieceId; }, [activePieceId]);
+
+  useEffect(() => {
+    return () => {
+      if (titleToastTimerRef.current) {
+        clearTimeout(titleToastTimerRef.current);
+        titleToastTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (pieces.length > 0 && (!activePieceId || !pieces.some(p => p.id === activePieceId))) {
@@ -105,12 +149,54 @@ export function NewProductIntakeTab({ fetcher }) {
 
   const statusFetcher = useFetcher();
 
+  const showTimedTitleToast = useCallback((msg, isError = false) => {
+    if (titleToastTimerRef.current) {
+      clearTimeout(titleToastTimerRef.current);
+      titleToastTimerRef.current = null;
+    }
+    setTitleToastMsg(msg);
+    setTitleToastError(isError);
+    setTitleToastActive(true);
+    titleToastTimerRef.current = setTimeout(() => {
+      setTitleToastActive(false);
+      titleToastTimerRef.current = null;
+    }, 3000);
+  }, []);
+
   const recordSharedSource = useCallback((key, source, stage) => {
     if (key) sharedRecordedSourcesRef.current[key] = { source, stage };
   }, []);
 
   const recordManualSharedEdit = useCallback((key) => {
     if (key) manualSharedEditsRef.current[key] = true;
+  }, []);
+
+  const invalidatePendingTitleParseForPiece = useCallback((pieceId) => {
+    if (pendingTitleParseRef.current && (!pieceId || pendingTitleParseRef.current.pieceId === pieceId)) {
+      titleParseRevisionRef.current += 1;
+      pendingTitleParseRef.current = null;
+    }
+  }, []);
+
+  const invalidatePendingVisionForPiece = useCallback((pieceId) => {
+    if (pendingVisionRef.current && (!pieceId || pendingVisionRef.current.pieceId === pieceId)) {
+      visionRevisionRef.current += 1;
+      pendingVisionRef.current = null;
+    }
+  }, []);
+
+  const invalidatePendingDescForPiece = useCallback((pieceId) => {
+    if (pendingDescRef.current && (!pieceId || pendingDescRef.current.pieceId === pieceId)) {
+      descRevisionRef.current += 1;
+      pendingDescRef.current = null;
+    }
+  }, []);
+
+  const invalidatePendingGeo = useCallback(() => {
+    if (pendingGeoRef.current) {
+      geoRevisionRef.current += 1;
+      pendingGeoRef.current = null;
+    }
   }, []);
 
   const isCapabilityHeldReadOnly = field => !isDraftEditable(contractForKey(field?.key || ""));
@@ -141,45 +227,176 @@ export function NewProductIntakeTab({ fetcher }) {
 
   const handlePieceChange = useCallback((id, key, value, isManual = true, sourceOverride = null, stageOverride = null) => {
     if (!id || !latestPieces.current.some(piece => piece.id === id)) return;
-    if (isManual && ["piece_name", "native_title", "canonical_title"].includes(key) && pendingTitleParseRef.current?.pieceId === id) {
-      titleParseRevisionRef.current += 1;
-      pendingTitleParseRef.current = null;
+    if (isManual) {
+      if (["piece_name", "native_title", "canonical_title"].includes(key)) {
+        invalidatePendingTitleParseForPiece(id);
+      }
+      invalidatePendingVisionForPiece(id);
+      invalidatePendingDescForPiece(id);
     }
     setPieces(previous => previous.map(piece => piece.id !== id ? piece : updateDraftField(
       piece, key, value, isManual, sourceOverride || (isManual ? "Manual" : "System"),
       stageOverride || (isManual ? "Tab1BenchEdit" : "Tab1Intake")
     )));
-  }, []);
+  }, [invalidatePendingTitleParseForPiece, invalidatePendingVisionForPiece, invalidatePendingDescForPiece]);
 
   const handleSharedFieldChange = useCallback((key, value, source = "Manual", stage = "Tab1SharedBatchEdit") => {
-    if (!CONTEXT_KEYS.has(key) && !isDraftEditable(contractForKey(key))) return;
-    if (source === "Manual") recordManualSharedEdit(key);
-    recordSharedSource(key, source, stage);
-    setSharedFields(previous => ({ ...previous, [key]: value }));
-  }, [recordManualSharedEdit, recordSharedSource]);
+    const contract = contractForKey(key);
+    const normalizedKey = contract ? (contract.namespace === "custom" ? contract.key : contract.destinationKey) : key;
+    if (!CONTEXT_KEYS.has(normalizedKey) && !isDraftEditable(contract)) return;
+    if (source === "Manual") {
+      recordManualSharedEdit(normalizedKey);
+      invalidatePendingDescForPiece(null);
+      invalidatePendingVisionForPiece(null);
+      if (SHARED_TITLE_PARSE_IMPACT_KEYS.has(normalizedKey)) {
+        invalidatePendingTitleParseForPiece(null);
+      }
+      if (normalizedKey === "stone_family") {
+        invalidatePendingGeo();
+      }
+      const currentActiveId = latestActivePieceIdRef.current || latestPieces.current[0]?.id || "";
+      if (currentActiveId && !PER_PIECE_KEYS.has(normalizedKey)) {
+        setPieces(previous => previous.map(piece => {
+          if (piece.id !== currentActiveId) return piece;
+          const isPieceLockedOnKey = Boolean(
+            piece.manualPieceEdits?.[normalizedKey] ||
+            piece.manualPieceEdits?.[`custom.${normalizedKey}`]
+          );
+          if (isPieceLockedOnKey || !hasDraftValue(piece[normalizedKey])) return piece;
+          const nextRecorded = { ...(piece.recordedSources || {}) };
+          delete nextRecorded[normalizedKey];
+          return { ...piece, [normalizedKey]: "", recordedSources: nextRecorded };
+        }));
+      }
+    }
+    recordSharedSource(normalizedKey, source, stage);
+    setSharedFields(previous => ({ ...previous, [normalizedKey]: value }));
+  }, [
+    recordManualSharedEdit,
+    recordSharedSource,
+    invalidatePendingDescForPiece,
+    invalidatePendingVisionForPiece,
+    invalidatePendingTitleParseForPiece,
+    invalidatePendingGeo
+  ]);
 
   const handleStoneFamilyChange = useCallback((value) => {
-    handleSharedFieldChange("stone_family", value);
-  }, [handleSharedFieldChange]);
+    const prevFamily = String(latestShared.current.stone_family ?? "").trim();
+    const trimmed = String(value ?? "").trim();
+    const didChangeFamily = prevFamily !== trimmed;
 
-  const handleScanGeminiPhotos = useCallback((piece) => {
-    if (!piece || (!piece.imageBase64 && !piece.photoFiles?.[0])) {
+    recordManualSharedEdit("stone_family");
+    recordSharedSource("stone_family", "Manual", "Tab1SharedBatchEdit");
+    invalidatePendingDescForPiece(null);
+    invalidatePendingVisionForPiece(null);
+    invalidatePendingTitleParseForPiece(null);
+
+    setSharedFields(previous => {
+      const nextShared = { ...previous, stone_family: value };
+      if (didChangeFamily) {
+        GEOLOGY_FIELD_KEYS.forEach(gKey => {
+          if (!manualSharedEditsRef.current[gKey] && !manualSharedEditsRef.current[`custom.${gKey}`]) {
+            nextShared[gKey] = "";
+            delete sharedRecordedSourcesRef.current[gKey];
+          }
+        });
+      }
+      return nextShared;
+    });
+
+    const currentActiveId = latestActivePieceIdRef.current || latestPieces.current[0]?.id || "";
+    if (currentActiveId) {
+      setPieces(previous => previous.map(piece => {
+        if (piece.id !== currentActiveId) return piece;
+        if (piece.manualPieceEdits?.stone_family || piece.manualPieceEdits?.["custom.stone_family"]) {
+          return piece;
+        }
+        let changed = false;
+        const nextPiece = { ...piece };
+        const nextSources = { ...(piece.recordedSources || {}) };
+        if (hasDraftValue(nextPiece.stone_family)) {
+          nextPiece.stone_family = "";
+          delete nextSources.stone_family;
+          changed = true;
+        }
+        if (didChangeFamily) {
+          GEOLOGY_FIELD_KEYS.forEach(gKey => {
+            if (!piece.manualPieceEdits?.[gKey] && !piece.manualPieceEdits?.[`custom.${gKey}`] && hasDraftValue(nextPiece[gKey])) {
+              nextPiece[gKey] = "";
+              delete nextSources[gKey];
+              changed = true;
+            }
+          });
+        }
+        if (!changed) return piece;
+        nextPiece.recordedSources = nextSources;
+        return nextPiece;
+      }));
+    }
+
+    const nextRevision = ++geoRevisionRef.current;
+    pendingGeoRef.current = null;
+    if (!trimmed) return;
+    const requestId = `t1geo_${Date.now()}_${nextRevision}`;
+    pendingGeoRef.current = { requestId, draftRevision: nextRevision, stoneFamily: trimmed };
+    setErrorMessage("");
+    handleGeoLookup({
+      stoneFamily: trimmed,
+      geoFetcher,
+      requestId,
+      draftRevision: nextRevision
+    });
+  }, [
+    geoFetcher,
+    recordManualSharedEdit,
+    recordSharedSource,
+    invalidatePendingDescForPiece,
+    invalidatePendingVisionForPiece,
+    invalidatePendingTitleParseForPiece
+  ]);
+
+  const startPieceVisionScan = useCallback((piece, intent) => {
+    const currentPiece = (piece?.id && latestPieces.current.find(p => p.id === piece.id)) || piece;
+    if (!currentPiece || (!currentPiece.imageBase64 && !currentPiece.photoFiles?.[0])) {
       setErrorMessage("Choose a photo before scanning.");
       return;
     }
+    const nextRevision = ++visionRevisionRef.current;
+    const prefix = intent === "fullRescan" ? "t1rescan" : "t1scan";
+    const requestId = `${prefix}_${Date.now()}_${nextRevision}`;
+    pendingVisionRef.current = { requestId, draftRevision: nextRevision, pieceId: currentPiece.id, intent };
+    setLastScannedPieceId(currentPiece.id);
+    setErrorMessage("");
+    setPieces(previous => previous.map(p => p.id !== currentPiece.id || !p.scanError ? p : { ...p, scanError: "" }));
     handleScanPhoto({
-      piece,
-      updatePiece: (pid, key, value) => handlePieceChange(pid, key, value, false, "Gemini / Vision", "visionScan"),
+      piece: currentPiece,
+      sharedFields: latestShared.current,
       visionFetcher,
       setErrorMessage,
-      sharedFields: latestShared.current,
-      manualSharedEdits: manualSharedEditsRef.current
+      intent,
+      manualSharedEdits: manualSharedEditsRef.current,
+      requestId,
+      draftRevision: nextRevision,
+      isRequestActive: () =>
+        pendingVisionRef.current?.requestId === requestId &&
+        visionRevisionRef.current === nextRevision &&
+        latestPieces.current.some(p => p.id === currentPiece.id),
+      onReadError: () => {
+        if (pendingVisionRef.current?.requestId === requestId) {
+          visionRevisionRef.current += 1;
+          pendingVisionRef.current = null;
+        }
+      }
     });
-  }, [visionFetcher, handlePieceChange]);
+  }, [visionFetcher]);
+
+  const handleScanGeminiPhotos = useCallback((piece) => {
+    startPieceVisionScan(piece, "visionScan");
+  }, [startPieceVisionScan]);
 
   const handleFullRescan = useCallback((piece) => {
-    handleScanPhoto({ piece, sharedFields: latestShared.current, visionFetcher, setErrorMessage, intent: "fullRescan", manualSharedEdits: manualSharedEditsRef.current });
-  }, [visionFetcher]);
+    startPieceVisionScan(piece, "fullRescan");
+  }, [startPieceVisionScan]);
 
   const handlePieceNameBlur = useCallback((id, value) => {
     const evalResult = evaluateThreePartSeedBlur(value, lastAutofilledTitle.current[id] || "");
@@ -214,33 +431,52 @@ export function NewProductIntakeTab({ fetcher }) {
         if (!["intent", "pieceId", "pieceName", "requestId", "draftRevision"].includes(key)) formData.set(key, String(fieldValue));
       });
       autoFillFetcher.submit(formData, { method: "post", action: "/app/meta-injector-autofill" });
-      setTitleToastMsg("Title parse requested. Nothing saved.");
-      setTitleToastError(false);
-      setTitleToastActive(true);
+      showTimedTitleToast("Title parse requested. Nothing saved.", false);
     } catch {
       pendingTitleParseRef.current = null;
       setErrorMessage("The title request could not be submitted. Your full title was preserved. Nothing was saved.");
     }
-  }, [autoFillFetcher]);
+  }, [autoFillFetcher, showTimedTitleToast]);
 
   const handleTopDropZoneDrop = useCallback((dropFiles) => {
+    if (!Array.isArray(dropFiles) || dropFiles.length === 0) return;
+    const firstPiece = latestPieces.current[0];
+    if (firstPiece?.id) {
+      invalidatePendingVisionForPiece(firstPiece.id);
+    }
     setPhotoFiles(prev => {
       const combined = [...prev, ...dropFiles];
       const capped = combined.slice(0, 5);
       setPhotoPreviewUrls(capped.map(f => URL.createObjectURL(f)));
       return capped;
     });
-    setPieces(prev => prev.map((p, i) => {
-      let updated = { ...p };
-      (i === 0) && (() => {
-        const combined = [...p.photoFiles, ...dropFiles];
-        const capped = combined.slice(0, 5);
-        updated.photoFiles = capped;
-        updated.photoPreviewUrls = capped.map(f => URL.createObjectURL(f));
-      })();
-      return updated;
+    if (!firstPiece?.id) return;
+    const firstId = firstPiece.id;
+    const seq = (photoReadSeqRef.current[firstId] || 0) + 1;
+    photoReadSeqRef.current[firstId] = seq;
+    const combinedPieceFiles = [...(firstPiece.photoFiles || []), ...dropFiles].slice(0, 5);
+    const previewUrls = combinedPieceFiles.map(f => URL.createObjectURL(f));
+    const leadFile = combinedPieceFiles[0] || null;
+    setPieces(prev => prev.map((p, i) => i !== 0 ? p : {
+      ...p,
+      photoFiles: combinedPieceFiles,
+      photos: combinedPieceFiles,
+      photoPreviewUrls: previewUrls,
+      imageMimeType: leadFile ? (leadFile.type || "image/jpeg") : "",
+      imageBase64: leadFile ? p.imageBase64 : "",
+      scanError: ""
     }));
-  }, []);
+    if (leadFile) {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        if (photoReadSeqRef.current[firstId] !== seq) return;
+        const rawResult = typeof reader.result === "string" ? reader.result : "";
+        const base64String = rawResult.replace("data:", "").replace(/^.+,/, "");
+        handlePieceChange(firstId, "imageBase64", base64String, false);
+      };
+      reader.readAsDataURL(leadFile);
+    }
+  }, [handlePieceChange, invalidatePendingVisionForPiece]);
 
   const handleRemoveTopPhoto = useCallback((index) => {
     setPhotoFiles(prev => {
@@ -251,69 +487,86 @@ export function NewProductIntakeTab({ fetcher }) {
   }, []);
 
   const handleDropZoneDrop = useCallback((id, dropFiles) => {
-    setPieces(prev => prev.map(p => {
-      let updated = { ...p };
-      (p.id === id) && (() => {
-        const combined = [...p.photoFiles, ...dropFiles];
-        const capped = combined.slice(0, 5);
-        updated.photoFiles = capped;
-        updated.photos = capped;
-        updated.photoPreviewUrls = capped.map(f => URL.createObjectURL(f));
-        if (capped.length > 0) {
-          updated.imageMimeType = capped[0].type;
-          const reader = new FileReader();
-          reader.onloadend = () => {
-            const base64String = reader.result.replace("data:", "").replace(/^.+,/, "");
-            handlePieceChange(id, "imageBase64", base64String, false);
-          };
-          reader.readAsDataURL(capped[0]);
-        } else {
-          updated.imageBase64 = "";
-          updated.imageMimeType = "";
-        }
-      })();
-      return updated;
+    if (!id || !Array.isArray(dropFiles) || dropFiles.length === 0) return;
+    const targetPiece = latestPieces.current.find(p => p.id === id);
+    if (!targetPiece) return;
+    invalidatePendingVisionForPiece(id);
+    const seq = (photoReadSeqRef.current[id] || 0) + 1;
+    photoReadSeqRef.current[id] = seq;
+    const combined = [...(targetPiece.photoFiles || []), ...dropFiles];
+    const capped = combined.slice(0, 5);
+    const previewUrls = capped.map(f => URL.createObjectURL(f));
+    const leadFile = capped[0] || null;
+
+    setPieces(prev => prev.map(p => p.id !== id ? p : {
+      ...p,
+      photoFiles: capped,
+      photos: capped,
+      photoPreviewUrls: previewUrls,
+      imageMimeType: leadFile ? (leadFile.type || "image/jpeg") : "",
+      imageBase64: leadFile ? p.imageBase64 : "",
+      scanError: ""
     }));
-  }, [handlePieceChange]);
+
+    if (leadFile) {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        if (photoReadSeqRef.current[id] !== seq) return;
+        const rawResult = typeof reader.result === "string" ? reader.result : "";
+        const base64String = rawResult.replace("data:", "").replace(/^.+,/, "");
+        handlePieceChange(id, "imageBase64", base64String, false);
+      };
+      reader.readAsDataURL(leadFile);
+    }
+  }, [handlePieceChange, invalidatePendingVisionForPiece]);
 
   const handleRemoveRowPhoto = useCallback((id, index) => {
-    setPieces(prev => prev.map(p => {
-      let updated = { ...p };
-      (p.id === id) && (() => {
-        const filtered = p.photoFiles.filter((_, i) => i !== index);
-        updated.photoFiles = filtered;
-        updated.photos = filtered;
-        updated.photoPreviewUrls = filtered.map(f => URL.createObjectURL(f));
-        if (filtered.length > 0) {
-          updated.imageMimeType = filtered[0].type;
-          const reader = new FileReader();
-          reader.onloadend = () => {
-            const base64String = reader.result.replace("data:", "").replace(/^.+,/, "");
-            handlePieceChange(id, "imageBase64", base64String, false);
-          };
-          reader.readAsDataURL(filtered[0]);
-        } else {
-          updated.imageBase64 = "";
-          updated.imageMimeType = "";
-        }
-      })();
-      return updated;
+    if (!id) return;
+    const targetPiece = latestPieces.current.find(p => p.id === id);
+    if (!targetPiece) return;
+    invalidatePendingVisionForPiece(id);
+    const seq = (photoReadSeqRef.current[id] || 0) + 1;
+    photoReadSeqRef.current[id] = seq;
+    const filtered = (targetPiece.photoFiles || []).filter((_, i) => i !== index);
+    const previewUrls = filtered.map(f => URL.createObjectURL(f));
+    const leadFile = filtered[0] || null;
+
+    setPieces(prev => prev.map(p => p.id !== id ? p : {
+      ...p,
+      photoFiles: filtered,
+      photos: filtered,
+      photoPreviewUrls: previewUrls,
+      imageMimeType: leadFile ? (leadFile.type || "image/jpeg") : "",
+      imageBase64: "",
+      scanError: ""
     }));
-  }, [handlePieceChange]);
+
+    if (leadFile) {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        if (photoReadSeqRef.current[id] !== seq) return;
+        const rawResult = typeof reader.result === "string" ? reader.result : "";
+        const base64String = rawResult.replace("data:", "").replace(/^.+,/, "");
+        handlePieceChange(id, "imageBase64", base64String, false);
+      };
+      reader.readAsDataURL(leadFile);
+    }
+  }, [handlePieceChange, invalidatePendingVisionForPiece]);
 
   const handleAddRow = useCallback(() => {
     const newPiece = makeInitialPieceState(`_${Math.random().toString(36).slice(2, 7)}`);
     setPieces(prev => [...prev, newPiece]);
     setActivePieceId(newPiece.id);
-  }, []);
+  }, [makeInitialPieceState]);
 
   const handleRemoveRow = useCallback((id) => {
-    if (pendingTitleParseRef.current && pendingTitleParseRef.current.pieceId === id) {
-      titleParseRevisionRef.current += 1;
-      pendingTitleParseRef.current = null;
-    }
+    invalidatePendingTitleParseForPiece(id);
+    invalidatePendingVisionForPiece(id);
+    invalidatePendingDescForPiece(id);
+    photoReadSeqRef.current[id] = (photoReadSeqRef.current[id] || 0) + 1;
+    delete lastAutofilledTitle.current[id];
     setPieces(prev => prev.filter(p => p.id !== id));
-  }, []);
+  }, [invalidatePendingTitleParseForPiece, invalidatePendingVisionForPiece, invalidatePendingDescForPiece]);
 
   const validSelectedPiece =
     pieces.find(p => p.id === activePieceId) ||
@@ -338,16 +591,22 @@ export function NewProductIntakeTab({ fetcher }) {
     setErrorMessage("");
     titleParseRevisionRef.current += 1;
     pendingTitleParseRef.current = null;
+    visionRevisionRef.current += 1;
+    pendingVisionRef.current = null;
+    geoRevisionRef.current += 1;
+    pendingGeoRef.current = null;
+    descRevisionRef.current += 1;
+    pendingDescRef.current = null;
+    photoReadSeqRef.current = {};
     const freshPiece = makeInitialPieceState();
     setPieces([freshPiece]);
     setActivePieceId(freshPiece.id);
     setPhotoFiles([]);
     setPhotoPreviewUrls([]);
     setGeneratedDescription("");
-    descriptionTargetRef.current = null;
     setLastScannedPieceId(null);
     lastAutofilledTitle.current = {};
-  }, []);
+  }, [makeInitialPieceState]);
 
   useEffect(() => {
     const isIdle = fetcher.state === "idle";
@@ -366,7 +625,7 @@ export function NewProductIntakeTab({ fetcher }) {
 
       (isCreate && isSuccess) && (() => {
         if (fetcher.data.productId && pieces.length > 0) {
-          setPieces(prev => prev.map((p, i) => 
+          setPieces(prev => prev.map((p, i) =>
             (p.id === activePieceId || (!activePieceId && i === 0))
               ? { ...p, productId: fetcher.data.productId, status: "DRAFT" }
               : p
@@ -380,9 +639,9 @@ export function NewProductIntakeTab({ fetcher }) {
         const errStr =
           fetcher.data.error ||
           fetcher.data.message ||
-          ( !hasVerifiedCreateEvidence
-              ? "Product creation did not complete: backend returned no created product ID."
-              : "An error occurred during product creation." );
+          (!hasVerifiedCreateEvidence
+            ? "Product creation did not complete: backend returned no created product ID."
+            : "An error occurred during product creation.");
         setErrorMessage(errStr);
         setStatusMessage("");
       })();
@@ -394,10 +653,14 @@ export function NewProductIntakeTab({ fetcher }) {
   useEffect(() => {
     if (visionFetcher.state !== "idle" || !visionFetcher.data) return;
     const data = visionFetcher.data;
-    if (!["visionScan", "fullRescan"].includes(data.intent)) return;
-    const pieceId = data.tab2Data?.pieceId || data.pieceId || visionFetcher.formData?.get("pieceId");
-    if (!pieceId || !latestPieces.current.some(piece => piece.id === pieceId)) return;
-    if (data.success !== true) {
+    if (lastProcessedVisionDataRef.current === data) return;
+    const pending = pendingVisionRef.current;
+    const decision = scanResponseDecision(data, pending, visionRevisionRef.current, latestPieces.current);
+    if (decision === "ignore") return;
+    lastProcessedVisionDataRef.current = data;
+    pendingVisionRef.current = null;
+    const pieceId = pending.pieceId;
+    if (decision === "error") {
       setPieces(previous => previous.map(piece => piece.id !== pieceId ? piece : {
         ...piece, scanError: data.error || data.message || "Scan failed. Nothing was saved."
       }));
@@ -408,15 +671,36 @@ export function NewProductIntakeTab({ fetcher }) {
       if (piece.id !== pieceId) return piece;
       const merged = mergeScanIntoTab1Piece({
         piece, sharedFields: latestShared.current, data: fields,
-        stage: data.intent, manualSharedEdits: manualSharedEditsRef.current
+        stage: pending.intent || data.intent, manualSharedEdits: manualSharedEditsRef.current
       });
-      return { ...merged, scanError: "", descriptionSuggestion: fields.generated_description || fields.description || piece.descriptionSuggestion || "" };
+      const incomingSuggestion = hasDraftValue(fields.generated_description)
+        ? String(fields.generated_description)
+        : (hasDraftValue(fields.description) ? String(fields.description) : "");
+      const preserveCurrentSuggestion = Boolean(
+        piece.manualPieceEdits?.descriptionSuggestion ||
+        hasDraftValue(piece.descriptionSuggestion)
+      );
+      const nextSuggestion = preserveCurrentSuggestion
+        ? piece.descriptionSuggestion
+        : incomingSuggestion;
+      return { ...merged, scanError: "", descriptionSuggestion: nextSuggestion };
     }));
   }, [visionFetcher.state, visionFetcher.data]);
 
   useEffect(() => {
-    if (autoFillFetcher.state !== "idle" || !autoFillFetcher.data?.geoFields) return;
-    const geo = autoFillFetcher.data.geoFields;
+    if (geoFetcher.state !== "idle" || !geoFetcher.data) return;
+    const data = geoFetcher.data;
+    if (lastProcessedGeoDataRef.current === data) return;
+    const pending = pendingGeoRef.current;
+    const decision = geoLookupResponseDecision(data, pending, geoRevisionRef.current);
+    if (decision === "ignore") return;
+    lastProcessedGeoDataRef.current = data;
+    pendingGeoRef.current = null;
+    if (decision === "error") {
+      setErrorMessage(data.error || data.message || "Geology lookup failed. Nothing was saved.");
+      return;
+    }
+    const geo = data.geoFields;
     if (geo.geoSource === "none") return;
     const fields = { ...geo, mohs_hardness: geo.mohs_hardness ?? geo.hardness, fracture_pattern: geo.fracture_pattern ?? geo.fracture };
     setSharedFields(previous => {
@@ -425,7 +709,7 @@ export function NewProductIntakeTab({ fetcher }) {
       return merged.next;
     });
     setGeoToast(true);
-  }, [autoFillFetcher.state, autoFillFetcher.data, recordSharedSource]);
+  }, [geoFetcher.state, geoFetcher.data, recordSharedSource]);
 
   useEffect(() => {
     if (autoFillFetcher.state !== "idle" || !autoFillFetcher.data) return;
@@ -441,6 +725,7 @@ export function NewProductIntakeTab({ fetcher }) {
       return;
     }
     const currentPiece = latestPieces.current.find(piece => piece.id === pending.pieceId);
+    if (!currentPiece) return;
     const parsed = data.titleParse;
     const merged = mergeTitleParseIntoTab1State({
       parsed, sharedFields: latestShared.current, piece: currentPiece,
@@ -456,8 +741,11 @@ export function NewProductIntakeTab({ fetcher }) {
         manualSharedEdits: manualSharedEditsRef.current,
         manualPieceEdits: piece.manualPieceEdits || {}
       }).nextPiece;
+      const resolvedPieceId = hasDraftValue(pending.extractedPieceId)
+        ? String(pending.extractedPieceId)
+        : piece.piece_name;
       return {
-        ...row, piece_name: pending.extractedPieceId || piece.piece_name,
+        ...row, piece_name: resolvedPieceId,
         recordedSources: {
           ...(row.recordedSources || {}),
           piece_name: { source: "Derived (3-Part Seed)", stage: "titleParseSuccess" }
@@ -466,24 +754,32 @@ export function NewProductIntakeTab({ fetcher }) {
     }));
     lastAutofilledTitle.current[pending.pieceId] = pending.seedString;
     setErrorMessage("");
-    setTitleToastMsg("Title parsed, proposals ready for review. Nothing saved.");
-    setTitleToastError(false);
-    setTitleToastActive(true);
-    setTimeout(() => setTitleToastActive(false), 3000);
-  }, [autoFillFetcher.state, autoFillFetcher.data, recordSharedSource]);
+    showTimedTitleToast("Title parsed, proposals ready for review. Nothing saved.", false);
+  }, [autoFillFetcher.state, autoFillFetcher.data, recordSharedSource, showTimedTitleToast]);
 
   useEffect(() => {
     if (descriptionFetcher.state !== "idle" || !descriptionFetcher.data) return;
     const data = descriptionFetcher.data;
-    if (data.intent !== "generateDescription") return;
-    if (data.success !== true) {
+    if (lastProcessedDescDataRef.current === data) return;
+    const pending = pendingDescRef.current;
+    const decision = descriptionResponseDecision(data, pending, descRevisionRef.current, latestPieces.current);
+    if (decision === "ignore") return;
+    lastProcessedDescDataRef.current = data;
+    pendingDescRef.current = null;
+    if (decision === "error") {
       setErrorMessage(data.error || data.message || "Description generation failed. Nothing was saved.");
       return;
     }
-    const targetId = data.pieceId || descriptionTargetRef.current;
-    if (!targetId) return;
-    setPieces(previous => previous.map(piece => piece.id !== targetId ? piece : {
-      ...piece, descriptionSuggestion: data.generated_description || ""
+    const targetId = pending.pieceId;
+    setPieces(previous => previous.map(piece => {
+      if (piece.id !== targetId) return piece;
+      const nextManualEdits = { ...(piece.manualPieceEdits || {}) };
+      delete nextManualEdits.descriptionSuggestion;
+      return {
+        ...piece,
+        manualPieceEdits: nextManualEdits,
+        descriptionSuggestion: hasDraftValue(data.generated_description) ? String(data.generated_description) : ""
+      };
     }));
   }, [descriptionFetcher.state, descriptionFetcher.data]);
 
@@ -498,7 +794,7 @@ export function NewProductIntakeTab({ fetcher }) {
   (fetcher.state !== "idle" && fetcher.formData?.get("intent") === "createProduct") && (isSubmitting = true);
 
   let isDescLoading = false;
-  (descriptionFetcher.state !== "idle") && (isDescLoading = true);
+  (descriptionFetcher.state !== "idle" && pendingDescRef.current !== null) && (isDescLoading = true);
 
   const renderLabel = (text, key, val) => {
     const status = getFieldStatus(key, val, { primary_use: sharedFields.primary_use });
@@ -518,11 +814,11 @@ export function NewProductIntakeTab({ fetcher }) {
   };
 
   const filteredPieces = pieces.filter(piece =>
-    (piece.piece_name || "").toLowerCase().includes(searchQuery.toLowerCase()) ||
-    (piece.canonical_title || "").toLowerCase().includes(searchQuery.toLowerCase())
+    String(piece.piece_name ?? "").toLowerCase().includes(searchQuery.toLowerCase()) ||
+    String(piece.canonical_title ?? "").toLowerCase().includes(searchQuery.toLowerCase())
   );
 
-  const currentWordCount = (selectedPieceForTemplate?.native_description || "").trim().split(/\s+/).filter(Boolean).length;
+  const currentWordCount = String(selectedPieceForTemplate?.native_description ?? "").trim().split(/\s+/).filter(Boolean).length;
   const wordCountTone = currentWordCount > 100 ? "critical" : "subdued";
 
   const formatValue = (val) => {
@@ -535,18 +831,8 @@ export function NewProductIntakeTab({ fetcher }) {
 
   // ============================================================================
   // UNIFIED TAB 1 TEMPLATE ROW-DESCRIPTOR & AUDIT COUNT PIPELINE
-  // Builds the exact rendered row descriptors for all 10 PRODUCT_TEMPLATE_GROUPS
-  // on the active piece so UI rendering and computeTemplateAuditCounts share the
-  // identical array.
-  //
-  // Image-Alt Accounting for Tab 1 (Pre-Creation Intake):
-  // - Local/staged uploads do not have Shopify MediaImage GIDs prior to product creation;
-  //   we never fabricate MediaImage GIDs.
-  // - When the active piece has at least 1 uploaded/staged photo, Tab 1 supports a single
-  //   per-piece image alt control (sent as payload.alt_text on createProduct), which is
-  //   counted as 1 active media control (`native_image_alts_active_piece_media_1`).
-  // - When the active piece has 0 photos (or no valid piece is selected), Tab 1 renders
-  //   1 explicit non-writable zero-image placeholder (`native_image_alt`).
+  // Builds the exact rendered row descriptors for all 15 BENCH_V2_DRAWER_GROUPS
+  // on the active piece so UI rendering and fieldSummary share the identical array.
   // ============================================================================
   const activePiecePhotoCount = selectedPieceForTemplate?.photoFiles?.length || 0;
   const templateGroupRenderModels = FIELD_GROUPS.map(group => ({
@@ -561,8 +847,17 @@ export function NewProductIntakeTab({ fetcher }) {
     const value = typeof raw === "string" ? raw : String(raw ?? "");
     const onChange = next => {
       if (!editable) return;
-      if (PER_PIECE_KEYS.has(field.key)) handlePieceChange(selectedPieceForTemplate.id, field.key, next, true);
-      else handleSharedFieldChange(field.key, next);
+      if (field.key === "stone_family") {
+        handleStoneFamilyChange(next);
+      } else if (
+        PER_PIECE_KEYS.has(field.key) ||
+        hasDraftValue(selectedPieceForTemplate?.[field.key]) ||
+        Boolean(selectedPieceForTemplate?.manualPieceEdits?.[field.key])
+      ) {
+        handlePieceChange(selectedPieceForTemplate.id, field.key, next, true);
+      } else {
+        handleSharedFieldChange(field.key, next);
+      }
     };
     const detail = field.namespace === "shopify"
       ? "Reference selection requires verified definitions, category eligibility and matching Metaobject IDs. No text-to-reference substitution."
@@ -600,6 +895,10 @@ export function NewProductIntakeTab({ fetcher }) {
       </div>
     );
   };
+
+  const activePieceDisplayLabel = hasDraftValue(selectedPieceForTemplate.piece_name)
+    ? String(selectedPieceForTemplate.piece_name)
+    : selectedPieceForTemplate.id;
 
   return (
     <Frame>
@@ -656,8 +955,8 @@ export function NewProductIntakeTab({ fetcher }) {
               {filteredPieces.map((piece) => {
                 let isScanning = false;
                 (stageFetcher.state !== "idle" && stageFetcher.formData?.get("pieceId") === piece.id) && (isScanning = true);
-                (visionFetcher.state !== "idle" && visionFetcher.formData?.get("pieceId") === piece.id) && (isScanning = true);
-                (autoFillFetcher.state !== "idle" && autoFillFetcher.formData?.get("pieceId") === piece.id) && (isScanning = true);
+                (visionFetcher.state !== "idle" && pendingVisionRef.current?.pieceId === piece.id) && (isScanning = true);
+                (autoFillFetcher.state !== "idle" && pendingTitleParseRef.current?.pieceId === piece.id) && (isScanning = true);
                 (piece.isUploading) && (isScanning = true);
 
                 let hasScanError = false;
@@ -669,12 +968,13 @@ export function NewProductIntakeTab({ fetcher }) {
                 let disableScan = !hasPhotos;
 
                 let rowTopDotColor = hasPhotos ? "#2E7D32" : "#C62828";
-                const rowDescDotColor = piece.native_description ? "#2E7D32" : "#C62828";
+                const rowDescDotColor = hasDraftValue(piece.native_description) ? "#2E7D32" : "#C62828";
 
                 const isStatusUpdating = statusFetcher.state !== "idle" && statusFetcher.formData?.get("pieceId") === piece.productId;
                 const statusButtonLabel = piece.status === "ACTIVE" ? "Move to Draft" : "Publish";
                 const isSelectedPiece = piece.id === selectedPieceForTemplate.id;
-                const pieceWordCount = (piece.native_description || "").trim().split(/\s+/).filter(Boolean).length;
+                const pieceWordCount = String(piece.native_description ?? "").trim().split(/\s+/).filter(Boolean).length;
+                const displayNativeTitle = hasDraftValue(piece.native_title) ? String(piece.native_title) : String(piece.canonical_title ?? "");
 
                 return (
                   <div
@@ -694,9 +994,9 @@ export function NewProductIntakeTab({ fetcher }) {
                       <Badge tone={isSelectedPiece ? "success" : "info"}>
                         {isSelectedPiece ? "Active Piece in Template Below" : "Click to Inspect in Template Below"}
                       </Badge>
-                      {piece.canonical_title && (
+                      {hasDraftValue(piece.canonical_title) && (
                         <Text as="span" variant="bodySm" tone="subdued">
-                          Assembled Title: <strong>{piece.canonical_title}</strong>
+                          Assembled Title: <strong>{String(piece.canonical_title)}</strong>
                         </Text>
                       )}
                     </div>
@@ -705,7 +1005,7 @@ export function NewProductIntakeTab({ fetcher }) {
                       <div style={{ flexGrow: 1, minHeight: "54px", minWidth: "260px" }}>
                         <TextField
                           label={renderLabel("Piece Name (Human Identifier or 3-Part Title Seed)", "piece_name", piece.piece_name)}
-                          value={piece.piece_name}
+                          value={String(piece.piece_name ?? "")}
                           onChange={(v) => handlePieceChange(piece.id, "piece_name", v, true)}
                           onBlur={event => handlePieceNameBlur(piece.id, event?.target?.value ?? piece.piece_name)}
                           autoComplete="off"
@@ -719,8 +1019,8 @@ export function NewProductIntakeTab({ fetcher }) {
 
                       <div style={{ flexGrow: 1, minHeight: "54px", minWidth: "260px" }}>
                         <TextField
-                          label={renderLabel("Native Product Title (Explicit Override)", "native_title", piece.canonical_title || piece.native_title)}
-                          value={piece.canonical_title || piece.native_title || ""}
+                          label={renderLabel("Native Product Title (Explicit Override)", "native_title", displayNativeTitle)}
+                          value={displayNativeTitle}
                           onChange={(v) => handlePieceChange(piece.id, "canonical_title", v, true)}
                           autoComplete="off"
                           placeholder="Leave blank to assemble from Stone - Origin - Piece Name"
@@ -762,15 +1062,15 @@ export function NewProductIntakeTab({ fetcher }) {
                       <Text variant="headingMd" as="h3" fontWeight="bold">Product Photos</Text>
                     </div>
 
-                    <DropZone 
-                      accept="image/jpeg, image/png, image/gif" 
-                      type="image" 
-                      allowMultiple 
+                    <DropZone
+                      accept="image/jpeg, image/png, image/gif"
+                      type="image"
+                      allowMultiple
                       onDrop={(_dropFiles, acceptedFiles) => handleDropZoneDrop(piece.id, acceptedFiles)}
                     >
                       <DropZone.FileUpload actionTitle="Drop photos here or click to upload" />
                     </DropZone>
-                    
+
                     {hasPhotos && (
                       <div style={{ display: "flex", gap: "16px", marginTop: "12px", flexWrap: "wrap", paddingTop: "8px", paddingRight: "8px" }}>
                         {piece.photoPreviewUrls.map((url, i) => (
@@ -805,7 +1105,7 @@ export function NewProductIntakeTab({ fetcher }) {
                         ))}
                       </div>
                     )}
-                    
+
                     <Text as="p" style={{ fontSize: "14px", marginTop: "4px", color: "#6d7175" }}>
                       {piece.photoFiles.length} of 5 photos
                     </Text>
@@ -823,7 +1123,7 @@ export function NewProductIntakeTab({ fetcher }) {
                         variant="primary"
                         tone="success"
                         onClick={() => handleFullRescan(piece)}
-                        loading={isScanning && visionFetcher.formData?.get("intent") === "fullRescan"}
+                        loading={isScanning && pendingVisionRef.current?.intent === "fullRescan"}
                         disabled={disableScan}
                       >
                         Full Rescan
@@ -845,7 +1145,7 @@ export function NewProductIntakeTab({ fetcher }) {
                             </Text>
                           </div>
                         }
-                        value={piece.native_description || ""}
+                        value={String(piece.native_description ?? "")}
                         onChange={(v) => handlePieceChange(piece.id, "native_description", v, true)}
                         multiline={6}
                         autoComplete="off"
@@ -855,15 +1155,15 @@ export function NewProductIntakeTab({ fetcher }) {
 
                     <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "16px", marginTop: "8px" }}>
                       <TextField
-                        label={renderLabel("Native SEO Title", "native_seo_title", piece.seo_title)}
-                        value={piece.native_seo_title || ""}
+                        label={renderLabel("Native SEO Title", "native_seo_title", piece.native_seo_title)}
+                        value={String(piece.native_seo_title ?? "")}
                         onChange={(v) => handlePieceChange(piece.id, "native_seo_title", v, true)}
                         autoComplete="off"
                         placeholder="Keyword-rich title for Google..."
                       />
                       <TextField
                         label={renderLabel("Native SEO Description (Under 160 chars)", "native_seo_description", piece.native_seo_description)}
-                        value={piece.native_seo_description}
+                        value={String(piece.native_seo_description ?? "")}
                         onChange={(v) => handlePieceChange(piece.id, "native_seo_description", v, true)}
                         autoComplete="off"
                         placeholder="Poetic, spare, story-driven under 160 chars..."
@@ -872,42 +1172,45 @@ export function NewProductIntakeTab({ fetcher }) {
 
                     <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "16px", marginTop: "8px" }}>
                       <TextField
-                        label={renderLabel("Native Price", "native_price", piece.price)}
-                        value={piece.native_price || ""}
+                        label={renderLabel("Native Price", "native_price", piece.native_price)}
+                        value={String(piece.native_price ?? "")}
                         onChange={(v) => handlePieceChange(piece.id, "native_price", v, true)}
                         autoComplete="off"
                         placeholder="e.g. 45.00"
                       />
                       <TextField
                         label={renderLabel("Stone Weight (grams)", "weight_grams", piece.weight_grams)}
-                        value={piece.weight_grams}
+                        value={String(piece.weight_grams ?? "")}
                         onChange={(v) => handlePieceChange(piece.id, "weight_grams", v, true)}
                         autoComplete="off"
                         placeholder="e.g. 14.5"
                       />
                       <TextField
-    label="Actual Whole-Product Weight (grams)" value={piece.whole_product_weight_grams || ""}
-    onChange={value => handlePieceChange(piece.id, "whole_product_weight_grams", value, true)}
-    autoComplete="off" helpText="Weigh the complete piece. No packaging; distinct from stone-only grams." />
+                        label="Actual Whole-Product Weight (grams)"
+                        value={String(piece.whole_product_weight_grams ?? "")}
+                        onChange={value => handlePieceChange(piece.id, "whole_product_weight_grams", value, true)}
+                        autoComplete="off"
+                        helpText="Weigh the complete piece. No packaging; distinct from stone-only grams."
+                      />
                     </div>
 
                     <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "16px", marginTop: "8px" }}>
                       <TextField
                         label={renderLabel("Dimensions (mm)", "dimensions_mm", piece.dimensions_mm)}
-                        value={piece.dimensions_mm}
+                        value={String(piece.dimensions_mm ?? "")}
                         onChange={(v) => handlePieceChange(piece.id, "dimensions_mm", v, true)}
                         autoComplete="off"
                       />
                       <TextField
                         label={renderLabel("Cut and Shape (Detailed)", "cut_and_shape", piece.cut_and_shape)}
-                        value={piece.cut_and_shape}
+                        value={String(piece.cut_and_shape ?? "")}
                         onChange={(v) => handlePieceChange(piece.id, "cut_and_shape", v, true)}
                         autoComplete="off"
                         placeholder="Detailed cut & contour"
                       />
                       <TextField
                         label={renderLabel("Stone Shape (Broad)", "stone_shape", piece.stone_shape)}
-                        value={piece.stone_shape}
+                        value={String(piece.stone_shape ?? "")}
                         onChange={(v) => handlePieceChange(piece.id, "stone_shape", v, true)}
                         autoComplete="off"
                         placeholder="e.g. Freeform, Oval, Teardrop"
@@ -915,32 +1218,37 @@ export function NewProductIntakeTab({ fetcher }) {
                       <Select
                         label={renderLabel("Surface Finish", "surface_finish", piece.surface_finish)}
                         options={[{ label: "Select...", value: "" }, ...DROPDOWN_OPTIONS.surface_finish]}
-                        value={piece.surface_finish}
+                        value={String(piece.surface_finish ?? "")}
                         onChange={(v) => handlePieceChange(piece.id, "surface_finish", v, true)}
                       />
                       <TextField
                         label={renderLabel("Color", "color", piece.color)}
-                        value={piece.color}
+                        value={String(piece.color ?? "")}
                         onChange={(v) => handlePieceChange(piece.id, "color", v, true)}
                         autoComplete="off"
                         placeholder="Descriptive color summary"
                       />
                       <TextField
                         label={renderLabel("Primary Color", "primary_color", piece.primary_color)}
-                        value={piece.primary_color}
+                        value={String(piece.primary_color ?? "")}
                         onChange={(v) => handlePieceChange(piece.id, "primary_color", v, true)}
                         autoComplete="off"
                         placeholder="Dominant hue"
                       />
                       <TextField
                         label={renderLabel("Color Pattern", "color_pattern", piece.color_pattern)}
-                        value={piece.color_pattern}
+                        value={String(piece.color_pattern ?? "")}
                         onChange={(v) => handlePieceChange(piece.id, "color_pattern", v, true)}
                         autoComplete="off"
                       />
                       <div style={{ gridColumn: "span 2" }}>
-                        <TextField label="Photo Alt Text (Media Connection Pending)" value="" readOnly autoComplete="off"
-    helpText="No blanket alt text is copied to every photo. Per-photo attachment and saving remain disconnected." />
+                        <TextField
+                          label="Photo Alt Text (Media Connection Pending)"
+                          value=""
+                          readOnly
+                          autoComplete="off"
+                          helpText="No blanket alt text is copied to every photo. Per-photo attachment and saving remain disconnected."
+                        />
                       </div>
                     </div>
 
@@ -981,19 +1289,19 @@ export function NewProductIntakeTab({ fetcher }) {
               <Select
                 label={renderLabel("Native Product Type (Smart Switch)", "primary_use", sharedFields.primary_use)}
                 options={[{ label: "Select...", value: "" }, ...productTypeOptions.map(o => ({ label: o, value: o }))]}
-                value={sharedFields.primary_use}
+                value={String(sharedFields.primary_use ?? "")}
                 onChange={(v) => handleSharedFieldChange("primary_use", v)}
               />
               <Select
                 label={renderLabel("Quick Stone Family Selector", "stone_family", sharedFields.stone_family)}
                 options={[{ label: "Select stone family...", value: "" }, ...DROPDOWN_OPTIONS.stone_family]}
-                value={sharedFields.stone_family || ""}
+                value={String(sharedFields.stone_family ?? "")}
                 onChange={(v) => handleStoneFamilyChange(v)}
               />
               <div style={{ gridColumn: "span 2" }}>
                 <TextField
                   label="Origin Story Source Context (Used by Gemini Scan / Description — Not Written as a Metafield)"
-                  value={sharedFields.origin_story}
+                  value={String(sharedFields.origin_story ?? "")}
                   onChange={(v) => handleSharedFieldChange("origin_story", v)}
                   autoComplete="off"
                   multiline={3}
@@ -1003,7 +1311,7 @@ export function NewProductIntakeTab({ fetcher }) {
               <div style={{ gridColumn: "span 2" }}>
                 <TextField
                   label="Bench Flaws / Character Context for Active Piece (AI Context Only — Not Written as a Metafield)"
-                  value={selectedPieceForTemplate.honest_flaws_and_character || ""}
+                  value={String(selectedPieceForTemplate.honest_flaws_and_character ?? "")}
                   onChange={(v) => {
                     if (!hasValidSelectedPieceContext) return;
                     handlePieceChange(selectedPieceForTemplate.id, "honest_flaws_and_character", v, true);
@@ -1028,11 +1336,21 @@ export function NewProductIntakeTab({ fetcher }) {
                 disabled={!hasValidSelectedPieceContext}
                 onClick={() => {
                   if (!hasValidSelectedPieceContext) return;
-                  descriptionTargetRef.current = selectedPieceForTemplate.id;
+                  const targetPiece = latestPieces.current.find(p => p.id === selectedPieceForTemplate.id) || selectedPieceForTemplate;
+                  const nextRevision = ++descRevisionRef.current;
+                  const requestId = `t1desc_${Date.now()}_${nextRevision}`;
+                  pendingDescRef.current = {
+                    requestId,
+                    draftRevision: nextRevision,
+                    pieceId: targetPiece.id
+                  };
+                  setErrorMessage("");
                   handleGenerateDescription({
-                    sharedFields,
-                    pieces: [selectedPieceForTemplate],
-                    descFetcher: descriptionFetcher
+                    sharedFields: latestShared.current,
+                    pieces: [targetPiece],
+                    descFetcher: descriptionFetcher,
+                    requestId,
+                    draftRevision: nextRevision
                   });
                 }}
                 loading={isDescLoading}
@@ -1040,12 +1358,22 @@ export function NewProductIntakeTab({ fetcher }) {
                 Write Description with Gemini (Active Piece)
               </Button>
             </div>
-            {(selectedPieceForTemplate?.descriptionSuggestion || "") !== "" && (
+            {hasDraftValue(selectedPieceForTemplate?.descriptionSuggestion) && (
               <BlockStack gap="200">
-                <TextField label="Gemini Description Suggestion (Review Before Using)"
-                  value={selectedPieceForTemplate.descriptionSuggestion || ""}
-                  onChange={value => setPieces(previous => previous.map(piece => piece.id === selectedPieceForTemplate.id ? { ...piece, descriptionSuggestion: value } : piece))}
-                  multiline={8} autoComplete="off" />
+                <TextField
+                  label="Gemini Description Suggestion (Review Before Using)"
+                  value={String(selectedPieceForTemplate.descriptionSuggestion ?? "")}
+                  onChange={value => {
+                    invalidatePendingDescForPiece(selectedPieceForTemplate.id);
+                    setPieces(previous => previous.map(piece => piece.id !== selectedPieceForTemplate.id ? piece : {
+                      ...piece,
+                      descriptionSuggestion: value,
+                      manualPieceEdits: { ...(piece.manualPieceEdits || {}), descriptionSuggestion: true }
+                    }));
+                  }}
+                  multiline={8}
+                  autoComplete="off"
+                />
                 <Text as="p" variant="bodySm">Check every fact. Using this suggestion does not save a product or update the other description destination.</Text>
                 <Button onClick={() => handlePieceChange(selectedPieceForTemplate.id, "native_description", selectedPieceForTemplate.descriptionSuggestion, true)}>Use Reviewed Text for Native Description</Button>
                 <Button onClick={() => handlePieceChange(selectedPieceForTemplate.id, "generated_description", selectedPieceForTemplate.descriptionSuggestion, true)}>Use Reviewed Text for Custom Description</Button>
@@ -1116,7 +1444,7 @@ export function NewProductIntakeTab({ fetcher }) {
                     Tab 1 Template Capability & Rendered Row Audit (Selected Piece Scope:{" "}
                     {isDevUnselectedPreview
                       ? "Unselected Read-Only Preview"
-                      : `${selectedPieceForTemplate.piece_name || selectedPieceForTemplate.id} — Piece ${pieces.findIndex(p => p.id === selectedPieceForTemplate.id) + 1} of ${pieces.length}`}
+                      : `${activePieceDisplayLabel} — Piece ${pieces.findIndex(p => p.id === selectedPieceForTemplate.id) + 1} of ${pieces.length}`}
                     )
                   </Text>
                 </div>
@@ -1230,7 +1558,7 @@ export function NewProductIntakeTab({ fetcher }) {
                 )}
                 <Badge tone="success">
                   {hasValidSelectedPieceContext
-                    ? `Active Piece: ${selectedPieceForTemplate.piece_name || selectedPieceForTemplate.id}`
+                    ? `Active Piece: ${activePieceDisplayLabel}`
                     : "No Active Piece Selected (Read-Only Preview)"}
                 </Badge>
               </div>
@@ -1246,7 +1574,13 @@ export function NewProductIntakeTab({ fetcher }) {
           content={titleToastMsg}
           error={titleToastError}
           duration={3000}
-          onDismiss={() => setTitleToastActive(false)}
+          onDismiss={() => {
+            if (titleToastTimerRef.current) {
+              clearTimeout(titleToastTimerRef.current);
+              titleToastTimerRef.current = null;
+            }
+            setTitleToastActive(false);
+          }}
         />
       )}
     </Frame>

@@ -8,6 +8,11 @@ import {
   EXCLUDED_TITLES
 } from "../utils/meta-injector.constants.jsx";
 import {
+  KNOWN_STUDIO_HARDWARE_LENGTH_IN,
+  resolveKnownStudioHardwareOptionLength,
+  areHardwareOptionsCompatibleForKnownStudioLength
+} from "./bench-v2.contract.jsx";
+import {
   ALLOWED_VISION_CANDIDATE_KEYS as ALLOWED_STANDARDIZED_CANDIDATE_KEYS,
   isGenericBareStoneProposal,
   isSettingOrHardwareMediumValue,
@@ -57,14 +62,40 @@ import {
 
 // 🟢 AI Engine — No Prisma Import Here
 
+const TAB1_EXCLUDED_RAW_INPUT_META_KEYS = new Set([
+  "intent",
+  "pieceId",
+  "productId",
+  "productTitle",
+  "pieceName",
+  "humanPieceId",
+  "tab1IntakeRequest",
+  "requestId",
+  "draftRevision",
+  "imageBase64",
+  "imageMimeType",
+  "imageUrl",
+  "mediaInputs",
+  "operator_locked_fields",
+  "passive_stored_fields",
+  "verified_color_pattern_choices"
+]);
+
 export async function executeAutofill(intent, body, admin) {
   let activeRequestId = null;
   let activeStage = "request preparation";
   const isTab1Intake = body?.get?.("tab1IntakeRequest") === "true";
+  const rawDraftRev = body?.get?.("draftRevision");
+  const normalizedDraftRevision =
+    rawDraftRev !== null && rawDraftRev !== undefined && String(rawDraftRev).trim() !== ""
+      ? String(rawDraftRev).trim()
+      : null;
   const respond = (payload, init) => Response.json(isTab1Intake ? {
-    ...payload, intent: payload.intent === "unknown" ? intent : payload.intent,
-    pieceId: payload.pieceId || body.get("pieceId") || "",
-    requestId: activeRequestId, draftRevision: body.get("draftRevision") || null
+    ...payload,
+    intent: payload.intent === "unknown" ? intent : payload.intent,
+    pieceId: payload.pieceId || body?.get?.("pieceId") || "",
+    requestId: activeRequestId,
+    draftRevision: normalizedDraftRevision
   } : payload, init);
   try {
     const rawReqId = body?.get?.("requestId");
@@ -72,9 +103,23 @@ export async function executeAutofill(intent, body, admin) {
       typeof rawReqId === "string" && rawReqId.trim() !== "" ? rawReqId.trim() : null;
 
     if (intent === "geoLookup") {
-      const stoneFamily = body.get("stoneFamily") || "";
-      const geoFields = await getGeoData(admin, stoneFamily);
-      return respond({ success: true, intent: "geoLookup", geoFields: sanitizeObject(geoFields) });
+      activeStage = "geology lookup";
+      const stoneFamily = String(body.get("stoneFamily") || body.get("stone_family") || "").trim();
+      const verifiedLookupFamily = isTab1Intake ? resolvePicklistStoneFamily(stoneFamily) : "";
+      const lookupCandidates = isTab1Intake
+        ? [stoneFamily, verifiedLookupFamily].filter(Boolean)
+        : stoneFamily;
+      const geoFields = await getGeoData(
+        admin,
+        lookupCandidates,
+        isTab1Intake ? { requireAuthoritativeDbOnly: true, exactCandidatesOnly: true } : {}
+      );
+      return respond({
+        success: true,
+        intent: "geoLookup",
+        ...(isTab1Intake ? { stoneFamily } : {}),
+        geoFields: sanitizeObject(geoFields)
+      });
     }
 
     if (intent === "titleParse") {
@@ -252,6 +297,9 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
     }
 
     if (intent === "visionScan" || intent === "fullRescan" || intent === "tab2AutoFill") {
+      if (isTab1Intake && !process.env.GEMINI_API_KEY) {
+        return respond({ success: false, intent, error: "Gemini is not configured for this running app (API key missing). Your draft was preserved. No product was saved." }, { status: 503 });
+      }
       const pieceId = body.get("pieceId") || body.get("productId") || "NEW";
       const provenance = resolveTab3FieldProvenance(body);
       const idOrigin = parseIdentityAndOriginInputs(body, provenance);
@@ -286,7 +334,7 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
 
       const rawInputFacts = Object.fromEntries(
         Array.from(body.entries())
-          .filter(([key, value]) => value && typeof value === "string" && value.trim() !== "" && !["intent", "pieceId", "productId", "productTitle", "pieceName", "imageBase64", "imageMimeType", "imageUrl", "mediaInputs", "operator_locked_fields", "passive_stored_fields", "verified_color_pattern_choices"].includes(key))
+          .filter(([key, value]) => value !== null && value !== undefined && typeof value === "string" && value.trim() !== "" && !TAB1_EXCLUDED_RAW_INPUT_META_KEYS.has(key))
           .map(([k, v]) => [k, v.trim()])
       );
       stripRetiredParkedProducerEntries(rawInputFacts, "PRODUCT");
@@ -299,12 +347,14 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
         currentData: rawInputFacts,
         provenance
       });
+      activeStage = "geology lookup";
       const geoFields = await getGeoData(
         admin,
         geoLookupCandidates.length > 0 ? geoLookupCandidates : effectiveStoneFamilyForScan,
         isTab1Intake ? { requireAuthoritativeDbOnly: true, exactCandidatesOnly: true } : {}
       );
 
+      activeStage = "image preparation";
       let imageBase64 = (body.get("imageBase64") || "").trim();
       let imageMimeType = body.get("imageMimeType") || "image/jpeg";
       if (imageBase64.includes(",")) {
@@ -396,7 +446,78 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
           }
         }
 
-        if (parsedVision.overall_solid_length_in !== undefined) {
+        let tab1DerivedHardwareLengthIn = "";
+        if (isTab1Intake) {
+          // Never accept cancelled solid-length or raw model necklace-length assertions on Tab 1.
+          delete parsedVision.overall_solid_length_in;
+          delete parsedVision["custom.overall_solid_length_in"];
+          delete parsedVision.chain_cord_length_in;
+          delete parsedVision["custom.chain_cord_length_in"];
+
+          // Never infer treatment or found/purchased provenance from photographs.
+          for (const nonPhotoKey of ["treated", "treatment_status", "found_object"]) {
+            if (currentInputFacts[nonPhotoKey] === undefined || currentInputFacts[nonPhotoKey] === "") {
+              delete parsedVision[nonPhotoKey];
+            }
+          }
+
+          // Hold unverified Sterling Silver Chain claims unless explicitly supplied in operator facts.
+          if (
+            typeof parsedVision.chain_material === "string" &&
+            /^sterling\s+silver\s+chain$/i.test(parsedVision.chain_material.trim())
+          ) {
+            const hasSuppliedSterling =
+              currentInputFacts.chain_material !== undefined &&
+              /^sterling\s+silver\s+chain$/i.test(String(currentInputFacts.chain_material).trim());
+            if (!hasSuppliedSterling) {
+              delete parsedVision.chain_material;
+            }
+          }
+
+          // Apply confirmed Bench 2 studio hardware contracts (no loose label matching).
+          const rawVisChainMat =
+            typeof parsedVision.chain_material === "string"
+              ? parsedVision.chain_material.trim()
+              : "";
+          const visKnownHw = resolveKnownStudioHardwareOptionLength(rawVisChainMat);
+          if (currentInputFacts.chain_material === undefined || currentInputFacts.chain_material === "") {
+            if (visKnownHw.matched) {
+              parsedVision.chain_material =
+                visKnownHw.category === "studio_cord_stock" ? "Cord" : visKnownHw.canonicalOption;
+            } else if (/^none$/i.test(rawVisChainMat)) {
+              parsedVision.chain_material = "None";
+            } else {
+              delete parsedVision.chain_material;
+            }
+          }
+
+          const hasExistingLength =
+            (currentInputFacts.chain_cord_length_in !== undefined &&
+              currentInputFacts.chain_cord_length_in !== "") ||
+            (currentInputFacts["custom.chain_cord_length_in"] !== undefined &&
+              currentInputFacts["custom.chain_cord_length_in"] !== "") ||
+            (provenance.hasValidProvenance &&
+              (provenance.operatorLockedSet.has("chain_cord_length_in") ||
+                provenance.passiveStoredSet.has("chain_cord_length_in")));
+          const isChainLinkLockedToNone =
+            provenance.hasValidProvenance &&
+            provenance.operatorLockedSet.has("chain_link_type") &&
+            currentInputFacts.chain_link_type !== undefined &&
+            /^none$/i.test(String(currentInputFacts.chain_link_type).trim());
+
+          if (!hasExistingLength && !isChainLinkLockedToNone && visKnownHw.matched) {
+            const matchedCanonicalHw =
+              visKnownHw.category === "studio_cord_stock" ? "Cord" : visKnownHw.canonicalOption;
+            const isCompatibleWithCurrent = areHardwareOptionsCompatibleForKnownStudioLength({
+              matchedOption: matchedCanonicalHw,
+              candidateOrSavedChainMaterial: currentInputFacts.chain_material || "",
+              allowLegacyGenericCord: true
+            });
+            if (isCompatibleWithCurrent) {
+              tab1DerivedHardwareLengthIn = KNOWN_STUDIO_HARDWARE_LENGTH_IN;
+            }
+          }
+        } else if (parsedVision.overall_solid_length_in !== undefined) {
           const validSolidLen = parseValidPhotoSolidLengthInches(parsedVision.overall_solid_length_in);
           if (validSolidLen) {
             parsedVision.overall_solid_length_in = validSolidLen;
@@ -449,7 +570,12 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
         ];
         for (const key of explicitOperatorKeys) {
           if (currentInputFacts[key] !== undefined && currentInputFacts[key] !== "") {
-            if (parsedVision[key] && parsedVision[key] !== currentInputFacts[key]) {
+            if (
+              parsedVision[key] !== undefined &&
+              parsedVision[key] !== null &&
+              parsedVision[key] !== "" &&
+              parsedVision[key] !== currentInputFacts[key]
+            ) {
               reviewProposals[key] = parsedVision[key];
             }
             parsedVision[key] = currentInputFacts[key];
@@ -491,7 +617,7 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
           currentInputFacts.material ||
           parsedVision.material ||
           parsedVision.primary_medium ||
-          (resolvedFamily ? getDerivedMaterial(resolvedFamily) : "");
+          (!isTab1Intake && resolvedFamily ? getDerivedMaterial(resolvedFamily) : "");
 
         const hasConfirmedStoneForScan = Boolean(
           !stoneIdentityContext.isIdentityUncertain ||
@@ -569,6 +695,7 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
           ...(extractedStory ? { origin_story: extractedStory } : {}),
           ...(resolvedMaterialVariety ? { material: resolvedMaterialVariety } : {}),
           ...geoFields,
+          ...(tab1DerivedHardwareLengthIn ? { chain_cord_length_in: tab1DerivedHardwareLengthIn } : {}),
           ...(ooakResult.value ? { is_one_of_a_kind: ooakResult.value } : {}),
           ...(ooakResult.conflict ? { ooak_conflict: "Conflicting OOAK values supplied; verify before saving." } : {}),
           ...(singleAltText ? { alt_text: singleAltText } : {}),
@@ -614,7 +741,59 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
     }
 
     if (intent === "generateDescription") {
-      return await executeGenerateDescriptionIntent({ intent, body, admin });
+      if (!isTab1Intake) {
+        return await executeGenerateDescriptionIntent({ intent, body, admin });
+      }
+      if (!process.env.GEMINI_API_KEY) {
+        return respond({
+          success: false,
+          intent,
+          error: "Gemini is not configured for this running app (API key missing). Your draft was preserved. No product was saved."
+        }, { status: 503 });
+      }
+      activeStage = "description generation";
+      let effectiveBody = body;
+      const rawPieceDataStr = body.get("pieceData");
+      if (typeof rawPieceDataStr === "string" && rawPieceDataStr.trim() !== "") {
+        try {
+          const parsedPieceData = JSON.parse(rawPieceDataStr);
+          if (parsedPieceData && typeof parsedPieceData === "object" && !Array.isArray(parsedPieceData)) {
+            let didNormalizeZero = false;
+            const nextPieceData = { ...parsedPieceData };
+            if (
+              typeof nextPieceData.weight_grams === "string" &&
+              nextPieceData.weight_grams.trim() === "0" &&
+              nextPieceData.weight_grams !== "0"
+            ) {
+              nextPieceData.weight_grams = "0";
+              didNormalizeZero = true;
+            }
+            if (
+              nextPieceData.dimensions_mm === 0 ||
+              (typeof nextPieceData.dimensions_mm === "string" &&
+                nextPieceData.dimensions_mm.trim() === "0" &&
+                nextPieceData.dimensions_mm !== "0")
+            ) {
+              nextPieceData.dimensions_mm = "0";
+              didNormalizeZero = true;
+            }
+            if (didNormalizeZero) {
+              const normalizedPieceDataStr = JSON.stringify(nextPieceData);
+              effectiveBody = {
+                get: (key) => (key === "pieceData" ? normalizedPieceDataStr : body.get(key))
+              };
+            }
+          }
+        } catch {
+          // Preserve raw pieceData so executeGenerateDescriptionIntent returns its standard error.
+        }
+      }
+      const descResponse = await executeGenerateDescriptionIntent({ intent, body: effectiveBody, admin });
+      if (descResponse instanceof Response) {
+        const descPayload = await descResponse.json();
+        return respond(descPayload, { status: descResponse.status });
+      }
+      return respond(descResponse);
     }
 
     return respond({ success: false, intent, ...(activeRequestId ? { requestId: activeRequestId } : {}), error: "Unhandled Autofill Intent" }, { status: 400 });

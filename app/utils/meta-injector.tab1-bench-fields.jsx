@@ -4,6 +4,9 @@ import {
   BENCH_V2_DRAWER_GROUPS,
   BENCH_V2_FIELD_CONTRACTS,
   BENCH_V2_OPTIONS_BY_KEY,
+  KNOWN_STUDIO_HARDWARE_LENGTH_IN,
+  resolveKnownStudioHardwareOptionLength,
+  areHardwareOptionsCompatibleForKnownStudioLength,
   getFieldContractByDestination,
   isManualOnlyNoAiDestination
 } from "./bench-v2.registry.jsx";
@@ -17,24 +20,29 @@ export const PER_PIECE_KEYS = new Set([
   "mm-google-shopping.age_group", "mm-google-shopping.condition", "mm-google-shopping.gender"
 ]);
 export const CONTEXT_KEYS = new Set(["primary_use", "origin_story", "origin_handle", "origin_page_handle", "honest_flaws_and_character"]);
+
 export function fieldKey(contract) {
   return contract.namespace === "custom" ? contract.key : contract.destinationKey;
 }
+
 export function contractForKey(key) {
   const destination = key === "canonical_title" ? "native_title" : key;
   return getFieldContractByDestination(destination) ||
     (!destination.includes(".") ? getFieldContractByDestination(`custom.${destination}`) : null);
 }
+
 export function isDraftEditable(contract) {
   return Boolean(contract && contract.isWritableInBatch1 && contract.namespace !== "shopify" &&
     contract.owner !== "MEDIAIMAGE");
 }
+
 export const FIELD_GROUPS = Object.freeze(BENCH_V2_DRAWER_GROUPS.map(group => Object.freeze({
   ...group,
   fields: Object.freeze(group.fields.map(contract => Object.freeze({
     ...contract, key: fieldKey(contract), registryIdentity: contract.destinationKey
   })))
 })));
+
 export function initialSharedFields() {
   const fields = { primary_use: "", origin_story: "", honest_flaws_and_character: "" };
   BENCH_V2_FIELD_CONTRACTS.forEach(contract => {
@@ -42,6 +50,7 @@ export function initialSharedFields() {
   });
   return fields;
 }
+
 export function initialPieceFields(idSuffix = "") {
   const fields = {};
   BENCH_V2_FIELD_CONTRACTS.forEach(contract => {
@@ -56,24 +65,29 @@ export function initialPieceFields(idSuffix = "") {
     debug_origin: ""
   };
 }
+
 export function hasDraftValue(value) {
   return value !== null && value !== undefined && String(value).trim() !== "";
 }
+
 export function draftValue(piece, shared, contract) {
   const key = fieldKey(contract);
   if (PER_PIECE_KEYS.has(key)) return piece?.[key] ?? "";
   return hasDraftValue(piece?.[key]) ? piece[key] : (shared?.[key] ?? "");
 }
+
 export function draftOptions(contract, currentValue = "") {
   const options = (BENCH_V2_OPTIONS_BY_KEY[contract.optionsKey] || []).map(option =>
     typeof option === "string" ? { label: option, value: option } : { ...option });
   const value = String(currentValue ?? "");
-  if (value && !options.some(option => option.value === value)) options.unshift({ label: value, value });
+  if (value !== "" && !options.some(option => option.value === value)) options.unshift({ label: value, value });
   return [{ label: "Select...", value: "" }, ...options];
 }
+
 export function updateDraftField(piece, rawKey, value, manual = true, source = "Manual", stage = "Tab1Edit") {
-  const key = rawKey === "canonical_title" ? "native_title" : rawKey;
-  const contract = contractForKey(key);
+  const normalizedRawKey = rawKey === "canonical_title" ? "native_title" : rawKey;
+  const contract = contractForKey(normalizedRawKey);
+  const key = contract ? fieldKey(contract) : normalizedRawKey;
   const transient = ["imageBase64", "imageMimeType", "scanError"].includes(key);
   if (!transient && !CONTEXT_KEYS.has(key) && !isDraftEditable(contract)) return piece;
   if (!manual && contract && isManualOnlyNoAiDestination(contract.destinationKey, contract)) return piece;
@@ -98,15 +112,32 @@ const SCAN_REVIEW_FIELDS = new Set([
   "custom.bail_included", "custom.chain_material", "custom.chain_link_type",
   "custom.jewelry_finding_type", "custom.wire_material", "custom.seo_title"
 ]);
-function hasDatabaseGeology(data) {
+
+export function hasDatabaseGeology(data) {
   return data?.geoSource === "database" || data?.geoSource === "cache";
 }
+
+function isKeyLocked(locks, key, destinationKey = "") {
+  if (!locks || typeof locks !== "object") return false;
+  if (locks[key] || (destinationKey && locks[destinationKey]) || locks[`custom.${key}`]) return true;
+  if (key === "origin_handle" || key === "origin_page_handle") {
+    return Boolean(
+      locks.origin_page_handle ||
+      locks["custom.origin_page_handle"] ||
+      locks.origin_handle ||
+      locks["custom.origin_handle"]
+    );
+  }
+  return false;
+}
+
 function responseValue(data, contract) {
   if (Object.prototype.hasOwnProperty.call(data, contract.destinationKey)) return data[contract.destinationKey];
   // Never resolve a variant or reference destination through an ambiguous bare alias.
   if (contract.namespace === "custom" || contract.namespace === "native") return data[contract.key];
   return undefined;
 }
+
 export function mergeDraftCandidates(previous, data, { stage = "titleParse", manualEdits = {}, perPiece = false, inheritedFields = {} } = {}) {
   const next = { ...previous };
   const sources = { ...(previous.recordedSources || {}) };
@@ -119,14 +150,16 @@ export function mergeDraftCandidates(previous, data, { stage = "titleParse", man
     if (isScan ? !perPiece : PER_PIECE_KEYS.has(key) !== perPiece) return;
     if (isManualOnlyNoAiDestination(contract.destinationKey, contract)) return;
     const isGeology = contract.drawerId.startsWith("geology_");
-    if (isScan && !(SCAN_REVIEW_FIELDS.has(contract.destinationKey) || (isGeology && hasDatabaseGeology(data)))) return;
+    // Enforce authoritative database/cache geology across all stages (titleParse, geoLookup, visionScan, fullRescan).
+    if (isGeology && !hasDatabaseGeology(data)) return;
+    if (isScan && !(SCAN_REVIEW_FIELDS.has(contract.destinationKey) || isGeology)) return;
     if (stage === "geoLookup" && !isGeology) return;
-    if (manualEdits[key] || manualEdits[contract.destinationKey] || hasDraftValue(previous[key]) || (isScan && hasDraftValue(inheritedFields[key]))) return;
+    if (isKeyLocked(manualEdits, key, contract.destinationKey) || hasDraftValue(previous[key]) || (isScan && hasDraftValue(inheritedFields[key]))) return;
     const value = responseValue(data || {}, contract);
     if (!hasDraftValue(value) || (typeof value === "object")) return;
     // A response is a proposal, never a live definition/type verification or approval.
     next[key] = String(value);
-    const fromLibrary = (stage === "geoLookup" || isScan) && isGeology && hasDatabaseGeology(data);
+    const fromLibrary = isGeology && hasDatabaseGeology(data);
     const source = fromLibrary ? "Geo Library proposal (review required)" : "Gemini proposal (review required)";
     sources[key] = { source, stage };
     sourceUpdates.push({ key, source, stage });
@@ -134,16 +167,68 @@ export function mergeDraftCandidates(previous, data, { stage = "titleParse", man
   if (perPiece) next.recordedSources = sources;
   return { next, sourceUpdates };
 }
+
 export function mergeScanIntoTab1Piece({ piece = {}, sharedFields = {}, data = {}, stage = "visionScan", manualSharedEdits = {} } = {}) {
   if (!["visionScan", "fullRescan"].includes(stage)) return piece;
   const locks = { ...manualSharedEdits, ...(piece.manualPieceEdits || {}) };
   const merged = mergeDraftCandidates(piece, data, {
     stage, perPiece: true, manualEdits: locks, inheritedFields: sharedFields
   }).next;
+
+  // Apply the shared studio hardware-length contract ONLY for supported compatible hardware
+  // and a blank, unlocked custom.chain_cord_length_in destination.
+  const rawProposedLength = data?.chain_cord_length_in ?? data?.["custom.chain_cord_length_in"];
+  const proposedLength = String(rawProposedLength ?? "").trim();
+  const isLengthLocked = isKeyLocked(locks, "chain_cord_length_in", "custom.chain_cord_length_in");
+  const hasExistingLength = hasDraftValue(piece.chain_cord_length_in) || hasDraftValue(sharedFields.chain_cord_length_in);
+  const existingChainLink = hasDraftValue(piece.chain_link_type) ? piece.chain_link_type : (sharedFields.chain_link_type ?? "");
+  const isChainLinkLockedToNone = Boolean(
+    isKeyLocked(locks, "chain_link_type", "custom.chain_link_type") &&
+    /^none$/i.test(String(existingChainLink).trim())
+  );
+  const existingChainMaterial = hasDraftValue(piece.chain_material) ? piece.chain_material : (sharedFields.chain_material ?? "");
+  const isChainMaterialLockedBlank = Boolean(
+    isKeyLocked(locks, "chain_material", "custom.chain_material") &&
+    !hasDraftValue(existingChainMaterial)
+  );
+  const effectiveMergedChainMaterial = hasDraftValue(merged.chain_material)
+    ? merged.chain_material
+    : (sharedFields.chain_material ?? "");
+
+  if (
+    proposedLength === KNOWN_STUDIO_HARDWARE_LENGTH_IN &&
+    !isLengthLocked &&
+    !hasExistingLength &&
+    !isChainLinkLockedToNone &&
+    !isChainMaterialLockedBlank &&
+    hasDraftValue(effectiveMergedChainMaterial)
+  ) {
+    const rawDataChainMat = data?.chain_material ?? data?.["custom.chain_material"];
+    const candidateHardware = String(rawDataChainMat ?? effectiveMergedChainMaterial ?? "").trim();
+    const resolvedHw = resolveKnownStudioHardwareOptionLength(candidateHardware);
+    const resolvedEffectiveHw = resolveKnownStudioHardwareOptionLength(String(effectiveMergedChainMaterial).trim());
+    if (resolvedHw.matched && resolvedEffectiveHw.matched) {
+      const matchedCanonicalHw = resolvedHw.category === "studio_cord_stock" ? "Cord" : resolvedHw.canonicalOption;
+      const isCompatible = areHardwareOptionsCompatibleForKnownStudioLength({
+        matchedOption: matchedCanonicalHw,
+        candidateOrSavedChainMaterial: String(existingChainMaterial),
+        allowLegacyGenericCord: true
+      });
+      if (isCompatible) {
+        merged.chain_cord_length_in = KNOWN_STUDIO_HARDWARE_LENGTH_IN;
+        merged.recordedSources = {
+          ...(merged.recordedSources || {}),
+          chain_cord_length_in: { source: "Known Studio Hardware Stock (review required)", stage }
+        };
+      }
+    }
+  }
+
   // Keep resolved Dwell source context attached to this piece for its description.
   // It is not a writable metafield or a replacement for the shared human story.
   for (const key of ["origin_story", "origin_handle"]) {
-    if (locks[key] || hasDraftValue(piece[key]) || hasDraftValue(sharedFields[key])) continue;
+    if (isKeyLocked(locks, key) || hasDraftValue(piece[key]) || hasDraftValue(sharedFields[key])) continue;
+    if (key === "origin_handle" && (hasDraftValue(piece.origin_page_handle) || hasDraftValue(sharedFields.origin_page_handle))) continue;
     if (typeof data[key] !== "string" || !data[key].trim()) continue;
     merged[key] = data[key];
     merged.recordedSources = {
@@ -153,12 +238,15 @@ export function mergeScanIntoTab1Piece({ piece = {}, sharedFields = {}, data = {
   }
   return merged;
 }
+
 export function mergeTitleParseIntoTab1State({ parsed = {}, sharedFields = {}, piece = {}, manualSharedEdits = {}, manualPieceEdits = null } = {}) {
   const shared = mergeDraftCandidates(sharedFields, parsed, { manualEdits: manualSharedEdits });
   const row = mergeDraftCandidates(piece, parsed, { manualEdits: manualPieceEdits || piece.manualPieceEdits || {}, perPiece: true });
   // Carry routing/story context forward without turning it into a store write.
   for (const key of ["origin_story", "origin_handle", "origin_page_handle"]) {
-    if (manualSharedEdits[key] || hasDraftValue(shared.next[key]) || typeof parsed[key] !== "string" || !parsed[key].trim()) continue;
+    if (isKeyLocked(manualSharedEdits, key) || hasDraftValue(shared.next[key])) continue;
+    if (key === "origin_handle" && hasDraftValue(shared.next.origin_page_handle)) continue;
+    if (typeof parsed[key] !== "string" || !parsed[key].trim()) continue;
     shared.next[key] = parsed[key];
     shared.sourceUpdates.push({ key, source: "Resolved source context (review required)", stage: "titleParse" });
   }
@@ -166,6 +254,7 @@ export function mergeTitleParseIntoTab1State({ parsed = {}, sharedFields = {}, p
   // Do not replace it with a model-generated title or synthesize material from stone family.
   return { nextSharedFields: shared.next, nextPiece: row.next, sharedSourceUpdates: shared.sourceUpdates };
 }
+
 export function fieldSummary(groups) {
   const groupSubtotals = groups.map(group => ({
     heading: group.heading, logicalCount: group.logicalFields.length,
@@ -179,6 +268,7 @@ export function fieldSummary(groups) {
     groupSubtotals, mediaControlCount: 0, hasZeroImagePlaceholder: true
   };
 }
+
 export function fieldReport(piece, shared) {
   const fields = BENCH_V2_FIELD_CONTRACTS.map(contract => ({
     destination: contract.destinationKey, owner: contract.owner, type: contract.expectedType,
@@ -195,24 +285,48 @@ function scanContext(piece, shared) {
     const value = draftValue(piece, shared, contract);
     if (hasDraftValue(value)) context[fieldKey(contract)] = value;
   });
-  context.piece_name = piece.piece_name || "";
-  context.canonical_title = piece.native_title || piece.canonical_title || "";
-  context.primary_use = shared.primary_use || "";
-  context.origin_story = piece.origin_story || shared.origin_story || "";
-  context.origin_handle = piece.origin_handle || shared.origin_handle || "";
-  context.origin_page_handle = piece.origin_page_handle || shared.origin_page_handle || "";
-  context.honest_flaws_and_character = piece.honest_flaws_and_character || "";
+  context.piece_name = piece.piece_name ?? "";
+  context.canonical_title = hasDraftValue(piece.native_title) ? piece.native_title : (piece.canonical_title ?? "");
+  context.primary_use = shared.primary_use ?? "";
+  context.origin_story = hasDraftValue(piece.origin_story) ? piece.origin_story : (shared.origin_story ?? "");
+  const resolvedOriginPageHandle = hasDraftValue(piece.origin_page_handle)
+    ? piece.origin_page_handle
+    : (shared.origin_page_handle ?? "");
+  const resolvedOriginHandle = hasDraftValue(resolvedOriginPageHandle)
+    ? resolvedOriginPageHandle
+    : (hasDraftValue(piece.origin_handle) ? piece.origin_handle : (shared.origin_handle ?? ""));
+  context.origin_page_handle = resolvedOriginPageHandle;
+  context.origin_handle = resolvedOriginHandle;
+  context.honest_flaws_and_character = piece.honest_flaws_and_character ?? "";
   return context;
 }
-export function handleScanPhoto({ piece, sharedFields = {}, visionFetcher, setErrorMessage, intent = "visionScan", manualSharedEdits = {} }) {
-  if (!piece || !["visionScan", "fullRescan"].includes(intent)) return;
+
+export function handleScanPhoto({
+  piece,
+  sharedFields = {},
+  visionFetcher,
+  setErrorMessage,
+  intent = "visionScan",
+  manualSharedEdits = {},
+  requestId = "",
+  draftRevision = null,
+  isRequestActive = null,
+  onReadError = null
+}) {
+  if (!piece || !visionFetcher || !["visionScan", "fullRescan"].includes(intent)) return false;
   const file = piece.photoFiles?.[0];
   const context = intakeRequestContext(piece, sharedFields, manualSharedEdits);
-  const submit = (base64, mime) => visionFetcher.submit({
-    ...context, tab1IntakeRequest: "true", intent, pieceId: piece.id, pieceName: context.canonical_title || piece.piece_name || "",
-    ...(context.canonical_title ? { productTitle: context.canonical_title } : {}),
-    humanPieceId: piece.piece_name || "", imageBase64: base64, imageMimeType: mime || "image/jpeg"
-  }, { method: "post", action: "/app/meta-injector-autofill" });
+  const submit = (base64, mime) => {
+    if (typeof isRequestActive === "function" && !isRequestActive()) return;
+    visionFetcher.submit({
+      ...context, tab1IntakeRequest: "true", intent, pieceId: piece.id,
+      pieceName: hasDraftValue(context.canonical_title) ? String(context.canonical_title) : String(piece.piece_name ?? ""),
+      ...(hasDraftValue(context.canonical_title) ? { productTitle: String(context.canonical_title) } : {}),
+      humanPieceId: String(piece.piece_name ?? ""), imageBase64: base64, imageMimeType: mime || "image/jpeg",
+      ...(hasDraftValue(requestId) ? { requestId: String(requestId) } : {}),
+      ...(draftRevision !== null && draftRevision !== undefined && String(draftRevision).trim() !== "" ? { draftRevision: String(draftRevision) } : {})
+    }, { method: "post", action: "/app/meta-injector-autofill" });
+  };
   // Read the current lead photo, not an earlier photo's asynchronous base64 cache.
   if (file) {
     const reader = new FileReader();
@@ -220,13 +334,37 @@ export function handleScanPhoto({ piece, sharedFields = {}, visionFetcher, setEr
       const raw = String(reader.result || "");
       submit(raw.includes(",") ? raw.slice(raw.indexOf(",") + 1) : raw, file.type);
     };
-    reader.onerror = () => setErrorMessage("Could not read the selected photo. Nothing was saved.");
+    reader.onerror = () => {
+      if (typeof onReadError === "function") onReadError();
+      if (typeof setErrorMessage === "function") setErrorMessage("Could not read the selected photo. Nothing was saved.");
+    };
     reader.readAsDataURL(file);
-  } else if (piece.imageBase64) {
+    return true;
+  }
+  if (piece.imageBase64) {
     const raw = String(piece.imageBase64);
     submit(raw.includes(",") ? raw.slice(raw.indexOf(",") + 1) : raw, piece.imageMimeType);
-  } else setErrorMessage("Choose a photo before scanning.");
+    return true;
+  }
+  if (typeof onReadError === "function") onReadError();
+  if (typeof setErrorMessage === "function") setErrorMessage("Choose a photo before scanning.");
+  return false;
 }
+
+export function handleGeoLookup({ stoneFamily = "", geoFetcher, requestId = "", draftRevision = null, pieceId = "" } = {}) {
+  const trimmedFamily = String(stoneFamily ?? "").trim();
+  if (!trimmedFamily || !geoFetcher) return false;
+  geoFetcher.submit({
+    intent: "geoLookup",
+    tab1IntakeRequest: "true",
+    stoneFamily: trimmedFamily,
+    ...(hasDraftValue(pieceId) ? { pieceId: String(pieceId) } : {}),
+    ...(hasDraftValue(requestId) ? { requestId: String(requestId) } : {}),
+    ...(draftRevision !== null && draftRevision !== undefined && String(draftRevision).trim() !== "" ? { draftRevision: String(draftRevision) } : {})
+  }, { method: "post", action: "/app/meta-injector-autofill" });
+  return true;
+}
+
 // Pure request/error decisions, exercised by the connected tests.
 export function intakeRequestContext(piece, shared = {}, manualSharedEdits = {}) {
   const context = scanContext(piece, shared);
@@ -235,26 +373,76 @@ export function intakeRequestContext(piece, shared = {}, manualSharedEdits = {})
   const supplied = Object.keys(context).filter(key => allowed.has(key) && hasDraftValue(context[key]));
   return {
     ...context, tab1IntakeRequest: "true",
-    operator_locked_fields: JSON.stringify(supplied.filter(key => locks[key])),
-    passive_stored_fields: JSON.stringify(supplied.filter(key => !locks[key]))
+    operator_locked_fields: JSON.stringify(supplied.filter(key => isKeyLocked(locks, key))),
+    passive_stored_fields: JSON.stringify(supplied.filter(key => !isKeyLocked(locks, key)))
   };
 }
+
+function hasValidPendingCorrelation(data, pending, revision) {
+  if (!data || typeof data !== "object" || Array.isArray(data) || !pending || typeof pending !== "object") return false;
+  if (pending.draftRevision === null || pending.draftRevision === undefined || String(pending.draftRevision).trim() === "") return false;
+  if (String(pending.draftRevision) !== String(revision)) return false;
+  if (!hasDraftValue(pending.requestId)) return false;
+  if (data.requestId !== pending.requestId || String(data.draftRevision) !== String(pending.draftRevision)) return false;
+  return true;
+}
+
 export function titleParseResponseDecision(data, pending, revision, pieces = []) {
-  if (!pending || pending.draftRevision !== revision || !pieces.some(piece => piece.id === pending.pieceId)) return "ignore";
+  if (!hasValidPendingCorrelation(data, pending, revision)) return "ignore";
+  if (!Array.isArray(pieces) || !pieces.some(piece => piece && piece.id === pending.pieceId)) return "ignore";
   if (data.intent !== "titleParse" && data.intent !== "unknown") return "ignore";
-  if (data.requestId !== pending.requestId || String(data.draftRevision) !== String(pending.draftRevision)) return "ignore";
-  if (data.pieceId && data.pieceId !== pending.pieceId) return "ignore";
+  if (hasDraftValue(data.pieceId) && String(data.pieceId) !== String(pending.pieceId)) return "ignore";
   if (data.success !== true || !data.titleParse || typeof data.titleParse !== "object" || Array.isArray(data.titleParse) || !Object.keys(data.titleParse).length) return "error";
   return "success";
 }
 
-export function handleGenerateDescription({ sharedFields = {}, pieces = [], descFetcher }) {
+export function scanResponseDecision(data, pending, revision, pieces = []) {
+  if (!hasValidPendingCorrelation(data, pending, revision)) return "ignore";
+  if (!Array.isArray(pieces) || !pieces.some(piece => piece && piece.id === pending.pieceId)) return "ignore";
+  const expectedIntent = pending.intent;
+  const intentMatches = expectedIntent
+    ? (data.intent === expectedIntent || data.intent === "unknown")
+    : (data.intent === "visionScan" || data.intent === "fullRescan" || data.intent === "unknown");
+  if (!intentMatches) return "ignore";
+  if (hasDraftValue(data.pieceId) && String(data.pieceId) !== String(pending.pieceId)) return "ignore";
+  if (hasDraftValue(data.tab2Data?.pieceId) && String(data.tab2Data.pieceId) !== String(pending.pieceId)) return "ignore";
+  if (data.success !== true || !data.tab2Data || typeof data.tab2Data !== "object" || Array.isArray(data.tab2Data) || !Object.keys(data.tab2Data).length) return "error";
+  return "success";
+}
+
+export function geoLookupResponseDecision(data, pending, revision) {
+  if (!hasValidPendingCorrelation(data, pending, revision)) return "ignore";
+  if (data.intent !== "geoLookup" && data.intent !== "unknown") return "ignore";
+  if (hasDraftValue(pending.pieceId) && hasDraftValue(data.pieceId) && String(data.pieceId) !== String(pending.pieceId)) return "ignore";
+  if (hasDraftValue(pending.stoneFamily) && hasDraftValue(data.stoneFamily) && String(data.stoneFamily).trim() !== String(pending.stoneFamily).trim()) return "ignore";
+  if (data.success !== true || !data.geoFields || typeof data.geoFields !== "object" || Array.isArray(data.geoFields)) return "error";
+  return "success";
+}
+
+export function descriptionResponseDecision(data, pending, revision, pieces = []) {
+  if (!hasValidPendingCorrelation(data, pending, revision)) return "ignore";
+  if (!Array.isArray(pieces) || !pieces.some(piece => piece && piece.id === pending.pieceId)) return "ignore";
+  if (data.intent !== "generateDescription" && data.intent !== "unknown") return "ignore";
+  if (hasDraftValue(data.pieceId) && String(data.pieceId) !== String(pending.pieceId)) return "ignore";
+  if (data.success !== true || typeof data.generated_description !== "string" || !data.generated_description.trim()) return "error";
+  return "success";
+}
+
+export function handleGenerateDescription({ sharedFields = {}, pieces = [], descFetcher, requestId = "", draftRevision = null }) {
   const piece = pieces[0];
-  if (!piece) return;
+  if (!piece || !descFetcher) return;
   const context = scanContext(piece, sharedFields);
+  const sharedForRequest = {
+    ...sharedFields,
+    ...(hasDraftValue(sharedFields.origin_page_handle)
+      ? { origin_handle: sharedFields.origin_page_handle }
+      : {})
+  };
   descFetcher.submit({
     intent: "generateDescription", tab1IntakeRequest: "true", pieceId: piece.id,
-    sharedFields: JSON.stringify({ ...sharedFields }),
-    pieceData: JSON.stringify(context)
+    sharedFields: JSON.stringify(sharedForRequest),
+    pieceData: JSON.stringify(context),
+    ...(hasDraftValue(requestId) ? { requestId: String(requestId) } : {}),
+    ...(draftRevision !== null && draftRevision !== undefined && String(draftRevision).trim() !== "" ? { draftRevision: String(draftRevision) } : {})
   }, { method: "post", action: "/app/meta-injector-autofill" });
 }
