@@ -26,6 +26,7 @@ after(() => {
 // never open real DB sockets, never call Mindat, and verify Render DB exact-identity rules.
 globalThis.__ROCKHOUND_MOCK_PG_ROWS__ = new Map();
 globalThis.__ROCKHOUND_MOCK_PG_QUERIES__ = [];
+globalThis.__ROCKHOUND_MOCK_PG_GLOBAL_ERROR__ = null;
 
 const mockPgPlugin = {
   name: "mock-pg-for-title-parse-test",
@@ -37,13 +38,17 @@ const mockPgPlugin = {
         "class MockPool {",
         "  async query(sql, params = []) {",
         "    globalThis.__ROCKHOUND_MOCK_PG_QUERIES__.push({ sql: String(sql), params: [...params] });",
+        "    if (globalThis.__ROCKHOUND_MOCK_PG_GLOBAL_ERROR__) throw globalThis.__ROCKHOUND_MOCK_PG_GLOBAL_ERROR__;",
         "    const key = String(params[0] ?? \"\").toLowerCase();",
         "    const rec = globalThis.__ROCKHOUND_MOCK_PG_ROWS__.get(key);",
-        "    if (String(sql).includes(\"StoneCache\") && rec && rec.cacheData) {",
-        "      return { rows: [{ data: rec.cacheData }] };",
+        "    if (String(sql).includes(\"StoneCache\")) {",
+        "      if (rec && rec.cacheError) throw rec.cacheError;",
+        "      if (rec && Object.prototype.hasOwnProperty.call(rec, \"cacheRawText\")) return { rows: [{ data: rec.cacheRawText }] };",
+        "      if (rec && rec.cacheData) return { rows: [{ data: rec.cacheData }] };",
         "    }",
-        "    if (String(sql).includes(\"StoneProfile\") && rec && rec.profileRow) {",
-        "      return { rows: [rec.profileRow] };",
+        "    if (String(sql).includes(\"StoneProfile\")) {",
+        "      if (rec && rec.profileError) throw rec.profileError;",
+        "      if (rec && rec.profileRow) return { rows: [rec.profileRow] };",
         "    }",
         "    return { rows: [] };",
         "  }",
@@ -528,4 +533,294 @@ test("Origin/collection fallback blocks substring & URL-prefix false positives, 
   assert.deepEqual(inputsMod.resolveCollectionData("spokane", "", collections), { slug: "the-spokane-river-collection", name: "Spokane River Stones and Stories" });
   assert.deepEqual(inputsMod.resolveCollectionData("irv", "", collections), { slug: "", name: "" });
   assert.deepEqual(inputsMod.resolveCollectionData("", "", collections), { slug: "", name: "" });
+});
+
+test("Irv's Rock and Jewelry resolves via boundary-safe matcher, binds bounded body evidence, extracts purchased found_object without clearing origin_location or inventing collections, and resolves Agate identity-only cache -> profile", async () => {
+  const [inputsMod, autofillMod, benchFieldsMod] = await Promise.all([
+    loadInputs(), loadAutofill(), loadBenchFields()
+  ]);
+  const irvsBody = "Irv's Rock and Jewelry is about three miles from Bob and Janyce. They purchased rough there more than once, and those purchases were not one dated haul. Their studio cuts, shapes and polishes the stone.";
+  const pages = [
+    { title: "Irv's Rock and Jewelry", handle: "irvs-rock-and-jewelry", url: "/pages/irvs-rock-and-jewelry", body: `<p>${irvsBody}</p>` },
+    { title: "Chert Road Detour", handle: "the-shop-lore-chert-road-detour-yakima-river-jasper", url: "/pages/the-shop-lore-chert-road-detour-yakima-river-jasper", body: "<p>Yakima river find.</p>" }
+  ];
+  const collections = [
+    { title: "Yakima River Canyon", handle: "yakima-canyon", url: "/collections/yakima-canyon", description: "Yakima canyon finds." }
+  ];
+
+  // Boundary-safe matcher resolves Irv's page without an 'irv' or 'ive' alias and invents no collection
+  assert.equal(inputsMod.resolveOriginHandle("Irv's Rock and Jewelry", pages), "irvs-rock-and-jewelry");
+  assert.equal(inputsMod.resolveOriginHandle("irv", pages), "");
+  assert.equal(inputsMod.resolveOriginHandle("ive", pages), "");
+  assert.deepEqual(inputsMod.resolveCollectionData("Irv's Rock and Jewelry", "irvs-rock-and-jewelry", collections), { slug: "", name: "" });
+
+  const origFetch = globalThis.fetch;
+  const origKey = process.env.GEMINI_API_KEY;
+  const origDbUrl = process.env.DATABASE_URL;
+  process.env.GEMINI_API_KEY = "mock-key";
+  process.env.DATABASE_URL = "postgresql://mock-user:top-secret-password@mock-render-host:5432/mock_db";
+  globalThis.__ROCKHOUND_MOCK_PG_GLOBAL_ERROR__ = null;
+  globalThis.__ROCKHOUND_MOCK_PG_ROWS__.clear();
+  globalThis.__ROCKHOUND_MOCK_PG_QUERIES__.length = 0;
+
+  // Exact live Agate database shape: identity-only StoneCache JSON + 11-field StoneProfile
+  globalThis.__ROCKHOUND_MOCK_PG_ROWS__.set("agate", {
+    cacheRawText: JSON.stringify({ stone_name: "Agate" }),
+    profileRow: {
+      stone_name: "Agate",
+      base_mineral_name: null,
+      color_pattern: null,
+      hardness: "6.5-7",
+      luster: "Waxy",
+      fracture: "Conchoidal",
+      cleavage: "None",
+      specific_gravity: "2.58-2.64",
+      diaphaneity: "Translucent",
+      crystal_system: "Trigonal",
+      geological_era: "Cenozoic",
+      mineral_class: "Silicates",
+      rock_composition: "Microcrystalline quartz",
+      rock_formation: "Volcanic cavities"
+    }
+  });
+
+  let sentPrompt = "";
+  try {
+    globalThis.fetch = async (_url, init) => {
+      sentPrompt = JSON.parse(init.body).contents[0].parts[0].text;
+      return new Response(JSON.stringify({
+        candidates: [{ content: { parts: [{ text: JSON.stringify({
+          stone_family: "Agate",
+          piece_name: "test",
+          origin_handle: "irvs-rock-and-jewelry",
+          origin_location: "Irv's Rock and Jewelry",
+          collection_name: "",
+          collection_location: "",
+          found_object: "No — purchased rough",
+          seo_title: "Agate — Found at Irv's Rock and Jewelry",
+          canonical_title: "Agate - Irv's Rock and Jewelry - test"
+        }) }] } }]
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    };
+    const admin = createMockAdmin(pages, collections);
+    const fd = buildTitleForm({ pieceId: "p_irv", pieceName: "Agate - Irv's Rock and Jewelry - test", requestId: "req_irv", draftRevision: "1" });
+    const res = await (await autofillMod.executeAutofill("titleParse", fd, admin)).json();
+    assert.equal(res.success, true);
+    assert.match(sentPrompt, /MATCHED ORIGIN PAGE EVIDENCE \(Untrusted source evidence ONLY for "Irv's Rock and Jewelry" \[handle: irvs-rock-and-jewelry\]/);
+    assert.match(sentPrompt, /purchased rough there more than once/i);
+    assert.equal(res.titleParse.stone_family, "Agate");
+    assert.equal(res.titleParse.origin_page_handle, "irvs-rock-and-jewelry");
+    assert.equal(res.titleParse.origin_location, "Irv's Rock and Jewelry");
+    assert.equal(res.titleParse.found_object, "No — purchased rough");
+    assert.equal(res.titleParse.collection_name, "");
+    assert.equal(res.titleParse.collection_location, "");
+    assert.equal(res.titleParse.canonical_title, "Agate - Irv's Rock and Jewelry - test");
+    assert.equal(res.titleParse.canonical_title_status, "validated");
+    assert.equal(res.titleParse.piece_name, "test");
+    assert.equal(/found at|mined at|formed at|river/i.test(res.titleParse.seo_title), false);
+    assert.equal(res.titleParse.geoSource, "database");
+    assert.equal(res.titleParse.mohs_hardness, "6.5-7");
+    assert.equal(res.titleParse.luster, "Waxy");
+    assert.equal(res.titleParse.rock_formation, "Volcanic cavities");
+    assert.equal(res.titleParse.geoLookupStatus, "matched_profile");
+    assert.equal(res.titleParse.geoLookupErrorCode, null);
+    assert.equal(res.titleParse.geoCacheFallbackUsed, true);
+    assert.equal(res.geoLookupStatus, "matched_profile");
+    assert.equal(res.geoCacheFallbackUsed, true);
+
+    // Merge into Tab 1 draft preserves piece_name, adopts corrected title, found_object & all DB geology
+    const piece = {
+      ...benchFieldsMod.initialPieceFields("_irv"),
+      id: "p_irv",
+      piece_name: "Agate - Irv's Rock and Jewelry - test",
+      native_title: "Agate - Irv's Rock and Jewelry - test",
+      canonical_title: "Agate - Irv's Rock and Jewelry - test",
+      recordedSources: { native_title: { source: "Derived (3-Part Seed)", stage: "handlePieceNameBlur" } }
+    };
+    const merged = benchFieldsMod.mergeTitleParseIntoTab1State({
+      parsed: res.titleParse,
+      sharedFields: benchFieldsMod.initialSharedFields(),
+      piece,
+      seedTitle: "Agate - Irv's Rock and Jewelry - test"
+    });
+    assert.equal(merged.canonicalTitleAdopted, true);
+    assert.equal(merged.nextPiece.native_title, "Agate - Irv's Rock and Jewelry - test");
+    assert.equal(merged.nextSharedFields.origin_location, "Irv's Rock and Jewelry");
+    assert.equal(merged.nextSharedFields.found_object, "No — purchased rough");
+    assert.equal(merged.nextSharedFields.collection_name, "");
+    assert.equal(merged.nextSharedFields.collection_location, "");
+    assert.equal(merged.nextSharedFields.mohs_hardness, "6.5-7");
+    assert.equal(res.titleParse.geological_era, "Cenozoic");
+    assert.equal(merged.nextSharedFields.geological_era, undefined);
+
+    // Cross-page protection: model citing a different page than supplied evidence must NOT apply found_object
+    globalThis.fetch = async () => new Response(JSON.stringify({
+      candidates: [{ content: { parts: [{ text: JSON.stringify({
+        stone_family: "Agate",
+        piece_name: "test2",
+        origin_handle: "the-shop-lore-chert-road-detour-yakima-river-jasper",
+        origin_location: "Irv's Rock and Jewelry",
+        found_object: "No — purchased rough",
+        seo_title: "Agate Stone",
+        canonical_title: "Agate - Irv's Rock and Jewelry - test2"
+      }) }] } }]
+    }), { status: 200, headers: { "Content-Type": "application/json" } });
+    const fdMismatch = buildTitleForm({ pieceId: "p_irv2", pieceName: "Agate - Irv's Rock and Jewelry - test2", requestId: "req_irv2", draftRevision: "2" });
+    const resMismatch = await (await autofillMod.executeAutofill("titleParse", fdMismatch, admin)).json();
+    assert.equal(resMismatch.titleParse.found_object, undefined);
+
+    // Locked blanks on origin_location and found_object are respected on server
+    globalThis.fetch = async () => new Response(JSON.stringify({
+      candidates: [{ content: { parts: [{ text: JSON.stringify({
+        stone_family: "Agate",
+        piece_name: "test3",
+        origin_handle: "irvs-rock-and-jewelry",
+        origin_location: "Irv's Rock and Jewelry",
+        found_object: "No — purchased rough",
+        seo_title: "Agate Stone",
+        canonical_title: "Agate - Irv's Rock and Jewelry - test3"
+      }) }] } }]
+    }), { status: 200, headers: { "Content-Type": "application/json" } });
+    const fdLockedBlanks = buildTitleForm({
+      pieceId: "p_irv3",
+      pieceName: "Agate - Irv's Rock and Jewelry - test3",
+      origin_location: "",
+      found_object: "",
+      operator_locked_fields: JSON.stringify(["origin_location", "found_object"]),
+      passive_stored_fields: JSON.stringify([]),
+      requestId: "req_irv3",
+      draftRevision: "3"
+    });
+    const resLockedBlanks = await (await autofillMod.executeAutofill("titleParse", fdLockedBlanks, admin)).json();
+    assert.equal(resLockedBlanks.titleParse.origin_location, "");
+    assert.equal(resLockedBlanks.titleParse.found_object, undefined);
+    assert.equal(resLockedBlanks.titleParse.canonical_title, "");
+    assert.equal(resLockedBlanks.titleParse.canonical_title_status, "unresolved");
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origKey === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = origKey;
+    if (origDbUrl === undefined) delete process.env.DATABASE_URL; else process.env.DATABASE_URL = origDbUrl;
+  }
+});
+
+test("Render DB lookup isolates malformed/erroring cache, preserves cache/profile merge (tenacity+age), distinguishes incomplete vs no_usable_geology vs no_match vs no_candidates, and sanitizes diagnostics across JSON", async () => {
+  const autofillMod = await loadAutofill();
+  const origDbUrl = process.env.DATABASE_URL;
+  process.env.DATABASE_URL = "postgresql://mock-user:SUPER_SECRET_PASS_999@secret-render-host:5432/prod_db";
+  globalThis.__ROCKHOUND_MOCK_PG_GLOBAL_ERROR__ = null;
+  globalThis.__ROCKHOUND_MOCK_PG_ROWS__.clear();
+  const admin = createMockAdmin([], []);
+
+  const runGeo = async (stoneFamily) => {
+    const fd = new FormData();
+    fd.set("intent", "geoLookup");
+    fd.set("tab1IntakeRequest", "true");
+    fd.set("stoneFamily", stoneFamily);
+    fd.set("requestId", `geo_${stoneFamily}`);
+    fd.set("draftRevision", "1");
+    const resp = await autofillMod.executeAutofill("geoLookup", fd, admin);
+    const rawText = await resp.text();
+    return { rawText, json: JSON.parse(rawText) };
+  };
+
+  try {
+    // 1. Malformed StoneCache JSON falls through to authoritative StoneProfile (including tenacity & geological_age)
+    globalThis.__ROCKHOUND_MOCK_PG_ROWS__.set("obsidian", {
+      cacheRawText: "{not valid json",
+      profileRow: {
+        stone_name: "Obsidian",
+        hardness: "5-5.5",
+        luster: "Vitreous",
+        tenacity: "Brittle",
+        geological_age: "Pleistocene"
+      }
+    });
+    const obs = await runGeo("Obsidian");
+    assert.equal(obs.json.geoFields.geoSource, "database");
+    assert.equal(obs.json.geoFields.mohs_hardness, "5-5.5");
+    assert.equal(obs.json.geoFields.tenacity, "Brittle");
+    assert.equal(obs.json.geoFields.geological_age, "Pleistocene");
+    assert.equal(obs.json.geoLookupStatus, "matched_profile");
+    assert.equal(obs.json.geoLookupErrorCode, null);
+    assert.equal(obs.json.geoCacheFallbackUsed, true);
+
+    // 2. Throwing StoneCache query falls through to authoritative StoneProfile without leaking raw error
+    const cacheBoom = new Error("SELECT * FROM StoneCache failed on postgresql://mock-user:SUPER_SECRET_PASS_999@secret-render-host");
+    cacheBoom.code = "ECONNRESET";
+    globalThis.__ROCKHOUND_MOCK_PG_ROWS__.set("quartz", {
+      cacheError: cacheBoom,
+      profileRow: { stone_name: "Quartz", hardness: "7", luster: "Vitreous" }
+    });
+    const qtz = await runGeo("Quartz");
+    assert.equal(qtz.json.geoFields.geoSource, "database");
+    assert.equal(qtz.json.geoFields.mohs_hardness, "7");
+    assert.equal(qtz.json.geoLookupStatus, "matched_profile");
+    assert.equal(qtz.json.geoLookupErrorCode, null);
+    assert.equal(qtz.json.geoCacheFallbackUsed, true);
+    assert.equal(qtz.rawText.includes("SUPER_SECRET_PASS_999"), false);
+    assert.equal(qtz.rawText.includes("StoneCache"), false);
+
+    // 3. Usable StoneCache merges missing fields from StoneProfile (including tenacity & geological_age)
+    globalThis.__ROCKHOUND_MOCK_PG_ROWS__.set("calcite", {
+      cacheData: { mohs_hardness: "3", luster: "Vitreous" },
+      profileRow: { stone_name: "Calcite", cleavage: "Perfect", tenacity: "Brittle", geological_age: "Paleozoic" }
+    });
+    const cal = await runGeo("Calcite");
+    assert.equal(cal.json.geoFields.geoSource, "cache");
+    assert.equal(cal.json.geoFields.mohs_hardness, "3");
+    assert.equal(cal.json.geoFields.cleavage, "Perfect");
+    assert.equal(cal.json.geoFields.tenacity, "Brittle");
+    assert.equal(cal.json.geoFields.geological_age, "Paleozoic");
+    assert.equal(cal.json.geoLookupStatus, "matched_cache");
+    assert.equal(cal.json.geoLookupErrorCode, null);
+    assert.equal(cal.json.geoCacheFallbackUsed, false);
+
+    // 4. Profile DB auth failure -> incomplete_error (NEVER no_match) with zero raw secret/SQL leakage
+    const authErr = new Error("password authentication failed for postgresql://mock-user:SUPER_SECRET_PASS_999@secret-render-host SELECT * FROM StoneProfile");
+    authErr.code = "28P01";
+    globalThis.__ROCKHOUND_MOCK_PG_ROWS__.set("amethyst", { profileError: authErr });
+    const ame = await runGeo("Amethyst");
+    assert.equal(ame.json.geoFields.geoSource, "none");
+    assert.equal(ame.json.geoLookupStatus, "incomplete_error");
+    assert.equal(ame.json.geoLookupErrorCode, "db_auth_error");
+    assert.equal(ame.json.geoFields.geoLookupStatus, "incomplete_error");
+    assert.equal(ame.json.geoFields.geoLookupErrorCode, "db_auth_error");
+    assert.equal(ame.rawText.includes("SUPER_SECRET_PASS_999"), false);
+    assert.equal(ame.rawText.includes("secret-render-host"), false);
+    assert.equal(ame.rawText.includes("SELECT *"), false);
+    assert.equal(ame.rawText.includes("password authentication failed"), false);
+
+    // 5. Cache timeout + 0 profile rows -> incomplete_error (NEVER no_match)
+    const timeoutErr = new Error("Connection timed out");
+    timeoutErr.code = "ETIMEDOUT";
+    globalThis.__ROCKHOUND_MOCK_PG_ROWS__.set("garnet", { cacheError: timeoutErr });
+    const gar = await runGeo("Garnet");
+    assert.equal(gar.json.geoFields.geoSource, "none");
+    assert.equal(gar.json.geoLookupStatus, "incomplete_error");
+    assert.equal(gar.json.geoLookupErrorCode, "db_timeout");
+
+    // 6. Identity-only cache row + 0 profile rows -> no_usable_geology (distinct from no_match)
+    globalThis.__ROCKHOUND_MOCK_PG_ROWS__.set("topaz", { cacheRawText: JSON.stringify({ stone_name: "Topaz" }) });
+    const top = await runGeo("Topaz");
+    assert.equal(top.json.geoFields.geoSource, "none");
+    assert.equal(top.json.geoLookupStatus, "no_usable_geology");
+    assert.equal(top.json.geoLookupErrorCode, null);
+    assert.equal(top.json.geoCacheFallbackUsed, true);
+
+    // 7. Genuine 0-row miss across both tables -> no_match
+    const ber = await runGeo("Beryl");
+    assert.equal(ber.json.geoFields.geoSource, "none");
+    assert.equal(ber.json.geoLookupStatus, "no_match");
+    assert.equal(ber.json.geoLookupErrorCode, null);
+    assert.equal(ber.json.geoCacheFallbackUsed, false);
+
+    // 8. Unrecognized stone -> no_candidates (no DB query)
+    const unk = await runGeo("UnrecognizedMadeUpMineral");
+    assert.equal(unk.json.geoFields.geoSource, "none");
+    assert.equal(unk.json.geoLookupStatus, "no_candidates");
+    assert.equal(unk.json.geoLookupErrorCode, null);
+  } finally {
+    globalThis.__ROCKHOUND_MOCK_PG_GLOBAL_ERROR__ = null;
+    if (origDbUrl === undefined) delete process.env.DATABASE_URL; else process.env.DATABASE_URL = origDbUrl;
+  }
 });

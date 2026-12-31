@@ -724,7 +724,6 @@ export function resolveOriginHandle(locationSegment, pagesList, explicitHandle =
 
   let targetHandle = "";
   if (cleanLoc.includes("richardson")) targetHandle = "the-richardson-strike";
-  else if (cleanLoc.includes("irv")) targetHandle = "";
   else if (cleanLoc.includes("spokane")) targetHandle = "";
   else if (cleanLoc.includes("north fork") || cleanLoc.includes("north-fork") || cleanLoc.includes("cda") || cleanLoc === "nor" || cleanLoc.startsWith("nor ")) targetHandle = "the-north-fork-strike";
   else if (cleanLoc.includes("yakima") || cleanLoc.includes("chert") || cleanLoc === "yak" || cleanLoc.startsWith("yak ")) targetHandle = "the-shop-lore-chert-road-detour-yakima-river-jasper";
@@ -791,7 +790,6 @@ export function resolveCollectionData(locationSegment, defaultOriginSlug, collec
   if (cleanLoc.includes("yakima") || cleanLoc.includes("chert") || cleanLoc === "yak" || cleanLoc.startsWith("yak ")) { targetSlug = "yakima-canyon"; targetName = "Yakima River Canyon"; }
   else if (cleanLoc.includes("richardson")) { targetSlug = "richardsons-rock-ranch"; targetName = "Richardson's Rock Ranch Collection"; }
   else if (cleanLoc.includes("spokane")) { targetSlug = "the-spokane-river-collection"; targetName = "Spokane River Stones and Stories"; }
-  else if (cleanLoc.includes("irv")) { targetSlug = ""; targetName = ""; }
   else if (cleanLoc.includes("north fork") || cleanLoc.includes("north-fork") || cleanLoc.includes("cda") || cleanLoc === "nor" || cleanLoc.startsWith("nor ")) { targetSlug = "north-fork-cda-collection"; targetName = "North Fork CdA Collection"; }
   else {
     const cleanLocHandle = cleanLoc.replace(/^\/?collections\//i, "").replace(/\/+$/, "").trim();

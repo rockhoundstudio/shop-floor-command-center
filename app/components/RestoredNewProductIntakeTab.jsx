@@ -822,7 +822,16 @@ export function NewProductIntakeTab({ fetcher }) {
     }
     const geo = data.geoFields;
     if (!hasDatabaseGeology(geo)) {
-      setIntakeNotice(`No authoritative Render DB geology record matched "${pending.stoneFamily}". Existing manual/locked values preserved; unmatched geology fields remain unresolved.`);
+      const geoStatus = geo?.geoLookupStatus || data.geoLookupStatus || "";
+      const geoErrCode = geo?.geoLookupErrorCode || data.geoLookupErrorCode || "";
+      const geoNoticeMsg = geoStatus === "incomplete_error"
+        ? `Render DB geology lookup for "${pending.stoneFamily}" was incomplete (${geoErrCode || "db_query_error"}). Existing manual/locked values preserved; unmatched geology fields remain unresolved.`
+        : geoStatus === "no_usable_geology"
+          ? `Render DB record for "${pending.stoneFamily}" contained no usable geology values. Existing manual/locked values preserved; unmatched geology fields remain unresolved.`
+          : geoStatus === "no_candidates"
+            ? `Render DB geology lookup skipped for "${pending.stoneFamily}" (no verified stone candidate). Existing manual/locked values preserved.`
+            : `No authoritative Render DB geology record matched "${pending.stoneFamily}". Existing manual/locked values preserved; unmatched geology fields remain unresolved.`;
+      setIntakeNotice(geoNoticeMsg);
       return;
     }
     const fields = { ...geo, mohs_hardness: geo.mohs_hardness ?? geo.hardness, fracture_pattern: geo.fracture_pattern ?? geo.fracture };
@@ -899,14 +908,25 @@ export function NewProductIntakeTab({ fetcher }) {
       : (merged.canonicalTitleStatus === "held_manual_lock" || merged.canonicalTitleStatus === "held_existing_title")
         ? "Title: manual/existing title preserved"
         : `Title: unresolved (${(merged.unresolvedTitleParts?.length ? merged.unresolvedTitleParts : ["stone_family/origin_location"]).join(", ")}) — seed preserved`;
+    const tpGeoStatus = parsed.geoLookupStatus || data.geoLookupStatus || "";
+    const tpGeoErrCode = parsed.geoLookupErrorCode || data.geoLookupErrorCode || "";
+    const tpGeoNote = hasDatabaseGeology(parsed)
+      ? `Render DB geology: ${tpGeoAccepted} accepted, ${tpGeoHeld} held${parsed.geoCacheFallbackUsed ? " (profile fallback)" : ""}`
+      : tpGeoStatus === "incomplete_error"
+        ? `Render DB geology: lookup incomplete (${tpGeoErrCode || "db_query_error"})`
+        : tpGeoStatus === "no_usable_geology"
+          ? "Render DB geology: record has no usable geology"
+          : tpGeoStatus === "no_candidates"
+            ? "Render DB geology: not queried (no verified stone)"
+            : tpGeoStatus === "no_match"
+              ? "Render DB geology: no matching record"
+              : "Render DB geology: unresolved";
     const tpNotes = [
       titleNote,
       hasDraftValue(parsed.stone_family) ? `Family: ${parsed.stone_family}` : "Stone Family: unresolved",
       hasDraftValue(parsed.origin_location) ? `Origin: ${parsed.origin_location}` : "Origin: unresolved",
       `Proposals: ${tpAcceptedCount + tpHeldCount} returned (${tpAcceptedCount} accepted, ${tpHeldCount} held)`,
-      hasDatabaseGeology(parsed)
-        ? `Render DB geology: ${tpGeoAccepted} accepted, ${tpGeoHeld} held`
-        : "Render DB geology: unresolved"
+      tpGeoNote
     ];
     setIntakeNotice(`Title parsed for "${tpPieceLabel}" — ${tpNotes.join(" | ")}. Review Drawers 4-12 below; nothing saved.`);
     showTimedTitleToast("Title parsed, proposals ready for review. Nothing saved.", false);

@@ -125,18 +125,136 @@ function createEmptyGeoResult() {
   };
 }
 
+export const ALLOWED_GEO_LOOKUP_STATUSES = Object.freeze([
+  "matched_cache",
+  "matched_profile",
+  "no_match",
+  "no_usable_geology",
+  "no_candidates",
+  "incomplete_error"
+]);
+
+export const ALLOWED_GEO_LOOKUP_ERROR_CODES = Object.freeze([
+  "missing_database_url",
+  "db_connection_refused",
+  "db_host_unresolved",
+  "db_timeout",
+  "db_tls_error",
+  "db_auth_error",
+  "db_schema_error",
+  "db_cache_malformed_json",
+  "db_query_error"
+]);
+
+const ALLOWED_GEO_STATUS_SET = new Set(ALLOWED_GEO_LOOKUP_STATUSES);
+const ALLOWED_GEO_ERROR_CODE_SET = new Set(ALLOWED_GEO_LOOKUP_ERROR_CODES);
+
+export function classifySafeDbErrorCode(err) {
+  const hasDbUrl = Boolean(
+    typeof process !== "undefined" &&
+    typeof process.env?.DATABASE_URL === "string" &&
+    process.env.DATABASE_URL.trim() !== ""
+  );
+  if (!err || typeof err !== "object") {
+    return hasDbUrl ? "db_query_error" : "missing_database_url";
+  }
+  const rawCode = String(err.code || err.errno || "").trim().toUpperCase();
+  const rawMsg = String(err.message || "").toLowerCase();
+  if (rawCode === "DB_CACHE_MALFORMED_JSON") return "db_cache_malformed_json";
+  if (
+    !hasDbUrl &&
+    (rawCode === "ECONNREFUSED" || rawCode === "ENOENT" || rawMsg.includes("econnrefused") || rawMsg.includes("database_url"))
+  ) {
+    return "missing_database_url";
+  }
+  if (rawCode === "28P01" || rawCode === "28000" || rawMsg.includes("password authentication failed") || rawMsg.includes("no pg_hba.conf entry")) {
+    return "db_auth_error";
+  }
+  if (rawCode === "42P01" || rawCode === "42703" || rawMsg.includes("does not exist")) {
+    return "db_schema_error";
+  }
+  if (
+    rawCode === "DEPTH_ZERO_SELF_SIGNED_CERT" ||
+    rawCode === "SELF_SIGNED_CERT_IN_CHAIN" ||
+    rawCode === "UNABLE_TO_VERIFY_LEAF_SIGNATURE" ||
+    rawCode === "CERT_HAS_EXPIRED" ||
+    rawCode === "ERR_TLS_CERT_ALTNAME_INVALID" ||
+    rawMsg.includes("does not support ssl") ||
+    rawMsg.includes("ssl") ||
+    rawMsg.includes("tls") ||
+    rawMsg.includes("certificate")
+  ) {
+    return "db_tls_error";
+  }
+  if (rawCode === "ECONNREFUSED" || rawMsg.includes("econnrefused")) {
+    return "db_connection_refused";
+  }
+  if (rawCode === "ENOTFOUND" || rawCode === "EAI_AGAIN" || rawMsg.includes("getaddrinfo")) {
+    return "db_host_unresolved";
+  }
+  if (rawCode === "ETIMEDOUT" || rawCode === "57014" || rawMsg.includes("timeout") || rawMsg.includes("timed out")) {
+    return "db_timeout";
+  }
+  if (!hasDbUrl) return "missing_database_url";
+  return "db_query_error";
+}
+
+export function extractSafeGeoLookupDiagnostics(geoResult, { lookupAttempted = true } = {}) {
+  const meta = geoResult && typeof geoResult === "object" ? geoResult._dbLookupMeta : null;
+  const fallbackUsed = Boolean(meta?.geoCacheFallbackUsed);
+  if (!lookupAttempted) {
+    return {
+      geoLookupStatus: "no_candidates",
+      geoLookupErrorCode: null,
+      geoCacheFallbackUsed: false
+    };
+  }
+  let status = typeof meta?.geoLookupStatus === "string" && ALLOWED_GEO_STATUS_SET.has(meta.geoLookupStatus)
+    ? meta.geoLookupStatus
+    : null;
+  if (!status) {
+    if (geoResult?.geoSource === "cache") status = "matched_cache";
+    else if (geoResult?.geoSource === "database") status = "matched_profile";
+    else if (meta?.dbReadError || meta?.dbLookupComplete === false) status = "incomplete_error";
+    else if (Array.isArray(meta?.dbCandidatesTried) && meta.dbCandidatesTried.length === 0) status = "no_candidates";
+    else status = "no_match";
+  }
+  const rawErrCode = typeof meta?.geoLookupErrorCode === "string" ? meta.geoLookupErrorCode : null;
+  const errorCode = status === "incomplete_error"
+    ? (rawErrCode && ALLOWED_GEO_ERROR_CODE_SET.has(rawErrCode) ? rawErrCode : "db_query_error")
+    : null;
+  return {
+    geoLookupStatus: status,
+    geoLookupErrorCode: errorCode,
+    geoCacheFallbackUsed: fallbackUsed
+  };
+}
+
 function createFailClosedGeoResultWithMeta({
   dbLookupComplete,
   dbCandidatesTried = [],
-  dbReadError = null
+  dbReadError = null,
+  geoLookupStatus = null,
+  geoLookupErrorCode = null,
+  geoCacheFallbackUsed = false
 }) {
   const empty = createEmptyGeoResult();
+  const isComplete = Boolean(dbLookupComplete && !dbReadError);
+  const validatedStatus = typeof geoLookupStatus === "string" && ALLOWED_GEO_STATUS_SET.has(geoLookupStatus)
+    ? geoLookupStatus
+    : (!isComplete ? "incomplete_error" : (Array.isArray(dbCandidatesTried) && dbCandidatesTried.length === 0 ? "no_candidates" : "no_match"));
+  const validatedErrCode = validatedStatus === "incomplete_error"
+    ? (typeof geoLookupErrorCode === "string" && ALLOWED_GEO_ERROR_CODE_SET.has(geoLookupErrorCode) ? geoLookupErrorCode : "db_query_error")
+    : null;
   Object.defineProperty(empty, "_dbLookupMeta", {
     value: {
-      dbLookupComplete: Boolean(dbLookupComplete && !dbReadError),
+      dbLookupComplete: isComplete,
       dbMatchedStoneName: null,
       dbCandidatesTried: Array.isArray(dbCandidatesTried) ? [...dbCandidatesTried] : [],
-      dbReadError: dbReadError || null
+      dbReadError: dbReadError || null,
+      geoLookupStatus: validatedStatus,
+      geoLookupErrorCode: validatedErrCode,
+      geoCacheFallbackUsed: Boolean(geoCacheFallbackUsed)
     },
     enumerable: false
   });
@@ -152,7 +270,19 @@ export async function getGeoData(admin, stoneFamily, options = {}) {
   const attachDbLookupMeta = Boolean(requireAuthoritativeDbOnly || exactCandidatesOnly);
   const emptyGeo = createEmptyGeoResult();
 
-  if (!admin) return emptyGeo;
+  if (!admin) {
+    if (attachDbLookupMeta) {
+      return createFailClosedGeoResultWithMeta({
+        dbLookupComplete: false,
+        dbCandidatesTried: [],
+        dbReadError: "Missing admin context.",
+        geoLookupStatus: "incomplete_error",
+        geoLookupErrorCode: "db_query_error",
+        geoCacheFallbackUsed: false
+      });
+    }
+    return emptyGeo;
+  }
 
   const rawCandidates = Array.isArray(stoneFamily) ? stoneFamily : [stoneFamily];
   const fullCandidates = [];
@@ -183,7 +313,10 @@ export async function getGeoData(admin, stoneFamily, options = {}) {
       return createFailClosedGeoResultWithMeta({
         dbLookupComplete: true,
         dbCandidatesTried: [],
-        dbReadError: null
+        dbReadError: null,
+        geoLookupStatus: "no_candidates",
+        geoLookupErrorCode: null,
+        geoCacheFallbackUsed: false
       });
     }
     return emptyGeo;
@@ -199,7 +332,10 @@ export async function getGeoData(admin, stoneFamily, options = {}) {
       return createFailClosedGeoResultWithMeta({
         dbLookupComplete: true,
         dbCandidatesTried: [],
-        dbReadError: null
+        dbReadError: null,
+        geoLookupStatus: "no_candidates",
+        geoLookupErrorCode: null,
+        geoCacheFallbackUsed: false
       });
     }
     return emptyGeo;
@@ -416,115 +552,179 @@ export async function getGeoData(admin, stoneFamily, options = {}) {
       return createFailClosedGeoResultWithMeta({
         dbLookupComplete: true,
         dbCandidatesTried: [],
-        dbReadError: null
+        dbReadError: null,
+        geoLookupStatus: "no_candidates",
+        geoLookupErrorCode: null,
+        geoCacheFallbackUsed: false
       });
     }
     return emptyGeo;
   }
 
   let dbReadError = null;
+  let profileErrorCode = null;
+  let cacheErrorCode = null;
+  let cacheErrorOccurred = false;
+  let profileErrorOccurred = false;
+  let cacheFallbackUsed = false;
+  let sawUnusableRecord = false;
 
   // 1 & 2. Authoritative Postgres Lookup by Candidate Identity Priority:
   // For each ordered candidate in dbCandidateOrder, check StoneCache first and
   // StoneProfile second for THAT candidate before moving to the next candidate.
-  // Never merge a generic fallback candidate's cache/profile fields into a
-  // preceding specific candidate's record.
-  try {
-    for (const candidateLower of dbCandidateOrder) {
-      let matchedNormalizedCache = null;
+  // Isolate StoneCache query/JSON errors so exact authoritative StoneProfile reads
+  // still run without merging a generic fallback candidate into a specific one.
+  for (const candidateLower of dbCandidateOrder) {
+    let matchedNormalizedCache = null;
+    let candidateCacheFallback = false;
 
+    try {
       const cacheRows = await queryPostgres(
         'SELECT data FROM "StoneCache" WHERE LOWER("stone_name") = $1 LIMIT 1',
         [candidateLower]
       );
-      if (cacheRows.length > 0 && cacheRows[0].data) {
-        const parsed =
-          typeof cacheRows[0].data === "string"
-            ? JSON.parse(cacheRows[0].data)
-            : cacheRows[0].data;
-        const { normalized, hasUsableGeoField } = normalizeStoneCacheObject(parsed);
-        if (hasUsableGeoField && normalized) {
-          matchedNormalizedCache = normalized;
-        }
-      }
-
-      if (matchedNormalizedCache) {
-        const hasMissingCanonicalField = CANONICAL_GEO_FIELD_KEYS.some(
-          (k) => !matchedNormalizedCache[k]
-        );
-        let matchingProfileGeo = null;
-        if (hasMissingCanonicalField) {
+      if (cacheRows.length > 0) {
+        const rawCacheCell = cacheRows[0].data;
+        if (rawCacheCell !== null && rawCacheCell !== undefined && String(rawCacheCell).trim() !== "") {
+          let parsed = null;
+          let parseFailed = false;
           try {
-            matchingProfileGeo = await loadStoneProfileForName(candidateLower);
-          } catch (profileErr) {}
-        }
-
-        const mergedCacheResult = {
-          ...emptyGeo,
-          ...(matchingProfileGeo || {}),
-          ...matchedNormalizedCache,
-          tenacity: matchedNormalizedCache.tenacity || matchingProfileGeo?.tenacity || "",
-          geological_age: matchedNormalizedCache.geological_age || matchingProfileGeo?.geological_age || "",
-          geoSource: "cache"
-        };
-        const hasAnyUsableMergedField = CANONICAL_GEO_FIELD_KEYS.some(
-          (k) => typeof mergedCacheResult[k] === "string" && mergedCacheResult[k].trim() !== ""
-        );
-        if (hasAnyUsableMergedField) {
-          if (attachDbLookupMeta) {
-            Object.defineProperty(mergedCacheResult, "_dbLookupMeta", {
-              value: {
-                dbLookupComplete: true,
-                dbMatchedStoneName: candidateLower,
-                dbCandidatesTried: dbCandidateOrder,
-                dbReadError: null
-              },
-              enumerable: false
-            });
+            parsed = typeof rawCacheCell === "string" ? JSON.parse(rawCacheCell) : rawCacheCell;
+          } catch {
+            parseFailed = true;
+            cacheErrorOccurred = true;
+            if (!cacheErrorCode) cacheErrorCode = "db_cache_malformed_json";
+            candidateCacheFallback = true;
+            cacheFallbackUsed = true;
           }
-          return mergedCacheResult;
+          if (!parseFailed) {
+            const { normalized, hasUsableGeoField } = normalizeStoneCacheObject(parsed);
+            if (hasUsableGeoField && normalized) {
+              matchedNormalizedCache = normalized;
+            } else {
+              sawUnusableRecord = true;
+              candidateCacheFallback = true;
+              cacheFallbackUsed = true;
+            }
+          }
+        } else {
+          sawUnusableRecord = true;
+          candidateCacheFallback = true;
+          cacheFallbackUsed = true;
         }
       }
+    } catch (cacheErr) {
+      cacheErrorOccurred = true;
+      if (!cacheErrorCode) cacheErrorCode = classifySafeDbErrorCode(cacheErr);
+      candidateCacheFallback = true;
+      cacheFallbackUsed = true;
+    }
 
-      const profileGeo = await loadStoneProfileForName(candidateLower);
-      if (profileGeo) {
-        const profileResult = {
-          ...emptyGeo,
-          ...profileGeo,
-          tenacity: profileGeo.tenacity || "",
-          geological_age: profileGeo.geological_age || "",
-          geoSource: "database"
-        };
-        const hasAnyUsableProfileField = CANONICAL_GEO_FIELD_KEYS.some(
-          (k) => typeof profileResult[k] === "string" && profileResult[k].trim() !== ""
-        );
-        if (hasAnyUsableProfileField) {
-          if (attachDbLookupMeta) {
-            Object.defineProperty(profileResult, "_dbLookupMeta", {
-              value: {
-                dbLookupComplete: true,
-                dbMatchedStoneName: candidateLower,
-                dbCandidatesTried: dbCandidateOrder,
-                dbReadError: null
-              },
-              enumerable: false
-            });
-          }
-          return profileResult;
+    if (matchedNormalizedCache) {
+      const hasMissingCanonicalField = CANONICAL_GEO_FIELD_KEYS.some(
+        (k) => !matchedNormalizedCache[k]
+      );
+      let matchingProfileGeo = null;
+      if (hasMissingCanonicalField) {
+        try {
+          matchingProfileGeo = await loadStoneProfileForName(candidateLower);
+        } catch (profileErr) {}
+      }
+
+      const mergedCacheResult = {
+        ...emptyGeo,
+        ...(matchingProfileGeo || {}),
+        ...matchedNormalizedCache,
+        tenacity: matchedNormalizedCache.tenacity || matchingProfileGeo?.tenacity || "",
+        geological_age: matchedNormalizedCache.geological_age || matchingProfileGeo?.geological_age || "",
+        geoSource: "cache"
+      };
+      const hasAnyUsableMergedField = CANONICAL_GEO_FIELD_KEYS.some(
+        (k) => typeof mergedCacheResult[k] === "string" && mergedCacheResult[k].trim() !== ""
+      );
+      if (hasAnyUsableMergedField) {
+        if (attachDbLookupMeta) {
+          Object.defineProperty(mergedCacheResult, "_dbLookupMeta", {
+            value: {
+              dbLookupComplete: true,
+              dbMatchedStoneName: candidateLower,
+              dbCandidatesTried: dbCandidateOrder,
+              dbReadError: null,
+              geoLookupStatus: "matched_cache",
+              geoLookupErrorCode: null,
+              geoCacheFallbackUsed: false
+            },
+            enumerable: false
+          });
         }
+        return mergedCacheResult;
       }
     }
-  } catch (err) {
-    dbReadError = err?.message || "Database geology query failed.";
+
+    let profileGeo = null;
+    try {
+      profileGeo = await loadStoneProfileForName(candidateLower);
+    } catch (profileErr) {
+      profileErrorOccurred = true;
+      if (!profileErrorCode) profileErrorCode = classifySafeDbErrorCode(profileErr);
+      if (!dbReadError) dbReadError = profileErr?.message || "Database geology query failed.";
+    }
+
+    if (profileGeo) {
+      const profileResult = {
+        ...emptyGeo,
+        ...profileGeo,
+        tenacity: profileGeo.tenacity || "",
+        geological_age: profileGeo.geological_age || "",
+        geoSource: "database"
+      };
+      const hasAnyUsableProfileField = CANONICAL_GEO_FIELD_KEYS.some(
+        (k) => typeof profileResult[k] === "string" && profileResult[k].trim() !== ""
+      );
+      if (hasAnyUsableProfileField) {
+        if (attachDbLookupMeta) {
+          Object.defineProperty(profileResult, "_dbLookupMeta", {
+            value: {
+              dbLookupComplete: true,
+              dbMatchedStoneName: candidateLower,
+              dbCandidatesTried: dbCandidateOrder,
+              dbReadError: null,
+              geoLookupStatus: "matched_profile",
+              geoLookupErrorCode: null,
+              geoCacheFallbackUsed: Boolean(candidateCacheFallback || cacheFallbackUsed)
+            },
+            enumerable: false
+          });
+        }
+        return profileResult;
+      }
+      sawUnusableRecord = true;
+    }
+  }
+
+  const anyLookupError = Boolean(profileErrorOccurred || cacheErrorOccurred);
+  const safeErrorCode = anyLookupError
+    ? (profileErrorCode || cacheErrorCode || "db_query_error")
+    : null;
+  if (anyLookupError && !dbReadError) {
+    dbReadError = cacheErrorCode === "db_cache_malformed_json"
+      ? "StoneCache JSON could not be parsed."
+      : "Database geology query failed.";
   }
 
   // If DB read failed or caller requires authoritative DB evidence only or exact candidates only,
   // never fall back to static GEO_LIBRARY or Mindat to masquerade as verified DB truth.
-  if (dbReadError || requireAuthoritativeDbOnly || exactCandidatesOnly) {
+  if (anyLookupError || requireAuthoritativeDbOnly || exactCandidatesOnly) {
+    const finalStatus = anyLookupError
+      ? "incomplete_error"
+      : (sawUnusableRecord ? "no_usable_geology" : "no_match");
     return createFailClosedGeoResultWithMeta({
-      dbLookupComplete: !dbReadError,
+      dbLookupComplete: !anyLookupError,
       dbCandidatesTried: dbCandidateOrder,
-      dbReadError
+      dbReadError: anyLookupError ? dbReadError : null,
+      geoLookupStatus: finalStatus,
+      geoLookupErrorCode: safeErrorCode,
+      geoCacheFallbackUsed: Boolean(cacheFallbackUsed)
     });
   }
 
