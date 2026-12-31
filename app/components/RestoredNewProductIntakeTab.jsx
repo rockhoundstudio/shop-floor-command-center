@@ -489,7 +489,13 @@ export function NewProductIntakeTab({ fetcher }) {
     // Keep the complete seed visible until success. A failed request can be retried by blur.
     setPieces(previous => previous.map(piece => {
       if (piece.id !== id) return piece;
-      const locked = piece.manualPieceEdits?.canonical_title || piece.manualPieceEdits?.native_title;
+      const existingTitleStage = piece.recordedSources?.native_title?.stage || piece.recordedSources?.canonical_title?.stage || "";
+      const hasProtectedExternalTitle = Boolean(
+        (hasDraftValue(piece.native_title) || hasDraftValue(piece.canonical_title)) &&
+        existingTitleStage !== "handlePieceNameBlur" &&
+        existingTitleStage !== "titleParse"
+      );
+      const locked = Boolean(piece.manualPieceEdits?.canonical_title || piece.manualPieceEdits?.native_title || hasProtectedExternalTitle);
       if (locked) return piece;
       return {
         ...piece, canonical_title: normalizedSeed, native_title: normalizedSeed,
@@ -854,7 +860,8 @@ export function NewProductIntakeTab({ fetcher }) {
     const merged = mergeTitleParseIntoTab1State({
       parsed, sharedFields: latestShared.current, piece: currentPiece,
       manualSharedEdits: manualSharedEditsRef.current,
-      manualPieceEdits: currentPiece.manualPieceEdits || {}
+      manualPieceEdits: currentPiece.manualPieceEdits || {},
+      seedTitle: pending.seedString
     });
     merged.sharedSourceUpdates.forEach(({ key, source, stage }) => recordSharedSource(key, source, stage));
     setSharedFields(merged.nextSharedFields);
@@ -863,7 +870,8 @@ export function NewProductIntakeTab({ fetcher }) {
       const row = mergeTitleParseIntoTab1State({
         parsed, sharedFields: merged.nextSharedFields, piece,
         manualSharedEdits: manualSharedEditsRef.current,
-        manualPieceEdits: piece.manualPieceEdits || {}
+        manualPieceEdits: piece.manualPieceEdits || {},
+        seedTitle: pending.seedString
       }).nextPiece;
       const resolvedPieceId = hasDraftValue(pending.extractedPieceId)
         ? String(pending.extractedPieceId)
@@ -886,7 +894,13 @@ export function NewProductIntakeTab({ fetcher }) {
     const geoKeySet = new Set(GEOLOGY_FIELD_KEYS);
     const tpGeoAccepted = merged.sharedAcceptedKeys.filter(k => geoKeySet.has(k)).length;
     const tpGeoHeld = merged.sharedHeldKeys.filter(k => geoKeySet.has(k)).length;
+    const titleNote = merged.canonicalTitleAdopted
+      ? `Corrected Title: "${merged.nextPiece.native_title}"`
+      : (merged.canonicalTitleStatus === "held_manual_lock" || merged.canonicalTitleStatus === "held_existing_title")
+        ? "Title: manual/existing title preserved"
+        : `Title: unresolved (${(merged.unresolvedTitleParts?.length ? merged.unresolvedTitleParts : ["stone_family/origin_location"]).join(", ")}) — seed preserved`;
     const tpNotes = [
+      titleNote,
       hasDraftValue(parsed.stone_family) ? `Family: ${parsed.stone_family}` : "Stone Family: unresolved",
       hasDraftValue(parsed.origin_location) ? `Origin: ${parsed.origin_location}` : "Origin: unresolved",
       `Proposals: ${tpAcceptedCount + tpHeldCount} returned (${tpAcceptedCount} accepted, ${tpHeldCount} held)`,

@@ -648,9 +648,74 @@ export function resolveEvidencedOriginLocation(rawOrigin) {
   return enforceOriginOverrides(raw);
 }
 
+function extractCleanResourceHandle(item, kind) {
+  const rawHandle = typeof item?.handle === "string" ? item.handle.trim() : "";
+  if (rawHandle) {
+    return rawHandle.replace(/^\/?(?:pages|collections)\//i, "").replace(/\/+$/, "").trim().toLowerCase();
+  }
+  const rawUrl = typeof item?.url === "string" ? item.url.trim() : "";
+  if (!rawUrl) return "";
+  const strippedPath = rawUrl.replace(/^https?:\/\/[^/]+/i, "").replace(/[?#].*$/, "");
+  const prefixRx = kind === "collection" ? /^\/?collections\//i : /^\/?pages\//i;
+  if (!prefixRx.test(strippedPath)) return "";
+  return strippedPath.replace(prefixRx, "").replace(/\/+$/, "").trim().toLowerCase();
+}
+
+function tokenizeOriginText(value) {
+  if (typeof value !== "string") return [];
+  return value
+    .toLowerCase()
+    .replace(/['’]/g, "")
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
+function tokensEqual(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length === 0 || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function hasContiguousTokenSequence(haystackTokens, needleTokens) {
+  if (!Array.isArray(haystackTokens) || !Array.isArray(needleTokens)) return false;
+  if (needleTokens.length === 0 || needleTokens.length > haystackTokens.length) return false;
+  for (let i = 0; i <= haystackTokens.length - needleTokens.length; i += 1) {
+    let matched = true;
+    for (let j = 0; j < needleTokens.length; j += 1) {
+      if (haystackTokens[i + j] !== needleTokens[j]) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) return true;
+  }
+  return false;
+}
+
+function selectUniqueFallbackMatch(items, getHandle, isExact, isPhrase) {
+  const exactByHandle = new Map();
+  const phraseByHandle = new Map();
+  for (const item of items) {
+    const handle = getHandle(item);
+    if (!handle) continue;
+    if (isExact(item, handle)) {
+      if (!exactByHandle.has(handle)) exactByHandle.set(handle, item);
+    } else if (isPhrase(item, handle)) {
+      if (!phraseByHandle.has(handle)) phraseByHandle.set(handle, item);
+    }
+  }
+  if (exactByHandle.size === 1) return exactByHandle.values().next().value;
+  if (exactByHandle.size > 1) return null;
+  if (phraseByHandle.size === 1) return phraseByHandle.values().next().value;
+  return null;
+}
+
 export function resolveOriginHandle(locationSegment, pagesList, explicitHandle = "") {
+  const safePages = Array.isArray(pagesList) ? pagesList : [];
   const cleanExplicit = String(explicitHandle || "").replace(/^\/pages\//i, "").trim();
-  if (cleanExplicit && pagesList.some(p => p.handle === cleanExplicit)) {
+  if (cleanExplicit && safePages.some(p => p.handle === cleanExplicit)) {
     return cleanExplicit;
   }
 
@@ -664,22 +729,47 @@ export function resolveOriginHandle(locationSegment, pagesList, explicitHandle =
   else if (cleanLoc.includes("north fork") || cleanLoc.includes("north-fork") || cleanLoc.includes("cda") || cleanLoc === "nor" || cleanLoc.startsWith("nor ")) targetHandle = "the-north-fork-strike";
   else if (cleanLoc.includes("yakima") || cleanLoc.includes("chert") || cleanLoc === "yak" || cleanLoc.startsWith("yak ")) targetHandle = "the-shop-lore-chert-road-detour-yakima-river-jasper";
   else {
-    const match = pagesList.find(p => p.title.toLowerCase().includes(cleanLoc) || p.url.includes(cleanLoc));
-    targetHandle = match ? match.handle : "";
+    const cleanLocHandle = cleanLoc.replace(/^\/?pages\//i, "").replace(/\/+$/, "").trim();
+    const locTokens = tokenizeOriginText(cleanLocHandle);
+    if (locTokens.length > 0) {
+      const match = selectUniqueFallbackMatch(
+        safePages,
+        (p) => extractCleanResourceHandle(p, "page"),
+        (p, pageHandle) => {
+          const titleTokens = tokenizeOriginText(String(p?.title || ""));
+          const handleTokens = tokenizeOriginText(pageHandle);
+          return (
+            (Boolean(cleanLocHandle) && pageHandle === cleanLocHandle) ||
+            tokensEqual(titleTokens, locTokens) ||
+            tokensEqual(handleTokens, locTokens)
+          );
+        },
+        (p, pageHandle) => {
+          const titleTokens = tokenizeOriginText(String(p?.title || ""));
+          const handleTokens = tokenizeOriginText(pageHandle);
+          return (
+            hasContiguousTokenSequence(titleTokens, locTokens) ||
+            hasContiguousTokenSequence(handleTokens, locTokens)
+          );
+        }
+      );
+      targetHandle = match ? match.handle : "";
+    }
   }
 
-  if (targetHandle && pagesList.some(p => p.handle === targetHandle)) {
+  if (targetHandle && safePages.some(p => p.handle === targetHandle)) {
     return targetHandle;
   }
   return "";
 }
 
 export function resolveCollectionData(locationSegment, defaultOriginSlug, collectionsList = [], explicitCollectionName = "") {
+  const safeCollections = Array.isArray(collectionsList) ? collectionsList : [];
   const cleanExplicitName = String(explicitCollectionName || "").trim();
   if (cleanExplicitName) {
-    const exactCol = collectionsList.find(c =>
-      c.title.toLowerCase() === cleanExplicitName.toLowerCase() ||
-      c.handle.toLowerCase() === cleanExplicitName.toLowerCase()
+    const exactCol = safeCollections.find(c =>
+      String(c?.title || "").toLowerCase() === cleanExplicitName.toLowerCase() ||
+      String(c?.handle || "").toLowerCase() === cleanExplicitName.toLowerCase()
     );
     if (exactCol) {
       return {
@@ -704,10 +794,33 @@ export function resolveCollectionData(locationSegment, defaultOriginSlug, collec
   else if (cleanLoc.includes("irv")) { targetSlug = ""; targetName = ""; }
   else if (cleanLoc.includes("north fork") || cleanLoc.includes("north-fork") || cleanLoc.includes("cda") || cleanLoc === "nor" || cleanLoc.startsWith("nor ")) { targetSlug = "north-fork-cda-collection"; targetName = "North Fork CdA Collection"; }
   else {
-    const matchedCol = collectionsList.find(c =>
-      (defaultOriginSlug && c.url.includes(defaultOriginSlug)) ||
-      (cleanLoc && c.title.toLowerCase().includes(cleanLoc))
-    );
+    const cleanLocHandle = cleanLoc.replace(/^\/?collections\//i, "").replace(/\/+$/, "").trim();
+    const locTokens = tokenizeOriginText(cleanLocHandle);
+    const cleanDefaultSlug = String(defaultOriginSlug || "").replace(/^\/?(?:pages|collections)\//i, "").replace(/\/+$/, "").trim().toLowerCase();
+    const slugTokens = tokenizeOriginText(cleanDefaultSlug);
+    const matchedCol = (locTokens.length > 0 || slugTokens.length > 0)
+      ? selectUniqueFallbackMatch(
+          safeCollections,
+          (c) => extractCleanResourceHandle(c, "collection"),
+          (c, colHandle) => {
+            const titleTokens = tokenizeOriginText(String(c?.title || ""));
+            const handleTokens = tokenizeOriginText(colHandle);
+            return (
+              (Boolean(cleanDefaultSlug) && colHandle === cleanDefaultSlug) ||
+              (Boolean(cleanLocHandle) && colHandle === cleanLocHandle) ||
+              (locTokens.length > 0 && (tokensEqual(titleTokens, locTokens) || tokensEqual(handleTokens, locTokens)))
+            );
+          },
+          (c, colHandle) => {
+            const titleTokens = tokenizeOriginText(String(c?.title || ""));
+            const handleTokens = tokenizeOriginText(colHandle);
+            return (
+              (slugTokens.length > 0 && hasContiguousTokenSequence(handleTokens, slugTokens)) ||
+              (locTokens.length > 0 && (hasContiguousTokenSequence(titleTokens, locTokens) || hasContiguousTokenSequence(handleTokens, locTokens)))
+            );
+          }
+        )
+      : null;
     if (matchedCol) {
       targetSlug = matchedCol.handle;
       targetName = matchedCol.title.endsWith("Collection") ? matchedCol.title : `${matchedCol.title} Collection`;
@@ -717,7 +830,7 @@ export function resolveCollectionData(locationSegment, defaultOriginSlug, collec
     }
   }
 
-  if (targetSlug && collectionsList.some(c => c.handle === targetSlug)) {
+  if (targetSlug && safeCollections.some(c => c.handle === targetSlug)) {
     return { slug: targetSlug, name: targetName };
   }
   return { slug: "", name: targetName };

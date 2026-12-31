@@ -121,6 +121,7 @@ DROPDOWN_OPTIONS.stone_family = [
   { label: "Ironstone", value: "Ironstone" },
   { label: "Ironstone Matrix", value: "Ironstone Matrix" },
   { label: "Jadeite", value: "Jadeite" },
+  { label: "Jaspagate", value: "Jaspagate" },
   { label: "Jasper", value: "Jasper" },
   { label: "Kambaba Jasper", value: "Kambaba Jasper" },
   { label: "Kyanite", value: "Kyanite" },

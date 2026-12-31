@@ -264,9 +264,17 @@ export function mergeScanIntoTab1Piece({ piece = {}, sharedFields = {}, data = {
   return merged;
 }
 
-export function mergeTitleParseIntoTab1State({ parsed = {}, sharedFields = {}, piece = {}, manualSharedEdits = {}, manualPieceEdits = null } = {}) {
+export function mergeTitleParseIntoTab1State({
+  parsed = {},
+  sharedFields = {},
+  piece = {},
+  manualSharedEdits = {},
+  manualPieceEdits = null,
+  seedTitle = ""
+} = {}) {
   const shared = mergeDraftCandidates(sharedFields, parsed, { manualEdits: manualSharedEdits });
-  const row = mergeDraftCandidates(piece, parsed, { manualEdits: manualPieceEdits || piece.manualPieceEdits || {}, perPiece: true });
+  const effectivePieceManualEdits = manualPieceEdits || piece.manualPieceEdits || {};
+  const row = mergeDraftCandidates(piece, parsed, { manualEdits: effectivePieceManualEdits, perPiece: true });
   // Carry routing/story context forward without turning it into a store write.
   for (const key of ["origin_story", "origin_handle", "origin_page_handle"]) {
     if (isKeyLocked(manualSharedEdits, key) || hasDraftValue(shared.next[key])) continue;
@@ -275,16 +283,83 @@ export function mergeTitleParseIntoTab1State({ parsed = {}, sharedFields = {}, p
     shared.next[key] = parsed[key];
     shared.sourceUpdates.push({ key, source: "Resolved source context (review required)", stage: "titleParse" });
   }
-  // The operator's three-part seed already supplies native title and human identifier.
-  // Do not replace it with a model-generated title or synthesize material from stone family.
+
+  // Narrow title-parse-specific adoption of a validated 3-part canonical_title into
+  // native_title/canonical_title without weakening updateDraftField's global manual-only
+  // AI guard. Never writes the full title into piece_name and protects manual edits/blanks.
+  const pieceAcceptedKeys = [...row.acceptedKeys];
+  const pieceHeldKeys = [...row.heldKeys];
+  const unresolvedTitleParts = Array.isArray(parsed?.unresolved_title_parts)
+    ? parsed.unresolved_title_parts.filter((part) => typeof part === "string" && part.trim() !== "")
+    : [];
+  const rawCandidateTitle = typeof parsed?.canonical_title === "string" ? parsed.canonical_title.trim() : "";
+  const candidateSegments = rawCandidateTitle
+    ? rawCandidateTitle.split(" - ").map((seg) => seg.trim())
+    : [];
+  const expectedPieceName = hasDraftValue(parsed?.piece_name) ? String(parsed.piece_name).trim() : "";
+  const isValidThreePartTitle = Boolean(
+    rawCandidateTitle &&
+    parsed?.canonical_title_status !== "unresolved" &&
+    unresolvedTitleParts.length === 0 &&
+    candidateSegments.length === 3 &&
+    candidateSegments.every((seg) => seg.length > 0) &&
+    (!expectedPieceName || candidateSegments[2] === expectedPieceName)
+  );
+
+  const isTitleLocked = Boolean(
+    isKeyLocked(effectivePieceManualEdits, "native_title", "native_title") ||
+    isKeyLocked(effectivePieceManualEdits, "canonical_title", "native_title")
+  );
+  const currentNativeTitle = hasDraftValue(row.next.native_title)
+    ? String(row.next.native_title).trim()
+    : String(row.next.canonical_title ?? "").trim();
+  const cleanSeedTitle = typeof seedTitle === "string" ? seedTitle.trim() : "";
+  const nativeTitleStage = piece?.recordedSources?.native_title?.stage || piece?.recordedSources?.canonical_title?.stage || "";
+  const isAutoSeededTitle = Boolean(
+    cleanSeedTitle &&
+    currentNativeTitle === cleanSeedTitle &&
+    nativeTitleStage === "handlePieceNameBlur"
+  );
+  const canAdoptIntoTitle = Boolean(
+    !isTitleLocked &&
+    (currentNativeTitle === "" || isAutoSeededTitle)
+  );
+
+  let canonicalTitleAdopted = false;
+  let canonicalTitleStatus = "unresolved";
+
+  if (isValidThreePartTitle) {
+    if (canAdoptIntoTitle) {
+      row.next = {
+        ...row.next,
+        native_title: rawCandidateTitle,
+        canonical_title: rawCandidateTitle,
+        recordedSources: {
+          ...(row.next.recordedSources || {}),
+          native_title: { source: "Title Parse proposal (review required)", stage: "titleParse" },
+          canonical_title: { source: "Title Parse proposal (review required)", stage: "titleParse" }
+        }
+      };
+      if (!pieceAcceptedKeys.includes("native_title")) pieceAcceptedKeys.push("native_title");
+      canonicalTitleAdopted = true;
+      canonicalTitleStatus = "adopted";
+    } else {
+      if (!pieceHeldKeys.includes("native_title")) pieceHeldKeys.push("native_title");
+      canonicalTitleStatus = isTitleLocked ? "held_manual_lock" : "held_existing_title";
+    }
+  }
+
   return {
     nextSharedFields: shared.next,
     nextPiece: row.next,
     sharedSourceUpdates: shared.sourceUpdates,
     sharedAcceptedKeys: shared.acceptedKeys,
     sharedHeldKeys: shared.heldKeys,
-    pieceAcceptedKeys: row.acceptedKeys,
-    pieceHeldKeys: row.heldKeys
+    pieceAcceptedKeys,
+    pieceHeldKeys,
+    canonicalTitleAdopted,
+    canonicalTitleStatus,
+    unresolvedTitleParts
   };
 }
 
