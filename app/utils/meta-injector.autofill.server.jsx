@@ -36,6 +36,7 @@ import {
   resolveOriginHandle,
   resolveCollectionData,
   resolveCanonicalOoakFromInputs,
+  resolveTab1OoakDecision,
   parseIdentityAndOriginInputs,
   buildGeoLookupCandidates,
   resolveVerifiedStoneIdentityContext,
@@ -667,6 +668,21 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
           ? `${resolvedStoneForTitle} - ${resolvedOriginForTitle} - ${segment3}`
           : "";
 
+        const titleParseIsHardware = isSettingOrHardwareMediumValue(rawSegment1Stone);
+        const titleParseHasSuppliedStone = Boolean(
+          !titleParseIsHardware && (verifiedFamily || specificVarietyMaterial)
+        );
+        const tab1TitleOoak = isTab1Intake
+          ? resolveTab1OoakDecision({
+              explicitInputs: Object.fromEntries(body.entries()),
+              aiProposal: null,
+              provenance,
+              hasSuppliedStoneIdentity: titleParseHasSuppliedStone,
+              isStandaloneHardwareOnly: titleParseIsHardware,
+              rawTitle: pieceNameInput,
+              primaryUse: body.get("primary_use") || ""
+            })
+          : null;
         const validatedTitleSeo = isTab1Intake
           ? (resolvedSeoTitle && !/^⚠️\s*/.test(resolvedSeoTitle) && resolvedSeoTitle.length <= 70 ? resolvedSeoTitle : "")
           : resolvedSeoTitle;
@@ -690,14 +706,20 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
           ...(validatedCollectionDate ? { collection_date: validatedCollectionDate } : {}),
           ...dbGeoData,
           ...(safeGeoDiag || {}),
-          ...(explicitOoak.value ? { is_one_of_a_kind: explicitOoak.value } : {}),
-          ...(isTab1Intake && explicitOoak.value ? { is_ooak: explicitOoak.value } : {}),
+          ...(isTab1Intake
+            ? {
+                ...(tab1TitleOoak.is_one_of_a_kind ? { is_one_of_a_kind: tab1TitleOoak.is_one_of_a_kind } : {}),
+                ...(tab1TitleOoak.is_ooak ? { is_ooak: tab1TitleOoak.is_ooak } : {}),
+                ...(tab1TitleOoak.conflict ? { ooak_conflict: "Conflicting OOAK values supplied; verify before saving." } : {})
+              }
+            : (explicitOoak.value ? { is_one_of_a_kind: explicitOoak.value } : {})),
           target_gender: "Unisex",
           ...(preservedGoogleCatForTitleParse
             ? { google_product_category: preservedGoogleCatForTitleParse }
             : {})
         });
-        if (!isTab1Intake || !explicitOoak.value) delete finalParse.is_ooak;
+        if (!isTab1Intake || !tab1TitleOoak?.is_ooak) delete finalParse.is_ooak;
+        if (isTab1Intake && !tab1TitleOoak?.is_one_of_a_kind) delete finalParse.is_one_of_a_kind;
         delete finalParse.rarity;
         delete finalParse.authenticity;
         delete finalParse.age_group;
@@ -935,12 +957,23 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
               ? parsedVision.chain_material.trim()
               : "";
           const visKnownHw = resolveKnownStudioHardwareOptionLength(rawVisChainMat);
-          if (currentInputFacts.chain_material === undefined || currentInputFacts.chain_material === "") {
+          const matchedDropdownChainMat = rawVisChainMat
+            ? (DROPDOWN_OPTIONS?.chain_material || [])
+                .map((o) => (typeof o === "string" ? o : (o?.value || o?.label || "")).trim())
+                .find((opt) => opt && opt.toLowerCase() === rawVisChainMat.toLowerCase()) || ""
+            : "";
+          const isChainMaterialLockedBlank =
+            provenance.hasValidProvenance &&
+            provenance.operatorLockedSet.has("chain_material") &&
+            (currentInputFacts.chain_material === undefined || currentInputFacts.chain_material === "");
+          if (isChainMaterialLockedBlank) {
+            delete parsedVision.chain_material;
+          } else if (currentInputFacts.chain_material === undefined || currentInputFacts.chain_material === "") {
             if (visKnownHw.matched) {
               parsedVision.chain_material =
                 visKnownHw.category === "studio_cord_stock" ? "Cord" : visKnownHw.canonicalOption;
-            } else if (/^none$/i.test(rawVisChainMat)) {
-              parsedVision.chain_material = "None";
+            } else if (matchedDropdownChainMat) {
+              parsedVision.chain_material = matchedDropdownChainMat;
             } else {
               delete parsedVision.chain_material;
             }
@@ -960,7 +993,7 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
             currentInputFacts.chain_link_type !== undefined &&
             /^none$/i.test(String(currentInputFacts.chain_link_type).trim());
 
-          if (!hasExistingLength && !isChainLinkLockedToNone && visKnownHw.matched) {
+          if (!hasExistingLength && !isChainLinkLockedToNone && !isChainMaterialLockedBlank && visKnownHw.matched) {
             const matchedCanonicalHw =
               visKnownHw.category === "studio_cord_stock" ? "Cord" : visKnownHw.canonicalOption;
             const isCompatibleWithCurrent = areHardwareOptionsCompatibleForKnownStudioLength({
@@ -1267,16 +1300,39 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
           ...(resolvedMaterialVariety ? { material: resolvedMaterialVariety } : {}),
           ...geoFields,
           ...(tab1DerivedHardwareLengthIn ? { chain_cord_length_in: tab1DerivedHardwareLengthIn } : {}),
-          ...(ooakResult.value ? { is_one_of_a_kind: ooakResult.value } : {}),
-          ...(isTab1Intake && ooakResult.value ? { is_ooak: ooakResult.value } : {}),
-          ...(ooakResult.conflict ? { ooak_conflict: "Conflicting OOAK values supplied; verify before saving." } : {}),
+          ...(!isTab1Intake && ooakResult.value ? { is_one_of_a_kind: ooakResult.value } : {}),
+          ...(!isTab1Intake && ooakResult.conflict ? { ooak_conflict: "Conflicting OOAK values supplied; verify before saving." } : {}),
           ...(singleAltText ? { alt_text: singleAltText } : {}),
           ...(singleImageId && singleAltText ? { imageAlts: [{ imageId: singleImageId, altText: singleAltText }] } : {}),
           target_gender: currentInputFacts.target_gender || "Unisex",
           ...(resolvedScanGoogleCat ? { google_product_category: resolvedScanGoogleCat } : {})
         });
 
+        let tab1ScanOoak = null;
         if (isTab1Intake) {
+          const hasSuppliedStoneIdentityForOoak = Boolean(
+            !stoneIdentityContext.isIdentityUncertain || idOrigin.derivedFamily
+          );
+          const isStandaloneHardwareForOoak = Boolean(
+            isExcludedHardwareTitleForScan ||
+            (!hasSuppliedStoneIdentityForOoak && stoneIdentityContext.hadHardwareContamination)
+          );
+          tab1ScanOoak = resolveTab1OoakDecision({
+            explicitInputs: currentInputFacts,
+            aiProposal: rawVisionSnapshotForTab1,
+            provenance,
+            hasSuppliedStoneIdentity: hasSuppliedStoneIdentityForOoak,
+            isStandaloneHardwareOnly: isStandaloneHardwareForOoak,
+            rawTitle: rawTitleForScanHardwareCheck,
+            primaryUse: currentInputFacts.primary_use || ""
+          });
+          if (tab1ScanOoak.is_one_of_a_kind) payload.is_one_of_a_kind = tab1ScanOoak.is_one_of_a_kind;
+          else delete payload.is_one_of_a_kind;
+          if (tab1ScanOoak.is_ooak) payload.is_ooak = tab1ScanOoak.is_ooak;
+          else delete payload.is_ooak;
+          if (tab1ScanOoak.conflict) {
+            payload.ooak_conflict = "Conflicting OOAK values supplied; verify before saving.";
+          }
           const rawScanSeo = typeof payload.seo_title === "string" ? payload.seo_title.trim() : "";
           if (!rawScanSeo || /^⚠️\s*/.test(rawScanSeo) || rawScanSeo.length > 70) {
             delete payload.seo_title;
@@ -1286,7 +1342,7 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
             payload.native_seo_title = rawScanSeo;
           }
         }
-        if (!isTab1Intake || !ooakResult.value) delete payload.is_ooak;
+        if (!isTab1Intake || !tab1ScanOoak?.is_ooak) delete payload.is_ooak;
         delete payload.rarity;
         delete payload.authenticity;
         delete payload.character_marks;

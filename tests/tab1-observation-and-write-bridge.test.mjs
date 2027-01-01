@@ -521,3 +521,264 @@ test("Track B verified Draft productId binding: string-safe IDs, missing/non-Dra
   const verifiedStage = telemetryMod.buildTab1RepairQueueBatch({ piece: bound.nextPiece, sharedFields: {}, requireVerifiedDraft: true });
   assert.equal(verifiedStage.ok, true);
 });
+
+test("Tab 1 OOAK standing default precedence (visionScan + titleParse + client merge) and hardware/Sterling parity", async () => {
+  const [benchFieldsMod, autofillMod] = await Promise.all([loadBenchFieldsMod(), loadAutofillMod()]);
+  const origFetch = globalThis.fetch;
+  const origApiKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = "mock-test-key";
+  const mockAdmin = {
+    graphql: async (q) => {
+      if (String(q).includes("pages(")) {
+        return { json: async () => ({ data: { pages: { pageInfo: { hasNextPage: false, endCursor: null }, edges: [{ node: { title: "Chert Road Detour", handle: "chert-road-detour-yakima-river-jasper", body: "<p>Collected in Yakima River Canyon.</p>" } }] } } }) };
+      }
+      return { json: async () => ({ data: { collections: { pageInfo: { hasNextPage: false, endCursor: null }, edges: [{ node: { title: "Yakima River Canyon", handle: "yakima-canyon", description: "Yakima stones" } }] } } }) };
+    }
+  };
+  const runVision = async ({ fields = {}, locked = [], visionJson = {} }) => {
+    globalThis.fetch = async () => new Response(JSON.stringify({
+      candidates: [{ content: { parts: [{ text: JSON.stringify(visionJson) }] } }]
+    }), { status: 200, headers: { "Content-Type": "application/json" } });
+    const fd = new FormData();
+    fd.set("intent", "visionScan");
+    fd.set("tab1IntakeRequest", "true");
+    fd.set("pieceId", "p_ooak_hw");
+    fd.set("requestId", "req_ooak_hw");
+    fd.set("draftRevision", "1");
+    fd.set("imageBase64", "AAAA");
+    fd.set("imageMimeType", "image/jpeg");
+    fd.set("operator_locked_fields", JSON.stringify(locked));
+    fd.set("passive_stored_fields", "[]");
+    for (const [k, v] of Object.entries(fields)) fd.set(k, String(v));
+    return (await autofillMod.executeAutofill("visionScan", fd, mockAdmin)).json();
+  };
+  const runTitleParse = async ({ seedString, piece = {}, shared = {}, manualSharedEdits = {}, modelJson = {} }) => {
+    globalThis.fetch = async () => new Response(JSON.stringify({
+      candidates: [{ content: { parts: [{ text: JSON.stringify(modelJson) }] } }]
+    }), { status: 200, headers: { "Content-Type": "application/json" } });
+    const basePiece = { ...benchFieldsMod.initialPieceFields("_tp"), id: "p_tp", ...piece };
+    const baseShared = { ...benchFieldsMod.initialSharedFields(), ...shared };
+    const ctx = benchFieldsMod.intakeRequestContext(basePiece, baseShared, manualSharedEdits);
+    const fd = new FormData();
+    fd.set("intent", "titleParse");
+    fd.set("pieceId", basePiece.id);
+    fd.set("pieceName", seedString);
+    fd.set("requestId", "req_tp_ooak");
+    fd.set("draftRevision", "1");
+    for (const [k, v] of Object.entries(ctx)) {
+      if (!["intent", "pieceId", "pieceName", "requestId", "draftRevision"].includes(k)) fd.set(k, String(v));
+    }
+    const resJson = await (await autofillMod.executeAutofill("titleParse", fd, mockAdmin)).json();
+    const merged = benchFieldsMod.mergeTitleParseIntoTab1State({
+      parsed: resJson.titleParse,
+      sharedFields: baseShared,
+      piece: basePiece,
+      manualSharedEdits,
+      manualPieceEdits: basePiece.manualPieceEdits || {},
+      seedTitle: seedString
+    });
+    return { resJson, merged, ctx };
+  };
+  try {
+    // === PART A: VISION SCAN & HARDWARE PARITY ===
+    // 1a. Applicable stone-art default populates BOTH OOAK aliases (supplied stone identity, Vision omits OOAK)
+    const c1 = await runVision({
+      fields: { productTitle: "Jasper - Yakima River Canyon - hope 2", stone_family: "Jasper" },
+      visionJson: { primary_color: "Red", seo_title: "Yakima River Canyon Jasper" }
+    });
+    assert.equal(c1.tab2Data.is_one_of_a_kind, "Yes");
+    assert.equal(c1.tab2Data.is_ooak, "Yes");
+    const m1 = benchFieldsMod.mergeScanIntoTab1Piece({
+      piece: { ...benchFieldsMod.initialPieceFields("_c1"), id: "p1" },
+      sharedFields: { ...benchFieldsMod.initialSharedFields(), stone_family: "Jasper" },
+      data: c1.tab2Data,
+      stage: "visionScan"
+    });
+    assert.equal(m1.is_one_of_a_kind, "Yes");
+    assert.equal(m1.is_ooak, "Yes");
+
+    // 1b. Unsupported AI "No" must NOT override Bob's applicable stone-art default when no explicit operator value exists
+    const c1AiNo = await runVision({
+      fields: { productTitle: "Jasper - Yakima River Canyon - hope 2", stone_family: "Jasper" },
+      visionJson: { is_one_of_a_kind: "No", is_ooak: "No", primary_color: "Red" }
+    });
+    assert.equal(c1AiNo.tab2Data.is_one_of_a_kind, "Yes");
+    assert.equal(c1AiNo.tab2Data.is_ooak, "Yes");
+
+    // 2. Explicit operator No is preserved even when AI proposes Yes
+    const c2 = await runVision({
+      fields: { productTitle: "Jasper - Yakima River Canyon - hope 2", stone_family: "Jasper", is_one_of_a_kind: "No" },
+      locked: ["is_one_of_a_kind"],
+      visionJson: { is_one_of_a_kind: "Yes", is_ooak: "Yes" }
+    });
+    assert.equal(c2.tab2Data.is_one_of_a_kind, "No");
+    assert.equal(c2.tab2Data.is_ooak, "No");
+
+    // 3. Locked blank remains blank even with AI Yes, including cross-alias handling (server + client)
+    const lockedBlankPiece = { ...benchFieldsMod.initialPieceFields("_c3"), id: "p3", is_one_of_a_kind: "", is_ooak: "", manualPieceEdits: { is_one_of_a_kind: true } };
+    const ctx3 = benchFieldsMod.intakeRequestContext(lockedBlankPiece, { ...benchFieldsMod.initialSharedFields(), stone_family: "Jasper" }, {});
+    const locked3 = JSON.parse(ctx3.operator_locked_fields);
+    assert.equal(locked3.includes("is_one_of_a_kind"), true);
+    assert.equal(locked3.includes("is_ooak"), false);
+    const c3ServerA = await runVision({
+      fields: { productTitle: "Jasper - Yakima River Canyon - hope 2", stone_family: "Jasper" },
+      locked: ["is_one_of_a_kind"],
+      visionJson: { is_one_of_a_kind: "Yes", is_ooak: "Yes" }
+    });
+    assert.equal(c3ServerA.tab2Data.is_one_of_a_kind, undefined);
+    assert.equal(c3ServerA.tab2Data.is_ooak, undefined);
+    const c3ServerB = await runVision({
+      fields: { productTitle: "Jasper - Yakima River Canyon - hope 2", stone_family: "Jasper" },
+      locked: ["is_ooak"],
+      visionJson: { is_one_of_a_kind: "Yes" }
+    });
+    assert.equal(c3ServerB.tab2Data.is_one_of_a_kind, undefined);
+    assert.equal(c3ServerB.tab2Data.is_ooak, undefined);
+    const m3Client = benchFieldsMod.mergeScanIntoTab1Piece({
+      piece: lockedBlankPiece,
+      sharedFields: benchFieldsMod.initialSharedFields(),
+      data: { is_one_of_a_kind: "Yes", is_ooak: "Yes" },
+      stage: "visionScan"
+    });
+    assert.equal(m3Client.is_one_of_a_kind, "");
+    assert.equal(m3Client.is_ooak, "");
+
+    // 4. Conflicting explicit aliases are held (never overwritten by default or AI)
+    const c4 = await runVision({
+      fields: { productTitle: "Jasper - Yakima River Canyon - hope 2", stone_family: "Jasper", is_one_of_a_kind: "Yes", is_ooak: "No" },
+      visionJson: { is_one_of_a_kind: "Yes", is_ooak: "Yes" }
+    });
+    assert.equal(c4.tab2Data.is_one_of_a_kind, undefined);
+    assert.equal(c4.tab2Data.is_ooak, undefined);
+    assert.ok(c4.tab2Data.ooak_conflict);
+
+    // 5. Standalone hardware and unconfirmed identity (photo-only stone guess) do NOT receive forced Yes
+    const c5Hw = await runVision({
+      fields: { productTitle: "Black Cord Necklace" },
+      visionJson: { is_one_of_a_kind: "Yes", chain_material: "Cord" }
+    });
+    assert.equal(c5Hw.tab2Data.is_one_of_a_kind, undefined);
+    assert.equal(c5Hw.tab2Data.is_ooak, undefined);
+    const c5PhotoOnly = await runVision({
+      fields: { pieceName: "hope 2" },
+      visionJson: { stone_family: "Jasper", material: "Red Jasper", primary_color: "Red" }
+    });
+    assert.equal(c5PhotoOnly.tab2Data.is_one_of_a_kind, undefined);
+    assert.equal(c5PhotoOnly.tab2Data.is_ooak, undefined);
+
+    // 6. Valid Gold Plated Snake Chain is retained without inventing a length
+    const c6 = await runVision({
+      fields: { productTitle: "Jasper - Yakima River Canyon - hope 2", stone_family: "Jasper" },
+      visionJson: { chain_material: "Gold Plated Snake Chain" }
+    });
+    assert.equal(c6.tab2Data.chain_material, "Gold Plated Snake Chain");
+    assert.equal(c6.tab2Data.chain_cord_length_in, undefined);
+
+    // 7. None is preserved without inventing a length
+    const c7 = await runVision({
+      fields: { productTitle: "Jasper - Yakima River Canyon - hope 2", stone_family: "Jasper" },
+      visionJson: { chain_material: "None" }
+    });
+    assert.equal(c7.tab2Data.chain_material, "None");
+    assert.equal(c7.tab2Data.chain_cord_length_in, undefined);
+
+    // 8. Locked-blank chain_material produces no chain_material proposal and no derived 18-in length
+    const c8 = await runVision({
+      fields: { productTitle: "Jasper - Yakima River Canyon - hope 2", stone_family: "Jasper" },
+      locked: ["chain_material"],
+      visionJson: { chain_material: "Cord" }
+    });
+    assert.equal(c8.tab2Data.chain_material, undefined);
+    assert.equal(c8.tab2Data.chain_cord_length_in, undefined);
+
+    // 9. Unconfirmed Sterling Silver Chain guard survives hardware normalization; explicit operator Sterling is preserved without 18-in length
+    const c9Unconfirmed = await runVision({
+      fields: { productTitle: "Jasper - Yakima River Canyon - hope 2", stone_family: "Jasper" },
+      visionJson: { chain_material: "Sterling Silver Chain" }
+    });
+    assert.equal(c9Unconfirmed.tab2Data.chain_material, undefined);
+    assert.equal(c9Unconfirmed.tab2Data.chain_cord_length_in, undefined);
+    const c9Explicit = await runVision({
+      fields: { productTitle: "Jasper - Yakima River Canyon - hope 2", stone_family: "Jasper", chain_material: "Sterling Silver Chain" },
+      locked: ["chain_material"],
+      visionJson: { chain_material: "Sterling Silver Chain" }
+    });
+    assert.equal(c9Explicit.tab2Data.chain_material, "Sterling Silver Chain");
+    assert.equal(c9Explicit.tab2Data.chain_cord_length_in, undefined);
+
+    // === PART B: TITLE PARSE + MERGE TITLE PARSE INTEGRATION ===
+    const jasperTitleModel = {
+      stone_family: "Jasper", piece_name: "hope 2",
+      origin_handle: "chert-road-detour-yakima-river-jasper",
+      origin_location: "Yakima River Canyon", collection_name: "Yakima River Canyon",
+      collection_location: "Yakima Canyon", found_object: "", collection_date: "",
+      seo_title: "Yakima River Canyon Jasper", canonical_title: "Jasper - Yakima River Canyon - hope 2"
+    };
+
+    // TP1. Applicable stone-art titleParse populates both OOAK aliases in response and mergeTitleParseIntoTab1State
+    const tp1 = await runTitleParse({
+      seedString: "Jasper - Yakima River Canyon - hope 2",
+      modelJson: jasperTitleModel
+    });
+    assert.equal(tp1.resJson.success, true);
+    assert.equal(tp1.resJson.titleParse.is_one_of_a_kind, "Yes");
+    assert.equal(tp1.resJson.titleParse.is_ooak, "Yes");
+    assert.equal(tp1.merged.nextSharedFields.is_one_of_a_kind, "Yes");
+    assert.equal(tp1.merged.nextSharedFields.is_ooak, "Yes");
+
+    // TP2. Explicit operator No is preserved through intakeRequestContext -> titleParse -> mergeTitleParseIntoTab1State
+    const tp2 = await runTitleParse({
+      seedString: "Jasper - Yakima River Canyon - hope 2",
+      shared: { is_one_of_a_kind: "No" },
+      manualSharedEdits: { is_one_of_a_kind: true },
+      modelJson: jasperTitleModel
+    });
+    assert.equal(tp2.resJson.titleParse.is_one_of_a_kind, "No");
+    assert.equal(tp2.resJson.titleParse.is_ooak, "No");
+    assert.equal(tp2.merged.nextSharedFields.is_one_of_a_kind, "No");
+    assert.equal(tp2.merged.nextSharedFields.is_ooak, "No");
+
+    // TP3. Locked blank on either OOAK alias stays blank across both aliases in titleParse + client merge
+    const tp3 = await runTitleParse({
+      seedString: "Jasper - Yakima River Canyon - hope 2",
+      shared: { is_one_of_a_kind: "", is_ooak: "" },
+      manualSharedEdits: { is_one_of_a_kind: true },
+      modelJson: jasperTitleModel
+    });
+    assert.equal(JSON.parse(tp3.ctx.operator_locked_fields).includes("is_one_of_a_kind"), true);
+    assert.equal(JSON.parse(tp3.ctx.operator_locked_fields).includes("is_ooak"), false);
+    assert.equal(tp3.resJson.titleParse.is_one_of_a_kind, undefined);
+    assert.equal(tp3.resJson.titleParse.is_ooak, undefined);
+    assert.equal(tp3.merged.nextSharedFields.is_one_of_a_kind, "");
+    assert.equal(tp3.merged.nextSharedFields.is_ooak, "");
+
+    // TP4. Conflicting explicit OOAK aliases are held on titleParse (no default overwrite)
+    const tp4 = await runTitleParse({
+      seedString: "Jasper - Yakima River Canyon - hope 2",
+      shared: { is_one_of_a_kind: "Yes", is_ooak: "No" },
+      modelJson: jasperTitleModel
+    });
+    assert.equal(tp4.resJson.titleParse.is_one_of_a_kind, undefined);
+    assert.equal(tp4.resJson.titleParse.is_ooak, undefined);
+    assert.ok(tp4.resJson.titleParse.ooak_conflict);
+
+    // TP5. Standalone hardware/setting titleParse does NOT receive forced Yes
+    const tp5 = await runTitleParse({
+      seedString: "Silver Plated Pinch Bail - Studio - bail 1",
+      shared: { primary_use: "Hardware" },
+      modelJson: {
+        stone_family: "", piece_name: "bail 1", origin_handle: "", origin_location: "",
+        collection_name: "", collection_location: "", found_object: "", collection_date: "",
+        seo_title: "", canonical_title: ""
+      }
+    });
+    assert.equal(tp5.resJson.titleParse.is_one_of_a_kind, undefined);
+    assert.equal(tp5.resJson.titleParse.is_ooak, undefined);
+    assert.equal(tp5.merged.nextSharedFields.is_one_of_a_kind, "");
+    assert.equal(tp5.merged.nextSharedFields.is_ooak, "");
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origApiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = origApiKey;
+  }
+});

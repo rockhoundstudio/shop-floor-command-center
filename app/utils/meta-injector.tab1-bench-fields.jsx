@@ -169,7 +169,16 @@ export function mergeDraftCandidates(previous, data, { stage = "titleParse", man
     if (stage === "geoLookup" && !isGeology) return;
     const value = responseValue(data || {}, contract);
     if (!hasDraftValue(value) || (typeof value === "object")) return;
-    if (isKeyLocked(manualEdits, key, contract.destinationKey) || hasDraftValue(previous[key]) || (isScan && hasDraftValue(inheritedFields[key]))) {
+    const isOppositeOoakLockedBlank =
+      (key === "is_one_of_a_kind" &&
+        isKeyLocked(manualEdits, "is_ooak", "custom.is_ooak") &&
+        !hasDraftValue(previous.is_ooak) &&
+        !(isScan && hasDraftValue(inheritedFields.is_ooak))) ||
+      (key === "is_ooak" &&
+        isKeyLocked(manualEdits, "is_one_of_a_kind", "custom.is_one_of_a_kind") &&
+        !hasDraftValue(previous.is_one_of_a_kind) &&
+        !(isScan && hasDraftValue(inheritedFields.is_one_of_a_kind)));
+    if (isKeyLocked(manualEdits, key, contract.destinationKey) || isOppositeOoakLockedBlank || hasDraftValue(previous[key]) || (isScan && hasDraftValue(inheritedFields[key]))) {
       heldKeys.push(key);
       return;
     }

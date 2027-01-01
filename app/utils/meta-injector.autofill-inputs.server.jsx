@@ -869,6 +869,74 @@ export function resolveCanonicalOoakFromInputs(inputs = {}, aiProposal = undefin
   return { value: "", conflict: false };
 }
 
+export function resolveTab1OoakDecision({
+  explicitInputs = {},
+  aiProposal = null,
+  provenance = null,
+  hasSuppliedStoneIdentity = false,
+  isStandaloneHardwareOnly = false,
+  rawTitle = "",
+  primaryUse = ""
+} = {}) {
+  void aiProposal;
+  const explicitCanon = normalizeOoakToken(
+    explicitInputs?.is_one_of_a_kind ?? explicitInputs?.["custom.is_one_of_a_kind"]
+  );
+  const explicitAlias = normalizeOoakToken(
+    explicitInputs?.is_ooak ?? explicitInputs?.["custom.is_ooak"]
+  );
+  const hasValidProv = Boolean(provenance && provenance.hasValidProvenance);
+  const lockedSet = hasValidProv && provenance.operatorLockedSet instanceof Set
+    ? provenance.operatorLockedSet
+    : new Set();
+  const isCanonLockedBlank = lockedSet.has("is_one_of_a_kind") && !explicitCanon;
+  const isAliasLockedBlank = lockedSet.has("is_ooak") && !explicitAlias;
+
+  // 1. Conflicting explicit operator aliases: hold both, never overwrite.
+  if (explicitCanon && explicitAlias && explicitCanon !== explicitAlias) {
+    return { is_one_of_a_kind: "", is_ooak: "", value: "", conflict: true, source: "explicit_conflict" };
+  }
+
+  // 2. Explicit operator value (including explicit "No"): preserve verbatim; never bypass a locked blank on the other alias.
+  if (explicitCanon || explicitAlias) {
+    const opVal = explicitCanon || explicitAlias;
+    return {
+      is_one_of_a_kind: explicitCanon || (isCanonLockedBlank ? "" : opVal),
+      is_ooak: explicitAlias || (isAliasLockedBlank ? "" : opVal),
+      value: opVal,
+      conflict: false,
+      source: "explicit_operator"
+    };
+  }
+
+  // 3. Operator-locked blank on either OOAK alias: block BOTH studio default and AI across both aliases.
+  if (isCanonLockedBlank || isAliasLockedBlank) {
+    return { is_one_of_a_kind: "", is_ooak: "", value: "", conflict: false, source: "operator_locked_blank" };
+  }
+
+  // 4. Classification check for standalone hardware/settings vs. applicable stone-art inventory.
+  const cleanTitle = String(rawTitle || "").trim().toLowerCase();
+  const isExcludedHardwareTitle = Boolean(
+    cleanTitle &&
+    Array.isArray(EXCLUDED_TITLES) &&
+    EXCLUDED_TITLES.some((t) => typeof t === "string" && t.trim().toLowerCase() === cleanTitle)
+  );
+  const cleanUse = String(primaryUse || "").trim().toLowerCase();
+  const isHardwareOnlyUse = Boolean(
+    cleanUse &&
+    /\b(setting|settings|hardware|chain|chains|cord|cords|bail|bails|finding|findings|accessory|accessories)\b/i.test(cleanUse) &&
+    !/\b(cabochon|pendant|necklace|earrings|ring|bracelet|wire wrap|driftwood|specimen|collector|stone|gemstone)\b/i.test(cleanUse)
+  );
+  const isExcludedHardware = Boolean(isStandaloneHardwareOnly || isExcludedHardwareTitle || isHardwareOnlyUse);
+
+  // 5. Standing studio stone-art default governs applicable stone-art inventory (supplied stone identity only, never photo-based).
+  //    Unsupported AI proposals (e.g. AI "No" on stone art or AI "Yes" on hardware/unconfirmed pieces) never override this rule.
+  if (!hasSuppliedStoneIdentity || isExcludedHardware) {
+    return { is_one_of_a_kind: "", is_ooak: "", value: "", conflict: false, source: "excluded_or_unconfirmed" };
+  }
+  return { is_one_of_a_kind: "Yes", is_ooak: "Yes", value: "Yes", conflict: false, source: "studio_stone_art_default" };
+}
+
 export function classifyOoakFactualPolarity(rawVal) {
   if (rawVal === undefined || rawVal === null) return null;
   if (typeof rawVal === "boolean") return rawVal ? "yes" : "no";
