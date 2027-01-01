@@ -283,6 +283,14 @@ export function mergeTitleParseIntoTab1State({
     shared.next[key] = parsed[key];
     shared.sourceUpdates.push({ key, source: "Resolved source context (review required)", stage: "titleParse" });
   }
+  const rawCollectionDate = typeof parsed?.collection_date === "string" ? parsed.collection_date.trim() : "";
+  if (rawCollectionDate && !/^(n\/a|none|unknown)$/i.test(rawCollectionDate) && !isKeyLocked(manualSharedEdits, "collection_date", "custom.collection_date") && !hasDraftValue(shared.next.collection_date)) {
+    shared.next.collection_date = rawCollectionDate;
+    shared.sourceUpdates.push({ key: "collection_date", source: "Matched origin page evidence (review required)", stage: "titleParse" });
+    if (!shared.acceptedKeys.includes("collection_date")) shared.acceptedKeys.push("collection_date");
+  } else if (rawCollectionDate && (isKeyLocked(manualSharedEdits, "collection_date", "custom.collection_date") || hasDraftValue(shared.next.collection_date))) {
+    if (!shared.heldKeys.includes("collection_date")) shared.heldKeys.push("collection_date");
+  }
 
   // Narrow title-parse-specific adoption of a validated 3-part canonical_title into
   // native_title/canonical_title without weakening updateDraftField's global manual-only
@@ -574,9 +582,10 @@ export function intakeRequestContext(piece, shared = {}, manualSharedEdits = {})
   const allowed = new Set(ENGINE_ALLOWED_PROVENANCE_BARE_KEYS);
   const locks = { ...manualSharedEdits, ...(piece.manualPieceEdits || {}) };
   const supplied = Object.keys(context).filter(key => allowed.has(key) && hasDraftValue(context[key]));
+  const lockedAllowed = Array.from(allowed).filter(key => isKeyLocked(locks, key));
   return {
     ...context, tab1IntakeRequest: "true",
-    operator_locked_fields: JSON.stringify(supplied.filter(key => isKeyLocked(locks, key))),
+    operator_locked_fields: JSON.stringify(lockedAllowed),
     passive_stored_fields: JSON.stringify(supplied.filter(key => !isKeyLocked(locks, key)))
   };
 }

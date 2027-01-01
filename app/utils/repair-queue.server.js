@@ -91,6 +91,19 @@ function formatStatusLower(status) {
   return typeof status === "string" ? status.toLowerCase() : "pending";
 }
 
+export function mapRepairLifecycleState(rawStatus) {
+  const s = typeof rawStatus === "string" ? rawStatus.trim().toUpperCase() : "";
+  if (s === "PENDING") return "received";
+  if (s === "RUNNING" || s === "SUBMITTED" || s === "IN_PROGRESS") return "running";
+  if (s === "FAILED") return "failed";
+  if (s === "UNCONFIRMED") return "unconfirmed";
+  if (s === "SAVED") return "completed";
+  if (s === "VERIFIED") return "verified";
+  if (s === "PARTIAL") return "partial";
+  if (s === "DISCARDED") return "discarded";
+  return "received";
+}
+
 function parseJsonSafe(raw, fallback = null) {
   if (typeof raw !== "string" || !raw) return fallback;
   try {
@@ -111,6 +124,7 @@ function formatItemForClient(row) {
     target: row.targetId,
     payload: parseJsonSafe(row.payloadJson, {}),
     status: formatStatusLower(row.status),
+    lifecycleState: mapRepairLifecycleState(row.status),
     attemptCount: row.attemptCount,
     resourceId: row.resourceId || null,
     configuredApiVersion: row.configuredApiVersion || CONFIGURED_ADMIN_API_VERSION,
@@ -125,6 +139,7 @@ function formatItemForClient(row) {
 }
 
 function formatItemReceipt(row, extras = {}) {
+  const effectiveStatus = typeof extras.status === "string" && extras.status.trim() ? extras.status : row.status;
   return {
     ok: row.status === "VERIFIED",
     itemId: row.id,
@@ -133,6 +148,7 @@ function formatItemReceipt(row, extras = {}) {
     target: row.targetId || null,
     resourceId: row.resourceId || null,
     status: formatStatusLower(row.status),
+    lifecycleState: mapRepairLifecycleState(effectiveStatus),
     attemptCount: row.attemptCount,
     configuredApiVersion: row.configuredApiVersion || CONFIGURED_ADMIN_API_VERSION,
     observedApiVersion: row.observedApiVersion || null,
@@ -1009,6 +1025,7 @@ export async function executeRepairBatch(
   return {
     ok: failedCount === 0 && unconfirmedCount === 0 && inProgressCount === 0,
     status: formatStatusLower(finalBatchStatus),
+    lifecycleState: mapRepairLifecycleState(finalBatchStatus),
     durable: true,
     batchId: batch.id,
     shop,

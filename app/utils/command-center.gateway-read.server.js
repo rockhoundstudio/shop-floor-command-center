@@ -1,6 +1,9 @@
 // app/utils/command-center.gateway-read.server.js
 // Internal service only. No public endpoint, OAuth implementation or model call.
 // authorizeRequest MUST verify the transport credential and derive shop/scopes.
+import crypto from "node:crypto";
+const GATEWAY_MODULE_ID = "command-center.gateway-read";
+const GATEWAY_CONTRACT_VERSION = "cc_gateway_v1";
 import {
   storeTelemetryReport,
   listTelemetryReports,
@@ -358,9 +361,19 @@ export function createGatewayReadService({
             : (name === "stage_repair_batch" || name === "list_repair_batches"
               ? "durable_repair_queue"
               : "captured_report_read"));
+      const hasWriteScope = principal.scopes.includes(WRITE_SCOPE);
       const result = {
         ok: data.ok,
         status: data.status,
+        moduleId: GATEWAY_MODULE_ID,
+        contractVersion: GATEWAY_CONTRACT_VERSION,
+        requestId: `gw_${Date.now().toString(36)}_${crypto.randomBytes(4).toString("hex")}`,
+        capabilityMatrix: {
+          telemetryRead: "connected_in_use",
+          repairQueueStage: "connected_in_use",
+          repairQueueExecute: hasWriteScope ? "connected_in_use" : "available_unused",
+          draftProductCreate: "blocked",
+        },
         provenance: {
           kind: provenanceKind,
           gatewayReadAt: new Date().toISOString(),

@@ -9,6 +9,7 @@ import {
   executeRepairBatch,
   executeRepairItem,
   ITEM_LOCK_STALE_MS,
+  mapRepairLifecycleState,
 } from "../app/utils/repair-queue.server.js";
 
 const SHOP = "jonesstones.myshopify.com";
@@ -449,4 +450,30 @@ test("7. Restart recovery reconciles an uncertain prior write via readback witho
 
   // Also verify stale RUNNING lock expires after ITEM_LOCK_STALE_MS and reconciles cleanly.
   assert.ok(ITEM_LOCK_STALE_MS >= 60000);
+});
+
+test("8. Track B contract metadata, honest lifecycleState mapping, and read-only capability separation", async () => {
+  assert.equal(mapRepairLifecycleState("PENDING"), "received");
+  assert.equal(mapRepairLifecycleState("SUBMITTED"), "running");
+  assert.equal(mapRepairLifecycleState("RUNNING"), "running");
+  assert.equal(mapRepairLifecycleState("in_progress"), "running");
+  assert.equal(mapRepairLifecycleState("SAVED"), "completed");
+  assert.equal(mapRepairLifecycleState("VERIFIED"), "verified");
+  assert.equal(mapRepairLifecycleState("FAILED"), "failed");
+  assert.equal(mapRepairLifecycleState("UNCONFIRMED"), "unconfirmed");
+
+  const prismaStore = createFakePrismaStore();
+  let adminCalled = false;
+  const readOnlyGw = buildGateway(prismaStore, {
+    scopes: ["gateway:reports:read"],
+    adminForShop: async () => { adminCalled = true; return null; },
+  });
+  const listed = await readOnlyGw.callTool({}, "list_repair_batches", {});
+  assert.equal(listed.ok, true);
+  assert.equal(listed.moduleId, "command-center.gateway-read");
+  assert.equal(listed.contractVersion, "cc_gateway_v1");
+  assert.ok(listed.requestId);
+  assert.equal(listed.capabilityMatrix.repairQueueExecute, "available_unused");
+  assert.equal(listed.capabilityMatrix.draftProductCreate, "blocked");
+  assert.equal(adminCalled, false);
 });

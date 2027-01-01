@@ -30,6 +30,8 @@ import { measureUtf8BytesClient } from "./bench-v2.telemetry-sync.jsx";
 export const TAB1_TELEMETRY_MODE = "live_bench_state";
 export const TAB1_SELECTION_STATE = "unsaved_intake_draft";
 export const TAB1_DRAFT_CORRECTION_SCHEMA = "tab1_intake_draft_packet_v1";
+export const TAB1_MODULE_ID = "meta-injector.tab1-telemetry";
+export const TAB1_CONTRACT_VERSION = "tab1_intake_v2";
 
 const TELEMETRY_ENDPOINT_PATH = "/api/meta-injector-telemetry";
 const TELEMETRY_MAX_FULL_TEXT_CODE_UNITS = 1024 * 1024;
@@ -109,7 +111,8 @@ export function buildTab1LiveSnapshotSpec({
   fetcherStates = {},
   templateAuditSummary = null,
   lastCorrectionReceipt = null,
-  lastRepairStageReceipt = null
+  lastRepairStageReceipt = null,
+  lastBindingReceipt = null
 } = {}) {
   if (typeof benchSessionId !== "string" || !benchSessionId.trim() || !activePiece || !activePiece.id) {
     return null;
@@ -259,10 +262,23 @@ export function buildTab1LiveSnapshotSpec({
         assistantExposedTab1WriteToolConnected: false,
         durableRepairQueueStageConnectedForExistingProductId: true,
         productCreateConnected: false,
+        verifiedDraftBindingConnected: true,
         photoUploadConnected: false,
         perPhotoMediaAltSaveConnected: false,
         channelPublishConnected: false
-      }
+      },
+      capabilityMatrix: {
+        telemetryObservation: "connected_in_use",
+        draftCorrectionImport: "connected_in_use",
+        verifiedDraftBinding: "connected_in_use",
+        durableRepairQueueStage: "connected_in_use",
+        gatewayAdminWriteExecute: "available_unused",
+        productCreate: "blocked",
+        photoUpload: "blocked",
+        channelPublish: "blocked"
+      },
+      moduleId: TAB1_MODULE_ID,
+      contractVersion: TAB1_CONTRACT_VERSION
     },
     diagnosticsStats: {
       totalContractFields: templateAuditSummary?.totalLogicalCapabilities ?? Object.keys(fieldsByKey).length,
@@ -281,7 +297,8 @@ export function buildTab1LiveSnapshotSpec({
         descriptionSuggestionText: hasDraftValue(activePiece.descriptionSuggestion) ? String(activePiece.descriptionSuggestion) : ""
       },
       ...(lastCorrectionReceipt ? { lastCorrectionReceipt } : {}),
-      ...(lastRepairStageReceipt ? { lastRepairStageReceipt } : {})
+      ...(lastRepairStageReceipt ? { lastRepairStageReceipt } : {}),
+      ...(lastBindingReceipt ? { lastBindingReceipt } : {})
     },
     manualEditedKeys,
     explicitlyApprovedKeys: [],
@@ -493,11 +510,102 @@ export function validateAndApplyTab1DraftCorrectionPacket({
   };
 }
 
+export function normalizeDraftProductIdInput(rawInput) {
+  if (typeof rawInput !== "string") {
+    return { ok: false, productId: null, reason: "Product ID must be provided as a string (numeric IDs must stay strings to avoid precision loss)." };
+  }
+  const trimmed = rawInput.trim();
+  if (!trimmed) return { ok: false, productId: null, reason: "Enter a Shopify Draft product ID or gid://shopify/Product/<digits>." };
+  if (isExactProductGid(trimmed)) return { ok: true, productId: trimmed, reason: null };
+  if (/^\d{1,30}$/.test(trimmed)) return { ok: true, productId: `gid://shopify/Product/${trimmed}`, reason: null };
+  return { ok: false, productId: null, reason: "Invalid product ID format. Use gid://shopify/Product/<digits> or digits only." };
+}
+
+export function verifyDraftProductResponseDecision(data, pending, revision, pieces = []) {
+  if (!Array.isArray(pieces) || !pending || !pieces.some((p) => p && p.id === pending.pieceId)) return "ignore";
+  if (!data || typeof data !== "object" || Array.isArray(data)) return "ignore";
+  if (pending.draftRevision === null || pending.draftRevision === undefined || String(pending.draftRevision) !== String(revision)) return "ignore";
+  if (data.success === false && data.intent === "unknown" && data.preCorrelationError === true && data.requestId === undefined) return "error";
+  if (data.requestId !== pending.requestId || String(data.draftRevision) !== String(pending.draftRevision)) return "ignore";
+  if (data.intent !== "verifyDraftProduct" && data.intent !== "unknown") return "ignore";
+  if (data.pieceId && String(data.pieceId) !== String(pending.pieceId)) return "ignore";
+  return data.success === true && data.verified === true ? "success" : "error";
+}
+
+export function bindDraftProductIdToTab1Piece({
+  pieces = [],
+  activePieceId = "",
+  rawProductId = "",
+  verifiedProduct = null,
+  expectedSessionId = "",
+  currentSessionId = "",
+  expectedRevision = null,
+  currentRevision = null,
+  isBusy = false,
+  rebindConfirmed = false,
+  requestId = null
+} = {}) {
+  const reqId = requestId || `t1bind_${Date.now().toString(36)}`;
+  const mkFail = (status, reason, extra = {}) => ({
+    ok: false, moduleId: TAB1_MODULE_ID, contractVersion: TAB1_CONTRACT_VERSION, requestId: reqId,
+    status, shopifySaved: false, nextPieces: pieces,
+    receipt: { ok: false, moduleId: TAB1_MODULE_ID, contractVersion: TAB1_CONTRACT_VERSION, requestId: reqId, status, pieceId: String(activePieceId || ""), productId: extra.productId || null, previousProductId: extra.previousProductId || null, shopifySaved: false, reason, completedAt: new Date().toISOString() }
+  });
+  if (isBusy) return mkFail("blocked_busy", "Wait for active intake requests to finish before binding a Draft product ID.");
+  if (expectedSessionId && currentSessionId && expectedSessionId !== currentSessionId) return mkFail("stale_session", "Stale bench session rejected; local draft preserved.");
+  if (expectedRevision !== null && currentRevision !== null && Number(expectedRevision) !== Number(currentRevision)) return mkFail("stale_revision", "Stale draft revision rejected; re-verify before binding.");
+  const targetIdx = Array.isArray(pieces) ? pieces.findIndex((p) => p && p.id === activePieceId) : -1;
+  if (targetIdx === -1) return mkFail("missing_active_piece", "Selected active piece not found; local draft preserved.");
+  const norm = normalizeDraftProductIdInput(rawProductId);
+  if (!norm.ok) return mkFail("invalid_product_id", norm.reason);
+  const normalizedGid = norm.productId;
+  if (!verifiedProduct || typeof verifiedProduct !== "object" || verifiedProduct.verified !== true) {
+    return mkFail("unverified_product", verifiedProduct?.error || "Product must be verified in the connected Shopify store as DRAFT before binding.", { productId: normalizedGid });
+  }
+  if (verifiedProduct.productId !== normalizedGid) {
+    return mkFail("verification_id_mismatch", "Verified product ID does not match requested Draft ID.", { productId: normalizedGid });
+  }
+  if (String(verifiedProduct.productStatus || "").toUpperCase() !== "DRAFT") {
+    return mkFail("not_draft", `Product ${normalizedGid} has status "${verifiedProduct.productStatus || "UNKNOWN"}" (must be DRAFT). Local draft preserved.`, { productId: normalizedGid });
+  }
+  const dupOwner = pieces.find((p) => p && p.id !== activePieceId && p.productId === normalizedGid);
+  if (dupOwner) {
+    return mkFail("duplicate_product_binding", `Product ${normalizedGid} is already bound to another piece (${dupOwner.piece_name || dupOwner.id}).`, { productId: normalizedGid });
+  }
+  const active = pieces[targetIdx];
+  const prevId = isExactProductGid(active.productId) ? active.productId : null;
+  if (prevId === normalizedGid && active.draftBindingVerification?.verified === true && active.draftBindingVerification?.productId === normalizedGid) {
+    const receipt = { ok: true, moduleId: TAB1_MODULE_ID, contractVersion: TAB1_CONTRACT_VERSION, requestId: reqId, status: "already_bound", pieceId: String(active.id), productId: normalizedGid, previousProductId: prevId, productTitle: verifiedProduct.productTitle || "", productStatus: "DRAFT", shopifySaved: false, reason: "Already bound to this verified Draft.", completedAt: new Date().toISOString() };
+    return { ok: true, moduleId: TAB1_MODULE_ID, contractVersion: TAB1_CONTRACT_VERSION, requestId: reqId, status: "already_bound", shopifySaved: false, nextPieces: pieces, nextPiece: active, receipt };
+  }
+  if (prevId && prevId !== normalizedGid && rebindConfirmed !== true) {
+    return mkFail("rebind_confirmation_required", `Piece is already bound to ${prevId}. Confirm explicit rebind before replacing with ${normalizedGid}.`, { productId: normalizedGid, previousProductId: prevId });
+  }
+  const verifiedAt = new Date().toISOString();
+  const nextPiece = {
+    ...active,
+    productId: normalizedGid,
+    draftBindingVerification: {
+      verified: true,
+      productId: normalizedGid,
+      productStatus: "DRAFT",
+      productTitle: typeof verifiedProduct.productTitle === "string" ? verifiedProduct.productTitle : "",
+      productHandle: typeof verifiedProduct.productHandle === "string" ? verifiedProduct.productHandle : "",
+      verifiedAt,
+      requestId: reqId
+    }
+  };
+  const nextPieces = pieces.map((p, idx) => (idx === targetIdx ? nextPiece : p));
+  const receipt = { ok: true, moduleId: TAB1_MODULE_ID, contractVersion: TAB1_CONTRACT_VERSION, requestId: reqId, status: prevId ? "rebound_verified_draft" : "bound_verified_draft", pieceId: String(active.id), productId: normalizedGid, previousProductId: prevId, productTitle: nextPiece.draftBindingVerification.productTitle, productStatus: "DRAFT", shopifySaved: false, reason: "", completedAt: verifiedAt };
+  return { ok: true, moduleId: TAB1_MODULE_ID, contractVersion: TAB1_CONTRACT_VERSION, requestId: reqId, status: receipt.status, shopifySaved: false, nextPieces, nextPiece, receipt };
+}
+
 export function buildTab1RepairQueueBatch({
   piece = null,
   sharedFields = {},
   benchSessionId = "",
-  acknowledgedRevision = 0
+  acknowledgedRevision = 0,
+  requireVerifiedDraft = false
 } = {}) {
   if (!piece || !isExactProductGid(piece.productId)) {
     return {
@@ -505,6 +613,16 @@ export function buildTab1RepairQueueBatch({
       code: "missing_saved_product_id",
       message: "Active Tab 1 piece has no saved Shopify productId. Product creation requires an authorized productCreate writer (none exists in this codebase)."
     };
+  }
+  if (requireVerifiedDraft) {
+    const v = piece.draftBindingVerification;
+    if (!v || v.verified !== true || v.productId !== piece.productId || String(v.productStatus || "").toUpperCase() !== "DRAFT") {
+      return {
+        ok: false,
+        code: "unverified_draft_product_id",
+        message: "Bound productId is not verified as an existing DRAFT product in the connected store. Verify & Bind before staging."
+      };
+    }
   }
   const productId = piece.productId;
   const items = [];
@@ -590,7 +708,8 @@ export function useTab1LiveTelemetryPublisher({
   fetcherStates = {},
   templateAuditSummary = null,
   lastCorrectionReceipt = null,
-  lastRepairStageReceipt = null
+  lastRepairStageReceipt = null,
+  lastBindingReceipt = null
 } = {}) {
   const isMountedRef = useRef(true);
   const sessionIdRef = useRef(benchSessionId);
@@ -674,7 +793,8 @@ export function useTab1LiveTelemetryPublisher({
       fetcherStates,
       templateAuditSummary,
       lastCorrectionReceipt,
-      lastRepairStageReceipt
+      lastRepairStageReceipt,
+      lastBindingReceipt
     });
     if (!built) return;
     if (built.contentFingerprint === lastObservedFpRef.current && latestSpecRef.current) {
@@ -688,7 +808,7 @@ export function useTab1LiveTelemetryPublisher({
   }, [
     pieces, activePiece, sharedFields, sharedRecordedSources, manualSharedEdits,
     intakeNotice, errorMessage, statusMessage, isBusy, fetcherStates,
-    templateAuditSummary, lastCorrectionReceipt, lastRepairStageReceipt, bumpSyncVersion
+    templateAuditSummary, lastCorrectionReceipt, lastRepairStageReceipt, lastBindingReceipt, bumpSyncVersion
   ]);
 
   const handleSyncForSidekick = useCallback(async (opts = {}) => {

@@ -824,3 +824,47 @@ test("Render DB lookup isolates malformed/erroring cache, preserves cache/profil
     if (origDbUrl === undefined) delete process.env.DATABASE_URL; else process.env.DATABASE_URL = origDbUrl;
   }
 });
+
+test("Track B Tab 1 Title-Stage Gaps 1-4: locked blanks, purchased Irv's page, evidence-bound collection_date, and shorthand geo seeds", async () => {
+  const [benchMod, autofillMod] = await Promise.all([loadBenchFields(), loadAutofill()]);
+  // Gap 1: locked-blank fields reach operator_locked_fields
+  const lockedBlankPiece = { ...benchMod.initialPieceFields("_lb"), origin_location: "", found_object: "", manualPieceEdits: { origin_location: true, found_object: true } };
+  const ctx = benchMod.intakeRequestContext(lockedBlankPiece, benchMod.initialSharedFields(), {});
+  const lockedArr = JSON.parse(ctx.operator_locked_fields);
+  assert.equal(lockedArr.includes("origin_location"), true);
+  assert.equal(lockedArr.includes("found_object"), true);
+
+  // Gap 2, 3 & 4 via executeAutofill
+  const origFetch = globalThis.fetch;
+  const origKey = process.env.GEMINI_API_KEY;
+  const origDbUrl = process.env.DATABASE_URL;
+  process.env.GEMINI_API_KEY = "mock-key";
+  process.env.DATABASE_URL = "postgresql://mock:pass@localhost:5432/db";
+  globalThis.__ROCKHOUND_MOCK_PG_GLOBAL_ERROR__ = null;
+  globalThis.__ROCKHOUND_MOCK_PG_ROWS__.clear();
+  globalThis.__ROCKHOUND_MOCK_PG_ROWS__.set("jasper", { profileRow: { stone_name: "Jasper", hardness: "6.5-7", luster: "Waxy" } });
+  const irvsPages = [{ title: "Irv's Rock and Jewelry", handle: "irvs-rock-and-jewelry", body: "<p>Purchased rough from Irv's Rock and Jewelry. Collected October 2024.</p>" }];
+  const admin = createMockAdmin(irvsPages, []);
+  globalThis.fetch = async () => new Response(JSON.stringify({
+    candidates: [{ content: { parts: [{ text: JSON.stringify({ stone_family: "Jasper", piece_name: "JR-1", origin_handle: "irvs-rock-and-jewelry", origin_location: "Irv's Rock and Jewelry", collection_name: "", collection_location: "", found_object: "No — purchased rough", collection_date: "October 2024", seo_title: "Jasper — Rockhound Studio", canonical_title: "Jasper - Irv's Rock and Jewelry - JR-1" }) }] } }]
+  }), { status: 200, headers: { "Content-Type": "application/json" } });
+  try {
+    const fd = new FormData();
+    fd.set("intent", "titleParse"); fd.set("tab1IntakeRequest", "true");
+    fd.set("pieceId", "p_gap"); fd.set("pieceName", "jasp - Irv's - JR-1");
+    fd.set("found_object", "No — purchased rough"); fd.set("requestId", "req_gap"); fd.set("draftRevision", "1");
+    const res = await (await autofillMod.executeAutofill("titleParse", fd, admin)).json();
+    assert.equal(res.success, true);
+    assert.equal(res.titleParse.origin_location, "Irv's Rock and Jewelry");
+    assert.equal(res.titleParse.origin_handle, "irvs-rock-and-jewelry");
+    assert.equal(res.titleParse.collection_date, "October 2024");
+    assert.equal(res.titleParse.geoSource, "database");
+    assert.equal(res.titleParse.mohs_hardness, "6.5-7");
+    const merged = benchMod.mergeTitleParseIntoTab1State({ parsed: res.titleParse, sharedFields: benchMod.initialSharedFields(), piece: benchMod.initialPieceFields("_m") });
+    assert.equal(merged.nextSharedFields.collection_date, "October 2024");
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origKey === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = origKey;
+    if (origDbUrl === undefined) delete process.env.DATABASE_URL; else process.env.DATABASE_URL = origDbUrl;
+  }
+});

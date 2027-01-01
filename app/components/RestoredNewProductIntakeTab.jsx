@@ -36,7 +36,10 @@ import {
   generateTab1SessionId,
   useTab1LiveTelemetryPublisher,
   validateAndApplyTab1DraftCorrectionPacket,
-  buildTab1RepairQueueBatch
+  buildTab1RepairQueueBatch,
+  normalizeDraftProductIdInput,
+  verifyDraftProductResponseDecision,
+  bindDraftProductIdToTab1Piece
 } from "../utils/meta-injector.tab1-telemetry.jsx";
 
 const PROTECTED_MANUAL_STORY_TITLES = [
@@ -180,6 +183,7 @@ export function NewProductIntakeTab({ fetcher }) {
 
   const statusFetcher = useFetcher();
   const repairStageFetcher = useFetcher();
+  const verifyDraftFetcher = useFetcher();
 
   const tab1SessionIdRef = useRef(null);
   if (!tab1SessionIdRef.current) {
@@ -188,12 +192,18 @@ export function NewProductIntakeTab({ fetcher }) {
   const appliedCorrectionPacketIdsRef = useRef(new Set());
   const lastProcessedRepairStageDataRef = useRef(null);
   const lastStagedRepairFingerprintRef = useRef(null);
+  const draftVerifyRevisionRef = useRef(0);
+  const pendingDraftVerifyRef = useRef(null);
+  const lastProcessedDraftVerifyDataRef = useRef(null);
 
   const [preparingScanPieceId, setPreparingScanPieceId] = useState(null);
   const [isCorrectionPanelOpen, setIsCorrectionPanelOpen] = useState(false);
   const [correctionJsonText, setCorrectionJsonText] = useState("");
   const [correctionReceipt, setCorrectionReceipt] = useState(null);
   const [repairStageReceipt, setRepairStageReceipt] = useState(null);
+  const [draftProductIdInput, setDraftProductIdInput] = useState("");
+  const [rebindConfirmed, setRebindConfirmed] = useState(false);
+  const [bindingReceipt, setBindingReceipt] = useState(null);
 
   const showTimedTitleToast = useCallback((msg, isError = false) => {
     if (titleToastTimerRef.current) {
@@ -1081,7 +1091,8 @@ export function NewProductIntakeTab({ fetcher }) {
     geoFetcher.state !== "idle" ||
     visionFetcher.state !== "idle" ||
     descriptionFetcher.state !== "idle" ||
-    repairStageFetcher.state !== "idle"
+    repairStageFetcher.state !== "idle" ||
+    verifyDraftFetcher.state !== "idle"
   );
 
   const { telemetrySyncStatus, handleSyncForSidekick } = useTab1LiveTelemetryPublisher({
@@ -1100,11 +1111,13 @@ export function NewProductIntakeTab({ fetcher }) {
       geoLookup: geoFetcher.state,
       visionScan: preparingScanPieceId !== null ? "preparing_photo" : visionFetcher.state,
       description: descriptionFetcher.state,
-      repairStage: repairStageFetcher.state
+      repairStage: repairStageFetcher.state,
+      draftVerify: verifyDraftFetcher.state
     },
     templateAuditSummary,
     lastCorrectionReceipt: correctionReceipt,
-    lastRepairStageReceipt: repairStageReceipt
+    lastRepairStageReceipt: repairStageReceipt,
+    lastBindingReceipt: bindingReceipt
   });
 
   useEffect(() => {
@@ -1186,6 +1199,69 @@ export function NewProductIntakeTab({ fetcher }) {
     setIntakeNotice(`Applied draft correction packet ${result.receipt.packetId} (${result.receipt.appliedKeys.length} applied, ${result.receipt.heldManualKeys.length} manual lock(s) preserved). Local draft only — not saved to Shopify.`);
   }, [hasValidSelectedPieceContext, validSelectedPiece, isAnyIntakeFetcherBusy, correctionJsonText, telemetrySyncStatus.acknowledgedRevision, telemetrySyncStatus.observedFingerprint, recordSharedSource]);
 
+  useEffect(() => {
+    if (verifyDraftFetcher.state !== "idle" || !verifyDraftFetcher.data) return;
+    const data = verifyDraftFetcher.data;
+    if (lastProcessedDraftVerifyDataRef.current === data) return;
+    const pending = pendingDraftVerifyRef.current;
+    const decision = verifyDraftProductResponseDecision(data, pending, draftVerifyRevisionRef.current, latestPieces.current);
+    if (decision === "ignore") return;
+    lastProcessedDraftVerifyDataRef.current = data;
+    pendingDraftVerifyRef.current = null;
+    if (decision === "error") {
+      setBindingReceipt({ ok: false, status: data.status || "verification_failed", productId: data.productId || pending.rawProductId, shopifySaved: false, reason: data.error || "Could not verify Draft product in Shopify. Local intake draft preserved.", completedAt: new Date().toISOString() });
+      return;
+    }
+    const bound = bindDraftProductIdToTab1Piece({
+      pieces: latestPieces.current,
+      activePieceId: pending.pieceId,
+      rawProductId: pending.rawProductId,
+      verifiedProduct: data,
+      expectedSessionId: pending.benchSessionId,
+      currentSessionId: tab1SessionIdRef.current,
+      expectedRevision: pending.draftRevision,
+      currentRevision: draftVerifyRevisionRef.current,
+      isBusy: false,
+      rebindConfirmed: pending.rebindConfirmed,
+      requestId: pending.requestId
+    });
+    setBindingReceipt(bound.receipt);
+    if (bound.ok) {
+      setPieces(bound.nextPieces);
+      setRebindConfirmed(false);
+      lastStagedRepairFingerprintRef.current = null;
+      setIntakeNotice(`Verified DRAFT ${bound.receipt.productId} (${bound.receipt.productTitle || "Untitled"}) bound in-place. All typed fields, locks, blanks, zeros, and local photos preserved. Nothing saved to Shopify yet.`);
+    }
+  }, [verifyDraftFetcher.state, verifyDraftFetcher.data]);
+
+  const handleVerifyAndBindDraftProduct = useCallback(() => {
+    if (!hasValidSelectedPieceContext || !validSelectedPiece || isAnyIntakeFetcherBusy) return;
+    const norm = normalizeDraftProductIdInput(draftProductIdInput);
+    if (!norm.ok) {
+      setBindingReceipt({ ok: false, status: "invalid_product_id", productId: null, shopifySaved: false, reason: norm.reason, completedAt: new Date().toISOString() });
+      return;
+    }
+    draftVerifyRevisionRef.current += 1;
+    const rev = draftVerifyRevisionRef.current;
+    const reqId = `t1vrfy_${Date.now().toString(36)}`;
+    pendingDraftVerifyRef.current = {
+      requestId: reqId,
+      draftRevision: rev,
+      pieceId: validSelectedPiece.id,
+      benchSessionId: tab1SessionIdRef.current,
+      rawProductId: norm.productId,
+      rebindConfirmed: Boolean(rebindConfirmed)
+    };
+    verifyDraftFetcher.submit({
+      intent: "verifyDraftProduct",
+      tab1IntakeRequest: "true",
+      pieceId: String(validSelectedPiece.id),
+      productId: norm.productId,
+      requestId: reqId,
+      draftRevision: String(rev)
+    }, { method: "post", action: "/app/meta-injector-autofill" });
+  }, [hasValidSelectedPieceContext, validSelectedPiece, isAnyIntakeFetcherBusy, draftProductIdInput, rebindConfirmed, verifyDraftFetcher]);
+
   const handleStageActivePieceToRepairQueue = useCallback(() => {
     if (repairStageFetcher.state !== "idle") return;
     if (!hasValidSelectedPieceContext || !validSelectedPiece) return;
@@ -1193,7 +1269,8 @@ export function NewProductIntakeTab({ fetcher }) {
       piece: validSelectedPiece,
       sharedFields: latestShared.current,
       benchSessionId: tab1SessionIdRef.current,
-      acknowledgedRevision: telemetrySyncStatus.acknowledgedRevision
+      acknowledgedRevision: telemetrySyncStatus.acknowledgedRevision,
+      requireVerifiedDraft: true
     });
     if (!built.ok) {
       setRepairStageReceipt({
@@ -1779,16 +1856,38 @@ export function NewProductIntakeTab({ fetcher }) {
               <Button
                 onClick={handleStageActivePieceToRepairQueue}
                 loading={repairStageFetcher.state !== "idle"}
-                disabled={!hasValidSelectedPieceContext || !validSelectedPiece?.productId || repairStageFetcher.state !== "idle"}
+                disabled={!hasValidSelectedPieceContext || !validSelectedPiece?.productId || validSelectedPiece?.draftBindingVerification?.verified !== true || validSelectedPiece?.draftBindingVerification?.productId !== validSelectedPiece?.productId || repairStageFetcher.state !== "idle"}
               >
                 Stage to Durable Repair Queue
               </Button>
             </div>
-            {!validSelectedPiece?.productId && (
-              <Text as="p" variant="bodySm" tone="subdued">
-                Durable Repair Queue staging requires an existing Shopify productId (gid://shopify/Product/...). New Product Creation, Photo Upload, Per-Photo Alt Save, and Channel Publishing have no existing Admin GraphQL writers in this codebase and remain disabled.
-              </Text>
-            )}
+            <BlockStack gap="200">
+              <TextField
+                label="Bind Verified Shopify Draft Product ID (create Draft in Shopify Admin or supported connector first)"
+                value={draftProductIdInput}
+                onChange={setDraftProductIdInput}
+                placeholder="gid://shopify/Product/1234567890 or numeric ID"
+                autoComplete="off"
+                disabled={!hasValidSelectedPieceContext || isAnyIntakeFetcherBusy}
+                helpText={validSelectedPiece?.draftBindingVerification?.verified ? `Bound verified DRAFT: ${validSelectedPiece.productId} (${validSelectedPiece.draftBindingVerification.productTitle || "Untitled"}). Staging writes nothing until executed/saved.` : "Verifies the product exists in this store and is DRAFT before binding in-place (preserves all typed fields, locks, blanks, zeros, and local photos)."}
+              />
+              <div style={{ display: "flex", gap: "12px", flexWrap: "wrap", alignItems: "center" }}>
+                <Button onClick={handleVerifyAndBindDraftProduct} loading={verifyDraftFetcher.state !== "idle"} disabled={!hasValidSelectedPieceContext || isAnyIntakeFetcherBusy || !draftProductIdInput.trim()}>
+                  Verify &amp; Bind Draft ID
+                </Button>
+                {validSelectedPiece?.productId && (
+                  <label style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "13px" }}>
+                    <input type="checkbox" checked={rebindConfirmed} onChange={(e) => setRebindConfirmed(e.target.checked)} />
+                    Confirm explicit rebind (replace {validSelectedPiece.productId})
+                  </label>
+                )}
+              </div>
+              {bindingReceipt && (
+                <Banner tone={bindingReceipt.ok ? "success" : "warning"} title={bindingReceipt.ok ? "Verified Draft Bound In-Place (Not Saved to Shopify)" : "Draft Binding Check"} onDismiss={() => setBindingReceipt(null)}>
+                  <Text as="p" variant="bodySm">{bindingReceipt.ok ? `Bound ${bindingReceipt.productId} (${bindingReceipt.productTitle || "DRAFT"}) — status: ${bindingReceipt.status}.` : bindingReceipt.reason}</Text>
+                </Banner>
+              )}
+            </BlockStack>
             {isCorrectionPanelOpen && (
               <BlockStack gap="200">
                 <TextField

@@ -127,6 +127,14 @@ function buildTab1ExactGeoCandidates(rawStone, fallbackFamily = "") {
   const fallbackUsable = isUsable(cleanedFallback) ? cleanedFallback : "";
 
   if (rawUsable) {
+    const isRawCanonicalOrVariety = Boolean(
+      (fallbackUsable && rawUsable.toLowerCase() === fallbackUsable.toLowerCase()) ||
+      isSupportedPicklistStoneFamily(rawUsable) ||
+      (fallbackUsable && isValidatedSpecificVarietyOfBaseFamily(rawUsable, fallbackUsable))
+    );
+    if (!isRawCanonicalOrVariety && fallbackUsable) {
+      return [fallbackUsable];
+    }
     const out = [rawUsable];
     const stem = extractValidatedInclusionFreeStoneStem(rawUsable);
     if (stem && isUsable(stem) && stem.toLowerCase() !== rawUsable.toLowerCase()) {
@@ -160,6 +168,41 @@ export async function executeAutofill(intent, body, admin) {
     const rawReqId = body?.get?.("requestId");
     activeRequestId =
       typeof rawReqId === "string" && rawReqId.trim() !== "" ? rawReqId.trim() : null;
+
+    if (intent === "verifyDraftProduct") {
+      activeStage = "draft product verification";
+      const rawPid = String(body.get("productId") || "").trim();
+      const productGid = /^gid:\/\/shopify\/Product\/\d+$/.test(rawPid)
+        ? rawPid
+        : (/^\d{1,30}$/.test(rawPid) ? `gid://shopify/Product/${rawPid}` : "");
+      if (!productGid) {
+        return respond({ success: false, intent: "verifyDraftProduct", verified: false, status: "invalid_product_id", productId: null, error: "Invalid Shopify product ID. Provide gid://shopify/Product/<digits> or digits only." }, { status: 400 });
+      }
+      if (!admin || typeof admin.graphql !== "function") {
+        return respond({ success: false, intent: "verifyDraftProduct", verified: false, status: "verification_failed", productId: productGid, error: "Authenticated Shopify Admin client unavailable." }, { status: 503 });
+      }
+      try {
+        const qRes = await admin.graphql(`#graphql
+          query verifyTab1DraftProduct($id: ID!) {
+            product(id: $id) { id title status handle }
+          }`, { variables: { id: productGid } });
+        const qJson = await qRes.json();
+        if (qJson?.errors?.length) {
+          return respond({ success: false, intent: "verifyDraftProduct", verified: false, status: "verification_failed", productId: productGid, error: qJson.errors.map((e) => e.message).join("; ") }, { status: 502 });
+        }
+        const prod = qJson?.data?.product || null;
+        if (!prod || prod.id !== productGid) {
+          return respond({ success: false, intent: "verifyDraftProduct", verified: false, status: "not_found", productId: productGid, error: `Product ${productGid} was not found in the connected store.` }, { status: 404 });
+        }
+        const prodStatus = String(prod.status || "").toUpperCase();
+        if (prodStatus !== "DRAFT") {
+          return respond({ success: false, intent: "verifyDraftProduct", verified: false, status: "not_draft", productId: prod.id, productTitle: prod.title || "", productStatus: prodStatus, productHandle: prod.handle || "", error: `Product ${prod.id} has status "${prodStatus}" (must be DRAFT before binding).` }, { status: 409 });
+        }
+        return respond({ success: true, intent: "verifyDraftProduct", verified: true, status: "verified_draft", productId: prod.id, productTitle: prod.title || "", productStatus: prodStatus, productHandle: prod.handle || "" });
+      } catch (vErr) {
+        return respond({ success: false, intent: "verifyDraftProduct", verified: false, status: "verification_failed", productId: productGid, error: `Draft verification failed: ${vErr?.message || "unknown error"}. Local draft preserved.` }, { status: 502 });
+      }
+    }
 
     if (intent === "geoLookup") {
       activeStage = "geology lookup";
@@ -262,13 +305,21 @@ export async function executeAutofill(intent, body, admin) {
         ? explicitOriginLocation
         : isOriginLockedBlank
           ? ""
-          : isPurchasedProvenance
-            ? (!isFillerOrBlankOrigin(explicitOriginLocation) ? resolveEvidencedOriginLocation(explicitOriginLocation) : "")
-            : (explicitOriginLocation || rawSegment2Origin);
-      const preResolvedHandle = isOriginLockedBlank
+          : (explicitOriginLocation || rawSegment2Origin);
+      const preResolvedHandleRaw = isOriginLockedBlank
         ? resolveOriginHandle("", pagesList, explicitOriginHandle)
         : resolveOriginHandle(preOriginInput, pagesList, explicitOriginHandle);
-      const preMatchedPage = preResolvedHandle ? findVerifiedPageByHandle(preResolvedHandle) : null;
+      const preCandidatePage = preResolvedHandleRaw ? findVerifiedPageByHandle(preResolvedHandleRaw) : null;
+      const isEvidencedPurchasedSourcePage = (page) => {
+        if (!page) return false;
+        const hay = `${page.title || ""} ${page.handle || ""} ${page.excerpt || ""}`;
+        return /\b(purchased|bought|rock\s+shop|rock\s+and\s+jewelry|rock\s+show|dealer|estate|collection\s+lot|shop\s+rough)\b/i.test(hay) &&
+          !hasRiverOrFieldCollectionClaim(hay);
+      };
+      const preMatchedPage = (isPurchasedProvenance && isFillerOrBlankOrigin(explicitOriginLocation) && !explicitOriginHandle)
+        ? (isEvidencedPurchasedSourcePage(preCandidatePage) ? preCandidatePage : null)
+        : preCandidatePage;
+      const preResolvedHandle = preMatchedPage ? preMatchedPage.handle : (isPurchasedProvenance ? "" : preResolvedHandleRaw);
       const preCollectionData = resolveCollectionData(
         (isPurchasedProvenance || isOriginLockedBlank) ? "" : preOriginInput,
         preResolvedHandle,
@@ -281,14 +332,19 @@ export async function executeAutofill(intent, body, admin) {
       const preOriginEvidenced = !isOriginLockedBlank && Boolean(
         isOriginLocked ||
         !isFillerOrBlankOrigin(explicitOriginLocation) ||
-        (!isPurchasedProvenance && (Boolean(preMatchedPage) || Boolean(preCollectionObj) || isKnownStudioOriginLocation(rawSegment2Origin)))
+        Boolean(preMatchedPage) ||
+        (!isPurchasedProvenance && (Boolean(preCollectionObj) || isKnownStudioOriginLocation(rawSegment2Origin)))
       );
       const preMatchedOrigin = isOriginLocked
         ? explicitOriginLocation
         : isOriginLockedBlank
           ? ""
           : isPurchasedProvenance
-            ? (!isFillerOrBlankOrigin(explicitOriginLocation) ? resolveEvidencedOriginLocation(explicitOriginLocation) : "")
+            ? (!isFillerOrBlankOrigin(explicitOriginLocation)
+                ? resolveEvidencedOriginLocation(explicitOriginLocation)
+                : preMatchedPage
+                  ? resolveEvidencedOriginLocation(preMatchedPage.title)
+                  : "")
             : !preOriginEvidenced
               ? ""
               : !isFillerOrBlankOrigin(explicitOriginLocation)
@@ -367,7 +423,9 @@ ${provenanceInstruction}
 5. Also return canonical_title which is the corrected full title in this exact format: {stone_family} - {full origin name} - {piece_name}. Use the full collection or origin name, not the shorthand the user typed. Leave canonical_title as "" if stone_family or the full origin/collection name is unresolved.
 ${foundObjectInstruction}
 
-Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_location, collection_name, collection_location, found_object, seo_title, canonical_title.
+7. 'collection_date': Return ONLY an explicit date stated in MATCHED ORIGIN PAGE EVIDENCE; otherwise return "" (never "N/A", "none", or "unknown").
+
+Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_location, collection_name, collection_location, found_object, collection_date, seo_title, canonical_title.
       `.trim();
 
       activeStage = "Gemini response";
@@ -494,7 +552,7 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
         } else if (isPurchasedProvenance) {
           correctedOriginLoc = !isFillerOrBlankOrigin(explicitOriginLocation)
             ? resolveEvidencedOriginLocation(explicitOriginLocation)
-            : "";
+            : (preMatchedOrigin || (matchedFinalPage ? resolveEvidencedOriginLocation(matchedFinalPage.title) : ""));
           originVerified = Boolean(correctedOriginLoc);
         } else if (!isFillerOrBlankOrigin(explicitOriginLocation)) {
           correctedOriginLoc = resolveEvidencedOriginLocation(explicitOriginLocation);
@@ -585,8 +643,13 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
         delete parsed.google_product_category;
         delete parsed.origin_page_handle;
         delete parsed.material;
+        const rawParsedCollectionDate = typeof parsed.collection_date === "string" ? parsed.collection_date.trim() : "";
+        const validatedCollectionDate = (pageEvidenceMatchesFinalPage && rawParsedCollectionDate && !/^(n\/a|none|unknown)$/i.test(rawParsedCollectionDate))
+          ? rawParsedCollectionDate
+          : "";
         delete parsed.canonical_title;
         delete parsed.found_object;
+        delete parsed.collection_date;
 
         const finalCollectionLocation = effectiveIsPurchased
           ? (finalCollectionName ? mapCollectionLocation(finalCollectionName) : "")
@@ -620,6 +683,7 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
           unresolved_title_parts: unresolvedTitleParts,
           seo_title: resolvedSeoTitle,
           ...(effectiveFoundObject ? { found_object: effectiveFoundObject } : {}),
+          ...(validatedCollectionDate ? { collection_date: validatedCollectionDate } : {}),
           ...dbGeoData,
           ...(safeGeoDiag || {}),
           ...(explicitOoak.value ? { is_one_of_a_kind: explicitOoak.value } : {}),

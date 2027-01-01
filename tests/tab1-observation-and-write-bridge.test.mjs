@@ -463,3 +463,61 @@ test("Mocked end-to-end multi-photo Vision transport -> executeAutofill -> activ
     else process.env.GEMINI_API_KEY = origApiKey;
   }
 });
+
+test("Track B verified Draft productId binding: string-safe IDs, missing/non-Draft rejection, stale checks, explicit rebind & full draft preservation", async () => {
+  const [benchFieldsMod, telemetryMod, autofillMod] = await Promise.all([
+    loadBenchFieldsMod(), loadTelemetryMod(), loadAutofillMod()
+  ]);
+  const LONG_ID = "9007199254740999123";
+  const LONG_GID = `gid://shopify/Product/${LONG_ID}`;
+  const OTHER_GID = "gid://shopify/Product/9007199254740999456";
+  assert.equal(telemetryMod.normalizeDraftProductIdInput(LONG_ID).productId, LONG_GID);
+  assert.equal(telemetryMod.normalizeDraftProductIdInput(12345).ok, false);
+
+  const mockAdmin = {
+    graphql: async (_q, { variables }) => {
+      if (variables.id === LONG_GID) return { json: async () => ({ data: { product: { id: LONG_GID, title: "Draft Stone", status: "DRAFT", handle: "draft-stone" } } }) };
+      if (variables.id === OTHER_GID) return { json: async () => ({ data: { product: { id: OTHER_GID, title: "Live Stone", status: "ACTIVE", handle: "live-stone" } } }) };
+      return { json: async () => ({ data: { product: null } }) };
+    }
+  };
+  const runVerify = async (pid) => {
+    const fd = new FormData();
+    fd.set("intent", "verifyDraftProduct"); fd.set("tab1IntakeRequest", "true");
+    fd.set("pieceId", "p1"); fd.set("productId", pid); fd.set("requestId", "r1"); fd.set("draftRevision", "1");
+    return (await autofillMod.executeAutofill("verifyDraftProduct", fd, mockAdmin)).json();
+  };
+  const okDraft = await runVerify(LONG_ID);
+  assert.equal(okDraft.verified, true); assert.equal(okDraft.productId, LONG_GID);
+  const activeProd = await runVerify(OTHER_GID);
+  assert.equal(activeProd.verified, false); assert.equal(activeProd.status, "not_draft");
+  const missingProd = await runVerify("gid://shopify/Product/999");
+  assert.equal(missingProd.verified, false); assert.equal(missingProd.status, "not_found");
+
+  const p1 = { ...benchFieldsMod.initialPieceFields("_1"), id: "p1", piece_name: "A1", weight_grams: "0", surface_finish: "", manualPieceEdits: { weight_grams: true, surface_finish: true }, photoFiles: [{ name: "a.jpg", type: "image/jpeg" }] };
+  const p2 = { ...benchFieldsMod.initialPieceFields("_2"), id: "p2", piece_name: "A2" };
+
+  const nonDraftBind = telemetryMod.bindDraftProductIdToTab1Piece({ pieces: [p1, p2], activePieceId: "p1", rawProductId: OTHER_GID, verifiedProduct: activeProd });
+  assert.equal(nonDraftBind.ok, false); assert.equal(nonDraftBind.nextPieces.length, 2); assert.equal(p1.productId, null);
+  const staleBind = telemetryMod.bindDraftProductIdToTab1Piece({ pieces: [p1, p2], activePieceId: "p1", rawProductId: LONG_ID, verifiedProduct: okDraft, expectedRevision: 1, currentRevision: 2 });
+  assert.equal(staleBind.ok, false); assert.equal(staleBind.status, "stale_revision");
+
+  const bound = telemetryMod.bindDraftProductIdToTab1Piece({ pieces: [p1, p2], activePieceId: "p1", rawProductId: LONG_ID, verifiedProduct: okDraft, expectedRevision: 1, currentRevision: 1 });
+  assert.equal(bound.ok, true); assert.equal(bound.nextPiece.productId, LONG_GID);
+  assert.equal(bound.nextPiece.weight_grams, "0"); assert.equal(bound.nextPiece.surface_finish, "");
+  assert.equal(bound.nextPiece.photoFiles.length, 1); assert.equal(bound.nextPiece.manualPieceEdits.surface_finish, true);
+
+  const dupBind = telemetryMod.bindDraftProductIdToTab1Piece({ pieces: bound.nextPieces, activePieceId: "p2", rawProductId: LONG_ID, verifiedProduct: okDraft });
+  assert.equal(dupBind.ok, false); assert.equal(dupBind.status, "duplicate_product_binding");
+
+  const secondDraft = { verified: true, productId: "gid://shopify/Product/777", productStatus: "DRAFT", productTitle: "Other Draft" };
+  const blockedRebind = telemetryMod.bindDraftProductIdToTab1Piece({ pieces: bound.nextPieces, activePieceId: "p1", rawProductId: "777", verifiedProduct: secondDraft });
+  assert.equal(blockedRebind.ok, false); assert.equal(blockedRebind.status, "rebind_confirmation_required");
+  const confirmedRebind = telemetryMod.bindDraftProductIdToTab1Piece({ pieces: bound.nextPieces, activePieceId: "p1", rawProductId: "777", verifiedProduct: secondDraft, rebindConfirmed: true });
+  assert.equal(confirmedRebind.ok, true); assert.equal(confirmedRebind.nextPiece.productId, "gid://shopify/Product/777");
+
+  const unverifiedStage = telemetryMod.buildTab1RepairQueueBatch({ piece: { ...p1, productId: LONG_GID }, sharedFields: {}, requireVerifiedDraft: true });
+  assert.equal(unverifiedStage.ok, false); assert.equal(unverifiedStage.code, "unverified_draft_product_id");
+  const verifiedStage = telemetryMod.buildTab1RepairQueueBatch({ piece: bound.nextPiece, sharedFields: {}, requireVerifiedDraft: true });
+  assert.equal(verifiedStage.ok, true);
+});
