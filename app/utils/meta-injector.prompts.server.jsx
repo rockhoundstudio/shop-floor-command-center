@@ -434,7 +434,8 @@ REQUIRED JSON KEYS:${tab1IntakeRequest ? `
 - material: Specific stone/mineral variety identity ONLY when evidenced (keep variety distinct from base stone_family; never hardware/metal; omit if uncertain).
 - cut_and_shape: Detailed lapidary cut and shape description distinct from broader stone_shape. Do NOT append "cabochon" / "Cabochon" merely because a stone is polished, mounted, or freeform unless explicitly confirmed; omit if uncertain.
 - stone_shape: Broader stone shape classification (e.g., "Freeform", "Oval", "Teardrop", "Round"${derivedShape ? `; title shape context: "${derivedShape}"` : ""}); do not invent "cabochon" qualifiers; omit if uncertain.
-- color: General overall color descriptor of the piece, distinct from primary_color and secondary_colors; omit if uncertain.` : ""}
+- color: General overall color descriptor of the piece, distinct from primary_color and secondary_colors; omit if uncertain.
+- is_one_of_a_kind: Propose "Yes" only when supported by supplied product facts; do not overwrite an operator-locked value; omit if unsupported or uncertain.` : ""}
 - primary_color
 - secondary_colors: Visible secondary or accent colors in the stone (plain text, e.g., "Cream, Rust Red, Charcoal"); omit if monochromatic or if image evidence does not clearly show secondary colors. Never invent colors.
 - color_pattern: Select EXACTLY one: Green, Black, Blue flash, Red, White, Multicolor, Gold, Pink, Yellow, Silver, Purple, Striped, Clear, Yellow veins, None

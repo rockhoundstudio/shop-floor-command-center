@@ -667,6 +667,9 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
           ? `${resolvedStoneForTitle} - ${resolvedOriginForTitle} - ${segment3}`
           : "";
 
+        const validatedTitleSeo = isTab1Intake
+          ? (resolvedSeoTitle && !/^⚠️\s*/.test(resolvedSeoTitle) && resolvedSeoTitle.length <= 70 ? resolvedSeoTitle : "")
+          : resolvedSeoTitle;
         const finalParse = sanitizeObject({
           ...parsed,
           stone_family: verifiedFamily,
@@ -681,18 +684,20 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
           canonical_title: resolvedCanonicalTitle,
           canonical_title_status: canonicalTitleValidated ? "validated" : "unresolved",
           unresolved_title_parts: unresolvedTitleParts,
-          seo_title: resolvedSeoTitle,
+          seo_title: validatedTitleSeo,
+          ...(isTab1Intake && validatedTitleSeo ? { native_seo_title: validatedTitleSeo } : {}),
           ...(effectiveFoundObject ? { found_object: effectiveFoundObject } : {}),
           ...(validatedCollectionDate ? { collection_date: validatedCollectionDate } : {}),
           ...dbGeoData,
           ...(safeGeoDiag || {}),
           ...(explicitOoak.value ? { is_one_of_a_kind: explicitOoak.value } : {}),
+          ...(isTab1Intake && explicitOoak.value ? { is_ooak: explicitOoak.value } : {}),
           target_gender: "Unisex",
           ...(preservedGoogleCatForTitleParse
             ? { google_product_category: preservedGoogleCatForTitleParse }
             : {})
         });
-        delete finalParse.is_ooak;
+        if (!isTab1Intake || !explicitOoak.value) delete finalParse.is_ooak;
         delete finalParse.rarity;
         delete finalParse.authenticity;
         delete finalParse.age_group;
@@ -1072,8 +1077,17 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
         const singleImageId = (body.get("imageId") || "").trim();
         const singleAltText = (currentInputFacts.alt_text || parsedVision.alt_text || "").trim();
 
+        const tab1BenchV2Material = isTab1Intake && !currentInputFacts.material
+          ? cleanStoneFamilyShape(String(resolveBenchV2ProducedMaterialCandidate({
+              idOrigin,
+              currentData: currentInputFacts,
+              rawVisionSnapshot: rawVisionSnapshotForTab1,
+              provenance
+            }) || "").trim())
+          : "";
         const resolvedMaterialVariety =
           currentInputFacts.material ||
+          tab1BenchV2Material ||
           parsedVision.material ||
           parsedVision.primary_medium ||
           (!isTab1Intake && resolvedFamily ? getDerivedMaterial(resolvedFamily) : "");
@@ -1254,6 +1268,7 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
           ...geoFields,
           ...(tab1DerivedHardwareLengthIn ? { chain_cord_length_in: tab1DerivedHardwareLengthIn } : {}),
           ...(ooakResult.value ? { is_one_of_a_kind: ooakResult.value } : {}),
+          ...(isTab1Intake && ooakResult.value ? { is_ooak: ooakResult.value } : {}),
           ...(ooakResult.conflict ? { ooak_conflict: "Conflicting OOAK values supplied; verify before saving." } : {}),
           ...(singleAltText ? { alt_text: singleAltText } : {}),
           ...(singleImageId && singleAltText ? { imageAlts: [{ imageId: singleImageId, altText: singleAltText }] } : {}),
@@ -1261,7 +1276,17 @@ Return JSON with EXACT keys: stone_family, piece_name, origin_handle, origin_loc
           ...(resolvedScanGoogleCat ? { google_product_category: resolvedScanGoogleCat } : {})
         });
 
-        delete payload.is_ooak;
+        if (isTab1Intake) {
+          const rawScanSeo = typeof payload.seo_title === "string" ? payload.seo_title.trim() : "";
+          if (!rawScanSeo || /^⚠️\s*/.test(rawScanSeo) || rawScanSeo.length > 70) {
+            delete payload.seo_title;
+            delete payload.native_seo_title;
+          } else {
+            payload.seo_title = rawScanSeo;
+            payload.native_seo_title = rawScanSeo;
+          }
+        }
+        if (!isTab1Intake || !ooakResult.value) delete payload.is_ooak;
         delete payload.rarity;
         delete payload.authenticity;
         delete payload.character_marks;

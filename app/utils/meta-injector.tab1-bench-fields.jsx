@@ -119,7 +119,9 @@ const SCAN_REVIEW_FIELDS = new Set([
   "custom.origin_page_handle", "custom.collection_name", "custom.collection_location",
   "custom.secondary_medium", "custom.jewelry_type", "custom.setting_ready",
   "custom.bail_included", "custom.chain_material", "custom.chain_link_type",
-  "custom.jewelry_finding_type", "custom.wire_material", "custom.seo_title"
+  "custom.jewelry_finding_type", "custom.wire_material",
+  "custom.is_one_of_a_kind", "custom.is_ooak",
+  "custom.seo_title", "native_seo_title"
 ]);
 
 export function hasDatabaseGeology(data) {
